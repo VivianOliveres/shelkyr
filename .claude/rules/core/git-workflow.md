@@ -9,4 +9,7 @@
   pre-commit git hook gates every commit; a hook that is wrong is reported, never bypassed
   or weakened.
 - Message: `[scope] imperative subject`, under 50 characters; the body says why.
+- The author and the committer are the owner, from the git configuration: never `--author`,
+  never a `Co-Authored-By` or "Generated with" line, never a change to `user.name` or
+  `user.email`. `attribution` in `.claude/settings.json` is empty for the same reason.
 - Never commit secrets, personal data (fixtures included), model weights or generated files.
