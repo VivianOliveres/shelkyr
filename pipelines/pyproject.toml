@@ -1,0 +1,57 @@
+[project]
+name = "shelkyr-pipelines"
+version = "0.1.0"
+description = "Shelkyr data and ML pipelines"
+requires-python = ">=3.12"
+dependencies = [
+    "polars>=1.34,<2",
+    "pyarrow>=21",
+    "s3fs>=2024.10",
+    "numpy>=2,<3",
+    "scikit-learn>=1.5,<2",
+    "torch>=2.5,<3",
+    "mlflow>=3.1,<4",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.14",
+    "pytest>=8",
+    "pyrefly>=0.48",
+    "mutmut>=3.8,<4",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+markers = ["integration: needs the compose stack (excluded from pre-commit)"]
+
+[tool.mutmut]
+source_paths = ["src/"]
+
+[tool.pyrefly]
+project-includes = ["src/"]
+search-path = ["src"]
+python-version = "3.12"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+# PLR1702 is a preview rule: only the preview rules named in `select` are enabled.
+preview = true
+explicit-preview-rules = true
+select = ["E", "F", "I", "UP", "B", "TID251", "PLR0913", "PLR0915", "PLR1702"]
+
+[tool.ruff.lint.pylint]
+max-args = 4            # beyond that: a config object
+max-statements = 30     # function length
+max-nested-blocks = 3   # return early instead
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"pandas".msg = "Polars only on the pipeline path."

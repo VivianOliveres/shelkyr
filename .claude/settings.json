@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "attribution": {
+    "commit": "",
+    "pr": "",
+    "sessionUrl": false
+  },
+  "permissions": {
+    "allow": [
+      "Bash(git status *)",
+      "Bash(git diff *)",
+      "Bash(git log *)",
+      "Bash(git show *)",
+      "Bash(git branch --show-current)",
+      "Bash(git rev-parse *)",
+      "Bash(git ls-files *)",
+      "Bash(uv run pytest *)",
+      "Bash(uv run ruff *)",
+      "Bash(uv run pyrefly *)",
+      "Bash(cargo test *)",
+      "Bash(cargo check *)",
+      "Bash(cargo clippy *)",
+      "Bash(cargo fmt --check *)",
+      "Bash(pre-commit run *)",
+      "Bash(docker compose ps *)",
+      "Bash(docker compose logs *)",
+      "Bash(just --list *)",
+      "Bash(just test *)",
+      "Bash(just lint *)",
+      "Bash(just mutate *)",
+      "Bash(bash .claude/hooks/test-guard.sh)",
+      "Bash(bash scripts/mutate-diff.sh *)",
+      "Bash(journalctl *)",
+      "Bash(systemctl is-active *)",
+      "Bash(crontab -l *)",
+      "Bash(nvidia-smi --query-gpu=*)"
+    ],
+    "ask": [
+      "Bash(git push *)",
+      "Bash(git reset --hard*)",
+      "Bash(git checkout -b *)",
+      "Bash(git checkout -B *)",
+      "Bash(git switch -c *)",
+      "Bash(git switch -C *)",
+      "Bash(git switch --create *)",
+      "Bash(git worktree add *)"
+    ],
+    "deny": [
+      "Read(.env)",
+      "Read(.env.*)",
+      "Read(.envrc)",
+      "Read(!.env*.example)",
+      "Read(!.env*.sample)",
+      "Read(!.env*.template)",
+      "Edit(.env)",
+      "Edit(.env.*)",
+      "Edit(.envrc)",
+      "Edit(!.env*.example)",
+      "Edit(!.env*.sample)",
+      "Edit(!.env*.template)",
+      "Bash(git push --force*)",
+      "Bash(git push -f *)",
+      "Bash(git commit --no-verify*)",
+      "Bash(git commit -n *)",
+      "Bash(docker compose down -v *)",
+      "Bash(docker compose down --volumes*)",
+      "Bash(docker volume rm *)",
+      "Bash(docker volume prune *)",
+      "Bash(docker system prune --volumes*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": ["-I", "-S", "${CLAUDE_PROJECT_DIR}/.claude/hooks/pretooluse_guard.py"],
+            "onFailure": "block",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

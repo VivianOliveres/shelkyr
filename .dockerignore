@@ -1,0 +1,53 @@
+# For images built with the repository root as context. Everything here either bloats the
+# context, busts the layer cache, or must never land in an image layer.
+
+# Version control and tooling state
+.git
+.gitignore
+.claude
+.idea
+.vscode
+
+# Secrets: an env file copied into a layer stays in the image history
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+secrets.yaml
+secrets.yml
+
+# Virtualenvs and caches
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.ruff_cache
+**/.mypy_cache
+**/node_modules
+
+# Build outputs (rebuilt inside the builder stage)
+**/target
+**/dist
+**/build
+**/*.egg-info
+
+# Data, models and run outputs
+data
+**/mlruns
+**/mlartifacts
+mlflow.db
+**/*.parquet
+**/*.pt
+**/*.safetensors
+**/*.joblib
+**/logs
+**/*.log
+tmp
+
+# Not needed to build a service
+docs
+infra-local

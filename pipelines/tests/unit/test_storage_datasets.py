@@ -1,0 +1,120 @@
+import dataclasses
+from datetime import UTC, date, datetime
+
+import polars as pl
+import pytest
+
+from storage.datasets import (
+    DATASETS,
+    SCHEMAS,
+    DatasetContractError,
+    TimeSemantics,
+    build_frame,
+    get_spec,
+    registry_problems,
+    validate_frame,
+)
+
+SPEC = DATASETS["bronze_items"]
+
+
+def row(item_id: str, **overrides) -> dict:
+    """Invented values, production shape."""
+    base = {
+        "id": item_id,
+        "title": f"Item {item_id}",
+        "amount": 10.0,
+        "created_utc": 1_772_366_400,
+        "source": "items",
+        "ingested_at": datetime(2026, 3, 1, 12, 0, tzinfo=UTC),
+    }
+    return {**base, **overrides}
+
+
+def test_registry_problems_on_shipped_registry_is_empty():
+    assert registry_problems(DATASETS) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ({"name": "other"}, "named 'other'"),
+        ({"natural_key": ()}, "empty natural key"),
+        ({"natural_key": ("nope",)}, "natural key not in schema"),
+        ({"required": ("amount",)}, "natural key not required"),
+        ({"required": ("id", "nope")}, "required column not in schema"),
+        ({"time_column": "nope"}, "time column not in schema"),
+        ({"reprocess_days": -1}, "negative reprocess_days"),
+        ({"time_semantics": TimeSemantics.INGESTION_TIME}, "ingestion-time dataset"),
+        ({"schema": pl.Schema()}, "empty schema"),
+    ],
+)
+def test_registry_problems_with_incomplete_spec_names_the_problem(change, expected):
+    broken = dataclasses.replace(SPEC, **change)
+
+    problems = registry_problems({"bronze_items": broken})
+
+    assert any(expected in problem for problem in problems), problems
+
+
+def test_registry_problems_with_two_datasets_on_one_prefix_reports_it():
+    twin = dataclasses.replace(SPEC, name="bronze_twin")
+
+    problems = registry_problems({"bronze_items": SPEC, "bronze_twin": twin})
+
+    assert problems == ["bronze/items: prefix shared by two datasets"]
+
+
+def test_spec_glob_for_day_names_parquet_files_of_its_prefix():
+    assert SPEC.glob(date(2026, 3, 1)) == "bronze/items/year=2026/month=03/day=01/*.parquet"
+
+
+def test_get_spec_with_unknown_dataset_raises():
+    with pytest.raises(DatasetContractError, match="Unknown dataset 'nope'"):
+        get_spec("nope")
+
+
+def test_build_frame_with_optional_field_absent_in_every_row_keeps_registered_schema():
+    rows = [{k: v for k, v in row("1").items() if k != "title"}, row("2", title=None)]
+
+    df = build_frame("bronze_items", rows)
+
+    assert df.schema == SCHEMAS["bronze_items"]
+    assert pl.DataFrame(rows).schema != SCHEMAS["bronze_items"]  # what inference would give
+
+
+def test_build_frame_with_no_rows_gives_empty_frame_of_registered_schema():
+    df = build_frame("bronze_items", [])
+
+    assert df.is_empty()
+    assert df.schema == SCHEMAS["bronze_items"]
+
+
+def test_build_frame_with_unregistered_column_raises_instead_of_dropping_it():
+    with pytest.raises(DatasetContractError, match="unregistered column.*'surprise'"):
+        build_frame("bronze_items", [row("1", surprise=1)])
+
+
+def test_validate_frame_with_clean_frame_passes():
+    validate_frame("bronze_items", build_frame("bronze_items", [row("1"), row("2")]))
+
+
+def test_validate_frame_with_null_in_required_column_raises():
+    df = build_frame("bronze_items", [row("1", amount=None)])
+
+    with pytest.raises(DatasetContractError, match="nulls in required column.*amount"):
+        validate_frame("bronze_items", df)
+
+
+def test_validate_frame_with_duplicate_natural_key_raises():
+    df = build_frame("bronze_items", [row("1"), row("1")])
+
+    with pytest.raises(DatasetContractError, match="1 duplicate row"):
+        validate_frame("bronze_items", df)
+
+
+def test_validate_frame_with_mistyped_column_raises():
+    df = build_frame("bronze_items", [row("1")]).with_columns(pl.col("created_utc").cast(pl.Int32))
+
+    with pytest.raises(DatasetContractError, match="schema mismatch"):
+        validate_frame("bronze_items", df)

@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Test of the Rust half of scripts/mutate-diff.sh, on a throwaway crate in a throwaway git
+# repository. Slow (it compiles), so it is not a pre-commit hook for every commit: it runs
+# when mutate-diff.sh changes, and through `just test-mutate`.
+# Needs cargo and cargo-mutants. Exit code: 0 all cases as expected, 1 a mismatch, 2 cannot run.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+cargo mutants --version >/dev/null 2>&1 || { echo "cannot run: cargo-mutants is missing" >&2; exit 2; }
+
+repo=$(mktemp -d "${TMPDIR:-/var/tmp}/test-mutate-diff.XXXXXX")
+trap 'rm -rf "$repo"' EXIT
+cd "$repo" || exit 2
+git init -q -b main .
+commit() { git add -A && git -c user.name=test -c user.email=test@example.invalid commit -qm "$1"; }
+
+# The crate sits in a subdirectory: a diff taken from the repository root has paths that
+# cargo-mutants cannot match, and the run would pass with nothing tested.
+mkdir -p scripts service-demo/src
+cp "$here/mutate-diff.sh" scripts/
+printf 'target/\nmutants.out*/\n' >.gitignore
+printf '[package]\nname = "service-demo"\nversion = "0.1.0"\nedition = "2021"\n' >service-demo/Cargo.toml
+cat >service-demo/src/lib.rs <<'RS'
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_sums() {
+        assert_eq!(add(2, 3), 5);
+    }
+}
+RS
+commit init
+
+failures=0
+expect() { # name, expected exit code, text the output must contain
+  local name=$1 want=$2 needle=$3 out rc
+  out=$(scripts/mutate-diff.sh 2>&1)
+  rc=$?
+  if [[ $rc -eq $want && "$out" == *"$needle"* ]]; then
+    echo "ok: $name"
+  else
+    echo "MISMATCH: $name: exit $rc (want $want), output lacks '$needle'"
+    printf '%s\n' "$out" | tail -15 | sed 's/^/    /'
+    failures=$((failures + 1))
+  fi
+}
+
+sed -i '3a\\npub fn double(a: i32) -> i32 {\n    a * 2\n}' service-demo/src/lib.rs
+expect "untested function in a tracked file is reported" 1 "double"
+commit "add double"
+
+printf 'pub fn triple(a: i32) -> i32 {\n    a * 3\n}\n' >service-demo/src/extra.rs
+sed -i '1i pub mod extra;' service-demo/src/lib.rs
+expect "untested function in an untracked file is reported" 1 "triple"
+commit "add triple"
+
+sed -i 's/assert_eq!(add(2, 3), 5);/assert_eq!(add(2, 3), 5);\n        assert_eq!(add(-2, 3), 1);/' service-demo/src/lib.rs
+expect "a change with nothing to mutate passes" 0 "mutate-diff (rust)"
+
+sed -i 's/    a + b/    b + a/' service-demo/src/lib.rs
+expect "a changed line covered by a test passes" 0 "mutate-diff (rust)"
+
+if (( failures )); then echo "test-mutate-diff: $failures mismatch(es)"; exit 1; fi
+echo "test-mutate-diff: all cases as expected"

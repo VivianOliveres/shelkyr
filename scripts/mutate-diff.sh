@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Mutation testing on the lines changed since a git ref (default: HEAD, i.e. uncommitted work).
+# Usage: scripts/mutate-diff.sh [<base-ref>]
+# Python: mutmut through pipelines/src/devtools/mutate_diff.py. Rust: cargo-mutants --in-diff,
+# once per cargo workspace. Proof for the Rust half: scripts/test-mutate-diff.sh
+# Both tools mutate a copy; the fingerprint check below proves the working tree is untouched.
+# Exit code: 0 every mutant on a changed line was killed, 1 some survived, 2 a tool failed.
+set -uo pipefail
+
+base=${1:-HEAD}
+root=$(git rev-parse --show-toplevel) || exit 2
+cd "$root" || exit 2
+git rev-parse --verify --quiet "$base^{commit}" >/dev/null || { echo "unknown ref: $base" >&2; exit 2; }
+
+fingerprint() { { git status --porcelain; git diff; git diff --cached; } | sha256sum; }
+before=$(fingerprint)
+worst=0
+note() { (( $1 > worst )) && worst=$1; return 0; }
+
+changed() { { git diff --name-only "$base" -- "$@"; git ls-files --others --exclude-standard -- "$@"; } | sort -u; }
+
+if [[ -n "$(changed 'pipelines/src/*.py')" ]]; then
+  (cd pipelines && uv run python src/devtools/mutate_diff.py "$base")
+  note $?
+else
+  echo "mutate-diff (python): no change under pipelines/src since $base"
+fi
+
+# cargo-mutants matches diff paths against the cargo workspace it runs in, so each workspace
+# gets its own diff with paths relative to its root. Untracked files are appended as
+# "new file" diffs through `git diff --no-index`, which does not touch the index.
+workspace_diff() {
+  git diff --relative "$base" -- '*.rs'
+  git ls-files --others --exclude-standard -- '*.rs' | while IFS= read -r file; do
+    git diff --no-index -- /dev/null "$file" || true   # exit 1 only means "they differ"
+  done
+}
+
+workspace_of() {
+  local dir manifest
+  dir=$(dirname "$1")
+  while [[ "$dir" != "." && ! -f "$dir/Cargo.toml" ]]; do dir=$(dirname "$dir"); done
+  [[ -f "$dir/Cargo.toml" ]] || return 0
+  manifest=$(cd "$dir" && cargo locate-project --workspace --message-format plain) || return 0
+  dirname "$manifest"
+}
+
+rust_files=$(changed '*.rs')
+if [[ -z "$rust_files" ]]; then
+  echo "mutate-diff (rust): no .rs change since $base"
+elif ! cargo mutants --version >/dev/null 2>&1; then
+  echo "mutate-diff (rust): cargo-mutants is missing: cargo install --locked cargo-mutants" >&2
+  note 2
+else
+  scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/mutate-diff.XXXXXX")
+  trap 'rm -rf "$scratch"' EXIT
+  workspaces=$(while IFS= read -r file; do workspace_of "$file"; done <<<"$rust_files" | sort -u)
+  while IFS= read -r workspace; do
+    [[ -n "$workspace" ]] || continue
+    echo "mutate-diff (rust): $workspace"
+    (cd "$workspace" && workspace_diff) >"$scratch/changes.diff"
+    # mutants.out goes outside the workspace so the working tree stays as it was.
+    rm -rf "$scratch/out"
+    (cd "$workspace" && cargo mutants --in-diff "$scratch/changes.diff" --output "$scratch/out")
+    # Exit codes, from the cargo-mutants documentation: 0 all caught, 2 mutants missed,
+    # 3 timeouts, 1 usage, 4 baseline tests failing, 5 and 6 unusable diff, 70 internal.
+    case $? in
+      0) ;;
+      2|3)
+        echo "NOT KILLED ON A CHANGED LINE: add a test, or justify in one line:"
+        sed 's/^/  /' "$scratch/out/mutants.out/missed.txt" "$scratch/out/mutants.out/timeout.txt" 2>/dev/null
+        note 1 ;;
+      *) echo "mutate-diff (rust): cargo-mutants failed in $workspace" >&2; note 2 ;;
+    esac
+  done <<<"$workspaces"
+fi
+
+if [[ "$(fingerprint)" != "$before" ]]; then
+  echo "mutate-diff: THE WORKING TREE CHANGED during the run; inspect 'git status' and 'git diff'" >&2
+  exit 2
+fi
+exit "$worst"

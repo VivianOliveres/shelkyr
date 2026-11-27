@@ -1,0 +1,71 @@
+# Build outputs (Rust, Python packaging)
+target/
+build/
+dist/
+*.egg-info/
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Python
+__pycache__/
+*.py[co]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Mutation testing
+mutants/
+mutants.out*/
+
+# Env files hold secrets; the templates are committed
+.env
+.env.*
+.envrc
+!.env*.example
+!.env*.sample
+!.env*.template
+
+# Credentials: a pattern that never reaches the index is cheaper than a scanner
+# that has to catch it.
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+*.jks
+credentials.json
+secrets.yaml
+secrets.yml
+
+# MLflow and model artifacts: they live in the object store
+mlflow.db
+mlruns/
+mlartifacts/
+*.pt
+*.safetensors
+*.joblib
+
+# Logs and scratch
+*.log
+logs/
+tmp/
+*.tmp
+*.bak
+*.orig
+
+# Editors and OS
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Claude Code runtime
+.claude/scheduled_tasks.lock
+.claude/worktrees/
+.claude/settings.local.json

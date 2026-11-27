@@ -1,0 +1,187 @@
+# Architecture
+
+## 2026-11-25: Rust serves everything on the live path, including the anomaly detector; Python trains, explains and scores
+
+*The list of services and the place of normalisation are superseded by the 2026-11-26
+entry below; the language boundary stands.*
+
+**Problem**: the platform has a live path (replay, ingestion, detection, API) and an
+experimental one (models, benchmarks, the explainer, the backtest). The boundary between
+the two languages had to be fixed before the first crate, because it decides where a
+fitted model runs.
+**Decided**: Rust services, one crate each: the replayer, ingestion and normalisation, the
+online anomaly detector, the API. Python (`pipelines/`): ingestion of the raw files to
+Parquet, training and benchmarking of detection models, the root-cause explainer, the
+backtest scoring. A model fitted in Python is exported with a manifest and a parity fixture
+and served by the Rust detector (`.claude/rules/lang/rust.md`). Decided by the owner.
+**Rejected**:
+- Rust around, Python inside (detection running in Python): simpler, no train/serve
+  boundary, but the owner wants the serving side of a detector in Rust as part of what the
+  project teaches.
+- Deciding later: the rules and the agents would have stayed generic.
+**Open**: whether the explainer ever moves behind a Rust service; which detection methods
+can be served in Rust without a Python runtime (an ONNX export, a hand-written scorer).
+
+## 2026-11-25: The replay reaches the detector through the broker from day one
+
+**Problem**: a backtest can replay a day inside one process over Parquet, or publish it as
+a stream that services consume.
+**Decided**: streaming from the start. The replayer publishes events to Redpanda in
+event-time order (Avro, schemas next to the producing crate) and the detector consumes
+them. Redpanda is in the default compose stack; Kafka Connect stays behind the `connect`
+profile. Decided by the owner.
+**Rejected**:
+- Batch first, streaming later (a simulated clock over Parquet in one process): a first
+  metric sooner, but it postpones what a production platform has to solve (ordering,
+  redelivery, time).
+- Batch only, removing the broker.
+**Open**: the speed of the replay (real time, accelerated, as fast as possible) and how the
+scoring code learns that a replay run is complete; the topic layout per signal.
+
+## 2026-11-26: Five build steps; two Rust services, each with its own API
+
+**Problem**: the 2026-11-25 entry listed four Rust services (replayer, ingestion, online
+detector, API), a split proposed by Claude. Claude then proposed to start with two crates
+and normalisation inside the replayer. The owner replaced both with the plan below.
+**Decided** (by the owner), in build order:
+
+0. **Dataset preparation**: a one-shot Python pipeline copies the Bank dataset to
+   `raw/Bank/` in the bucket and writes its normalised form to `bronze/Bank/`, ready for the
+   replayer. Normalisation happens here, once, in batch.
+1. **Replay reset**: a script that empties the Redpanda topics and the Postgres live data,
+   so that a replay scenario starts from a clean environment; delivered with a skill under
+   `.claude/skills/` that describes when and how to run it.
+2. **`service-replayer`** (Rust): reads `bronze/Bank/` and publishes normalised events to
+   Redpanda. A small REST API asks for the replay of one day or of one incident at a given
+   speed. Every replay start empties the topics first, so no event is published twice.
+3. **`service-anomaly-detector`** (Rust): consumes the replayer's output and decides
+   whether there is an anomaly. Its internal live data (the computations of a window, for
+   example; the detail depends on the algorithm under test) is stored in Postgres. On an
+   API call it produces a report of what it detected.
+4. **Explainer**: not designed yet; probably a mix of Rust, Python, vLLM and a hosted LLM
+   API, explaining a detected anomaly.
+
+**Rejected**:
+- A separate ingestion service on the stream: the dataset is frozen, so normalisation is a
+  batch step (step 0).
+- Normalisation as a module inside the replayer (Claude's proposal): same reason, and the
+  replayer stays a reader of bronze.
+- A separate API service: each service exposes its own.
+
+**Open** (the owner's call, raised by Claude on 2026-11-26):
+- Where the scoring against `record.csv` (the three detection metrics, the baselines) is
+  built: it is in none of the five steps. Claude recommends right after step 3.
+- "Replay one incident": the replayer must not read the labels, so the API would take a
+  time range computed by the caller, starting early enough for the detector to build state.
+- What a new replay resets on the detector side (consumer offsets, in-memory and Postgres
+  state), and whether the step 1 script and the replayer's own reset share one
+  implementation.
+- What the detector writes to Postgres per event versus per window: a day of traces is
+  tens of millions of spans.
+
+## 2026-11-26: The replayer is Python and orchestrates a replay end to end
+
+**Problem**: the previous entry made the replayer a Rust service with a REST API, the reset
+a separate script, and left the scoring in no step. The owner reconsidered the same day.
+**Decided** (by the owner; supersedes steps 1 and 2 of the previous entry, step 0 and the
+Rust detector stand):
+
+- The replayer is Python and is the orchestrator of a replay: it resets the environment
+  (Redpanda topics, run-state tables in Postgres), publishes a time window of `bronze/Bank/`
+  to Redpanda, waits for `service-anomaly-detector` and `service-explainer` to finish, then
+  scores both. It is the test bench, not a served part of the platform.
+- Every replay has a replay run id and is bound to a time window.
+- The replayer closes a replay with an end-of-replay marker; each service exposes a status
+  endpoint that the replayer polls and that reports the run as done once the marker is
+  processed (proposed by Claude, accepted by the owner).
+- Detections go from the detector to the explainer through Redpanda, and the explainer
+  handles one message at a time.
+- Postgres holds two kinds of data for the services: their internal state, and the normal
+  state computed from history, which can be recomputed from time to time. What exactly is
+  stored depends on the algorithm; many will be tested.
+- The procedure is the `replay` skill (`.claude/skills/replay/SKILL.md`), a specification
+  until the replayer exists.
+
+**Rejected**:
+- A Rust `service-replayer` with a REST API, and a separate reset script: the reset, the
+  publishing, the wait and the scoring belong to one run, so one process owns them.
+- Polling "the latest event timestamp seen" as the completion signal: a service can have
+  read the last event and still be computing.
+- Claude's objection that Postgres would not keep up with one write per event: it rested
+  on a wrong reading of what is stored.
+
+**Open**:
+- Where the explainer reads its evidence. The detection topic orders the detections, but
+  while the explainer works on one, the detector goes on consuming: anything the explainer
+  reads besides the detection message (the detector's tables, the telemetry) has to be
+  bounded by the detection's event time. Raised by Claude; the owner's call.
+- The language of `service-explainer`.
+- The shape of the two kinds of Postgres tables when algorithms differ (one table per
+  algorithm, or a generic keyed table with a JSON payload).
+
+## 2026-11-26: An experiment id and a replay run id, both defined by the replayer
+
+**Problem**: many things will be tested on the detector and on the explainer: different
+algorithms or models (a random forest, DeBERTa, an LLM), time windows, normal states,
+architectures (several algorithms, a cascade). What the services store in Postgres depends
+on what is under test, and results have to be traced back to it.
+**Decided**: the replayer defines two ids and sends both to the services, which write them
+as columns in Postgres and carry them in their messages. The **experiment id** names one
+configuration under test; the **replay run id** names one execution of an experiment on
+one time window. One experiment has many replay runs (one per day replayed, one per
+repeat). The experiment id is the owner's idea; the split into two ids was proposed by
+Claude and accepted by the owner. The contract is in the `replay` skill.
+**Rejected**: a single experiment id, which cannot tell two days or two repeats of the same
+configuration apart; a single replay run id, which cannot group them.
+
+Also decided (proposed by Claude, accepted by the owner the same day):
+- An experiment is a configuration file in git. The replayer sends it to the services in a
+  start-of-replay message, with the two ids; a service selects its algorithms from it.
+- The experiment id is derived from a hash of that configuration, so one id is always one
+  configuration.
+- Each service reports its build version on its status endpoint, and the replayer logs it
+  with the run: the same configuration on changed code is a different result.
+- The replay run id is the MLflow run id.
+- The reset empties the topics. The run state in Postgres is keyed by replay run id, so
+  the rows of earlier runs do not disturb a new one: they are kept for inspection and
+  removed by an explicit cleanup, not at every replay start.
+- The scoring parameters (detection window, merge gap) and the replay speed are not part
+  of an experiment: the first define the metric and are the same for every experiment
+  compared; the second must not change a result, and a difference is a bug.
+
+## 2026-11-26: Postgres is typed for shared outputs, a JSON payload for per-algorithm state
+
+**Problem**: many algorithms and architectures will be tested, each with its own internal
+state and its own idea of a normal state. One table per algorithm means a migration for
+every trial, most of which are discarded. This closes the question left open on the table
+shape in the entry on the Python replayer.
+**Decided** (proposed by Claude, accepted by the owner):
+
+| table | shape | key |
+|---|---|---|
+| `experiment` | typed | experiment id |
+| `replay_run` | typed | replay run id |
+| `detection` | typed, evidence as JSON | replay run id + sequence |
+| `root_cause_candidate` | typed, evidence as JSON | detection + rank |
+| `run_state` | key columns + `payload_kind` + JSON payload | replay run id, stage, component, series |
+| `normal_state_version` | typed (kind, days fitted on, code version) | version id |
+| `normal_state` | key columns + `payload_kind` + JSON payload | version id, component, series |
+
+- The type of a payload is held in code: one struct per algorithm, named by `payload_kind`.
+- `run_state` keeps the latest checkpoint only, one row per key.
+- A fitted model or a large artifact stays in the object store; its row holds a location
+  and a hash.
+- A normal state recomputed during a replay is run state, written under the replay run id:
+  `normal_state` only holds what was fitted offline on train days.
+- The experiment id is repeated as a column on the run-scoped tables although `replay_run`
+  already gives it: the owner asked for the column, and it simplifies queries by hand.
+- When an algorithm is kept, its payload may move to a typed table of its own.
+
+The names and columns above are a starting point: the migrations are the source of truth
+once written.
+**Rejected**:
+- One table per algorithm from the start: a migration per trial.
+- Everything in JSON, outputs included: the scoring and the explainer need one fixed
+  contract to compare experiments.
+- Keeping every checkpoint of the run state: large, rarely read; a window can be replayed
+  with history when a miss needs it.

@@ -1,0 +1,78 @@
+# The common commands. `just --list` shows them; agents use these instead of memorised ones.
+
+set shell := ["bash", "-euo", "pipefail", "-c"]
+set dotenv-path := "infra-local/.env"
+# The env file wins over the shell, which on this machine exports another project's variables.
+set dotenv-override := true
+
+compose := "docker compose -f infra-local/docker-compose.yml"
+
+# List the recipes
+default:
+    @just --list
+
+# One-time setup of a fresh clone: environment, git hook, guard self-test
+setup:
+    cd pipelines && uv sync
+    pre-commit install
+    bash .claude/hooks/test-guard.sh
+
+# Fast Python unit tests (what pre-commit runs)
+test:
+    cd pipelines && uv run pytest tests/unit -q
+
+# Python integration tests: need `just up` first
+test-integration:
+    cd pipelines && uv run pytest tests/integration -q
+
+# Format check, ruff, pyrefly and the two project lints
+lint:
+    cd pipelines && uv run ruff format --check .
+    cd pipelines && uv run ruff check .
+    cd pipelines && uv run pyrefly check
+    cd pipelines && uv run python src/devtools/secret_hygiene_lint.py
+    cd pipelines && uv run python src/devtools/dataset_io_lint.py
+
+# Tests of every Rust crate (a database-backed suite needs the bootstrapped test database)
+test-rust:
+    git ls-files '*Cargo.toml' | xargs -r scripts/cargo-each.sh "test"
+
+# fmt and clippy (warnings denied) on every Rust crate
+lint-rust:
+    git ls-files '*Cargo.toml' | xargs -r scripts/cargo-each.sh "fmt --check;clippy --all-targets -- -D warnings"
+
+# Mutation testing on the lines changed since BASE (default: uncommitted work)
+mutate base="HEAD":
+    scripts/mutate-diff.sh {{base}}
+
+# Test of the mutation script itself, on a throwaway Rust crate (needs cargo-mutants)
+test-mutate:
+    scripts/test-mutate-diff.sh
+
+# Everything pre-commit checks, on the staged files
+check:
+    pre-commit run
+
+# Start the local stack: `just up`, `just up connect`, `just up monitoring`
+up profile="":
+    {{compose}} {{ if profile == "" { "" } else { "--profile " + profile } }} up -d --wait
+
+# Stop the stack; containers and volumes are kept
+stop:
+    {{compose}} --profile '*' stop
+
+# Service status and health
+ps:
+    {{compose}} --profile '*' ps
+
+# Follow the logs of one service
+logs service:
+    {{compose}} logs -f --tail 100 {{service}}
+
+# Validate the compose file (all profiles) and run the compose lint
+compose-check:
+    scripts/compose-check.sh
+
+# Schema migrations: `just migrate status | up | down 1 | create <name>`
+migrate *args:
+    infra-local/migrate.sh {{args}}

@@ -1,0 +1,104 @@
+# Gates every commit once `pre-commit install` has run (the guard hook refuses a commit
+# without it). Integration tests and mutation testing stay out: too slow for a commit.
+# Before trusting a green run, check that a hook's `files:` matches the paths you changed.
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: mixed-line-ending
+      - id: check-yaml
+      - id: check-json
+      - id: check-toml
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        exclude: (^|/)(uv|Cargo)\.lock$
+      - id: check-executables-have-shebangs
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.11.0.1
+    hooks:
+      - id: shellcheck
+
+  # Python tools run from the project environment, so their versions come from uv.lock.
+  - repo: local
+    hooks:
+      - id: ruff-format
+        name: ruff format
+        entry: bash -c 'cd pipelines && uv run ruff format .'
+        language: system
+        files: ^pipelines/.*\.py$|^pipelines/pyproject\.toml$
+        pass_filenames: false
+      - id: ruff-check
+        name: ruff check
+        entry: bash -c 'cd pipelines && uv run ruff check --fix .'
+        language: system
+        files: ^pipelines/.*\.py$|^pipelines/pyproject\.toml$
+        pass_filenames: false
+      - id: pyrefly
+        name: pyrefly
+        entry: bash -c 'cd pipelines && uv run pyrefly check'
+        language: system
+        files: ^pipelines/.*\.py$|^pipelines/pyproject\.toml$
+        pass_filenames: false
+      - id: secret-hygiene
+        name: secret-hygiene (a resolved secret reaching help text, a log or an exception)
+        entry: uv run --project pipelines python pipelines/src/devtools/secret_hygiene_lint.py
+        language: system
+        types: [python]
+      - id: dataset-io
+        name: dataset-io (Parquet IO only through S3Client)
+        entry: uv run --project pipelines python pipelines/src/devtools/dataset_io_lint.py
+        language: system
+        files: ^pipelines/src/.*\.py$
+      - id: pytest-unit
+        name: pytest (unit)
+        entry: bash -c 'cd pipelines && uv run pytest tests/unit -q -x'
+        language: system
+        files: ^pipelines/
+        pass_filenames: false
+
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: scripts/cargo-each.sh "fmt --check"
+        language: system
+        files: \.rs$
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: scripts/cargo-each.sh "clippy --all-targets -- -D warnings"
+        language: system
+        files: \.rs$|(^|/)Cargo\.(toml|lock)$|(^|/)clippy\.toml$
+      - id: cargo-test
+        name: cargo test
+        entry: scripts/cargo-each.sh "test"
+        language: system
+        files: \.rs$|(^|/)Cargo\.(toml|lock)$
+
+  - repo: local
+    hooks:
+      - id: compose-config
+        name: docker compose config + compose lint
+        entry: scripts/compose-check.sh
+        language: system
+        files: ^infra-local/(docker-compose.*\.ya?ml|\.env\.example)$
+        pass_filenames: false
+      - id: mutate-diff-test
+        name: mutation script test (throwaway Rust crate)
+        entry: scripts/test-mutate-diff.sh
+        language: system
+        files: ^scripts/(test-)?mutate-diff\.sh$
+        pass_filenames: false
+      - id: guard-hook-bench
+        name: guard hook test bench
+        entry: bash .claude/hooks/test-guard.sh
+        language: system
+        files: ^\.claude/(hooks/|settings\.json$)
+        pass_filenames: false

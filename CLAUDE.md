@@ -1,0 +1,87 @@
+# Shelkyr
+
+A proof-of-concept Root Cause Analysis platform on the OpenRCA Bank dataset: it replays
+incident days as a stream, detects anomalies, explains their root cause and measures both
+against the labelled incidents. It is a learning project for its owner, so the constraint
+that shapes most decisions is: **every number comes from a replay that could not see the
+future**, and a simple method measured honestly beats a clever one measured loosely.
+
+## Glossary
+
+| term | meaning |
+|---|---|
+| incident | one labelled failure of the dataset: a row of `record.csv` |
+| t0 | the root cause occurrence time of an incident (its `timestamp` in `record.csv`) |
+| component | a node of the monitored system, named by `cmdb_id` (`Tomcat01`, `Mysql02`, ...) |
+| reason | the fault type of an incident, from the closed list of `record.csv` |
+| signal | one of the three telemetry kinds: metric, log, trace |
+| anomaly | a deviation the detector scores on one component or series; evidence, not an alert |
+| detection | the detector's decision, at a replay time, that an incident is under way |
+| detection window | the interval around t0 inside which a detection counts as finding the incident |
+| detection delay | detection time minus t0, for a detected incident |
+| normal period | replayed time outside every incident's window; a detection there is a false positive |
+| replay | emitting the telemetry of a day in event-time order, as if it were live |
+| experiment | one configuration under test (algorithms, parameters, normal state, architecture); has an experiment id |
+| replay run | one execution of an experiment on one time window; has a replay run id |
+| replay clock | the event time the replay has reached; nothing after it may be read |
+| pollution | any information from after the replay clock (labels included) reaching a component under test |
+| candidate | one (component, reason, time) root cause proposed by the explainer, with its evidence |
+| backtest | a replay of labelled days scored against `record.csv` |
+
+## Components
+
+| component | location | run |
+|---|---|---|
+| pipelines (Python): the dataset copy to `raw/` and its normalisation to `bronze/`, training, the replayer (reset, publish, wait, score) | `pipelines/` | `uv run python -m steps.<step> --start-date <d> --end-date <d>` |
+| local stack: Postgres, MinIO, MLflow, Redpanda | `infra-local/` | `just up`, `just ps` |
+| services (none exists yet): `service-anomaly-detector` (Rust), `service-explainer` (language open), each with its own HTTP API | `service-<name>/` | `cargo run --release` |
+
+Commands: `just --list`. Local endpoints and ports: `infra-local/docker-compose.yml`.
+Python trains and benchmarks; Rust serves. Why, and the build order:
+`.claude/decisions/architecture.md`.
+
+## Where each fact lives
+
+| what | source of truth |
+|---|---|
+| services, images, ports, volumes | `infra-local/docker-compose.yml` |
+| environment variables | `infra-local/.env` (gitignored); names in `infra-local/.env.example` |
+| toolchain and dependency versions | `pyproject.toml` / `uv.lock`, `Cargo.toml` / `Cargo.lock` |
+| database schema | `infra-local/migrations/` |
+| message schemas | the Avro files next to the producing crate |
+| object-store paths, partition timezone | `pipelines/src/storage/paths.py` |
+| datasets, schemas, natural keys | `pipelines/src/storage/datasets.py` |
+| raw dataset: files, columns, units, traps | `docs/bank-dataset.md` (a dated profile; the files themselves win) |
+| incidents and their labels | `record.csv` under `SHELKYR_BANK_DATASET_DIR`, then the dataset the registry names |
+| metric definitions (window, delay, false positive) | the `rca-evaluation` skill, then the ONE scoring module once it exists |
+| live models, thresholds, prompt versions | not created yet: the ONE config module the services and the backtest both import |
+| run status and counts | not created yet: a Postgres table; until then the object store, listed now |
+| past experiments and backtests | MLflow |
+| why something is the way it is | `.claude/decisions/` |
+
+## Environment
+
+`infra-local/.env` is read by Compose and by every `just` recipe. A command run by hand
+loads it first: `set -a; . infra-local/.env; set +a`.
+
+## Storage conventions
+
+- `raw/Bank/` in the bucket is the byte copy of the dataset, written once; `bronze/Bank/`
+  is its normalised form and the only input of the replayer; then `silver/ gold/ ml/`.
+  Every path comes from the path builder.
+- The local dataset directory is read by that copy step only; nothing writes under it.
+- Scratch files and logs: `~/.local/state/shelkyr/`, never `/tmp` (wiped at boot).
+- Experiment outputs: `ml/experiments/<date>-<short-name>/` in the object store.
+
+## This machine
+
+- **The stack is isolated by construction** (its own compose project name, port range and
+  `SHELKYR_*` variables). A standard port or an unprefixed container is not Shelkyr's:
+  see "Isolation by design" in `.claude/rules/core/agent-conduct.md`.
+- GPU: one card, one tenant at a time, and other work may be using it: check
+  `nvidia-smi --query-gpu=memory.used --format=csv` before a GPU job or a vLLM server.
+- One day of traces is several GB of CSV: scan lazily, one partition at a time.
+
+## Commit scopes
+
+`pipelines`, `infra`, `db`, `docs`, `claude`, and the name of a Rust crate.

@@ -1,0 +1,129 @@
+# The OpenRCA Bank dataset
+
+A profile made on 2026-11-25 by reading the files. The dataset is frozen, so these facts
+should hold; when a file disagrees with this page, the file wins and this page is corrected.
+Counts marked "one day" were measured on `2021_03_05` only, which is a half-volume day
+(see "The day without incident").
+
+What the OpenRCA paper says is marked *(paper)*; the rest was measured.
+
+Source: [OpenRCA](https://github.com/microsoft/OpenRCA) (ICLR 2025). Location: the
+directory `SHELKYR_BANK_DATASET_DIR` names (`infra-local/.env.example`). About 25 GB of CSV. It is a
+read-only input: nothing is written, renamed or deleted under it.
+
+## Layout
+
+```
+Bank/
+  record.csv                      the incidents (labels)
+  query.csv                       the OpenRCA tasks built from the incidents
+  telemetry/<YYYY_MM_DD>/
+    metric/metric_app.csv         business KPIs per service
+    metric/metric_container.csv   infrastructure KPIs per component
+    log/log_service.csv           log lines
+    trace/trace_span.csv          spans
+```
+
+Ten telemetry days: 2021-03-04, 05, 06, 07, 09, 10, 12, 23, 24, 25. Each directory also
+holds a macOS `.DS_Store` file: ignore it.
+
+## Time
+
+- **One directory is one UTC+8 day** (Asia/Shanghai): `2021_03_04` starts at epoch
+  1614787200, which is 2021-03-04 00:00 at UTC+8 and 2021-03-03 16:00 UTC.
+- `record.csv` gives both forms: `timestamp` is epoch seconds (UTC), `datetime` is the same
+  instant written as UTC+8 wall time without an offset. `query.csv` speaks in UTC+8 wall time.
+- **Units differ by file and, for traces, by day**: metrics and logs are in epoch seconds.
+  Traces are in epoch **milliseconds** from 2021-03-04 to 2021-03-12 and in epoch
+  **seconds** on 2021-03-23, 24 and 25. Detect the unit from the magnitude of the value,
+  per file, and fail on anything else.
+- A file can start a little before its day and end after it (the traces of `2021_03_09`
+  start the evening before): the directory name is not a filter.
+
+## Labels
+
+`record.csv`: `level, component, timestamp, datetime, reason`. 136 incidents.
+
+- `level` is always `pod`.
+- 14 components carry incidents: `apache01-02`, `IG01-02`, `MG01-02`, `Mysql01-02`,
+  `Redis01-02`, `Tomcat01-04`. The distribution is uneven (from 1 incident for `Redis01` to
+  19 for `Tomcat01`).
+- 8 reasons: high CPU usage (33), network packet loss (32), network latency (27), high
+  disk I/O read usage (19), high memory usage (10), JVM Out of Memory (OOM) Heap (7), high
+  disk space usage (5), high JVM CPU load (3).
+- Incidents per day: between 10 and 21 on nine of the ten days. **2021-03-05 has telemetry
+  and no labelled incident**, but it is a half-idle day (below).
+- `timestamp` is on the minute. Only the start is labelled: there is no end time, no
+  duration and no list of affected services.
+
+`query.csv`: `task_index, instruction, scoring_points`. 136 tasks. Each gives a half-hour
+window and asks for some of: the root cause time (correct within one minute), the component,
+the reason. This is the OpenRCA formulation of the problem; Shelkyr's own metrics are
+defined in the `rca-evaluation` skill.
+
+## Where the incidents come from *(paper)*
+
+- The telemetry comes from the AIOps Challenge series. OpenRCA kept a subset of the
+  original failure records: it downsampled the larger datasets, then three engineers removed
+  every record whose root cause they could not confirm on the telemetry of the root cause
+  component, whose labelled time was not the first anomalous point, or whose telemetry was
+  missing (412 records down to 335 over the three datasets).
+- **So the telemetry holds failures that `record.csv` does not list.** A detection outside
+  every labelled window is not proven false: it may be a removed failure. Nothing in the
+  dataset says where those are.
+- Each failure is independent and has one root cause. When two fall in the same half-hour
+  they are two failures that happened one after the other, not one failure seen twice: 26
+  of the 136 tasks of `query.csv` announce two failures and expect both, in order.
+- The engineers checked the root cause component only, mostly on the KPIs of the resource
+  the reason names; for some memory failures of this dataset they needed the business KPI
+  `mrt` and the logs. The OpenRCA README adds that network failures usually cannot be
+  identified from KPIs alone.
+
+## The day without incident
+
+2021-03-05 is not a normal day of traffic: it has about half the business KPI rows and a
+fifth of the spans of the other days. From 00:05 to 09:22 (UTC+8) there is no request at
+all (no business KPI, no span, a dozen log lines an hour), and the traffic stays low until
+the evening. Container metrics are present all day. The neighbouring incidents are not the
+reason: the last one of 03-04 is at 22:25 and the first one of 03-06 at 00:53.
+
+## Telemetry
+
+| file | columns | one day |
+|---|---|---|
+| `metric_app.csv` | `timestamp, rr, sr, cnt, mrt, tc` | about 6,000 rows; 11 services `ServiceTest1..11` in `tc`; one row per service per minute **when there is traffic**: that day has a hole of about nine and a half hours in every service |
+| `metric_container.csv` | `timestamp, cmdb_id, kpi_name, value` | about 1.26 million rows; 18 components; 374 KPI names |
+| `log_service.csv` | `log_id, timestamp, cmdb_id, log_name, value` | about 450,000 rows |
+| `trace_span.csv` | `timestamp, cmdb_id, parent_id, span_id, trace_id, duration` | about 5.4 million spans in 280,000 traces; 0.5 to 2.6 GB of CSV per day |
+
+- `metric_app`: `rr` and `sr` are rates in percent (response and success), `cnt` a request
+  count, `mrt` a mean response time. These are the symptom-side series.
+- `metric_container`: long format, one row per (component, KPI, time). **Sampling is
+  irregular**: most series step every 60 or 120 seconds, others every 3 to 60 minutes, and a
+  few KPIs have a single point in a day. The 18 components are the 14 above plus the hosts
+  `dockerA1-2` and `dockerB1-2`.
+- `log_service`: `log_name` is one of `gc` (Tomcat), `localhost_access_log` (Tomcat),
+  `apache_access_log`, `slow` and `error` (MySQL). `value` is the raw line. Not every
+  component logs: Redis, IG, MG and the docker hosts have no log.
+- `trace_span`: `cmdb_id` is the component that emitted the span; the root span's
+  `parent_id` is an external id that matches no `span_id`. 12 components emit spans
+  (Tomcat, MG, IG and the docker hosts); Apache, MySQL and Redis emit none, so the call
+  graph built from traces does not contain them.
+
+## Traps
+
+- The components that carry labels, the ones that log and the ones that trace are three
+  different sets, and the same sets on every day: this is how the system was instrumented,
+  not missing data. A method that needs one signal cannot see every incident. Real holes
+  exist too: no MySQL log on 03-04 (and no log at all after 19:06 that day), no `apache01`
+  log on 03-06, no container metric for `dockerB2` on 03-23 nor for `dockerA1`,
+  `dockerB1`, `dockerB2` on 03-24 and 03-25.
+- Faults were injected into 14 components with a skewed distribution: a ranker that ignores
+  the telemetry and answers the most frequent component is the baseline to beat.
+- Incidents are close together: 65 of the 135 gaps between consecutive incidents are under
+  an hour, 7 are under 16 minutes and the shortest is 11 minutes. The effects of one
+  incident overlap the next, and some 16-minute detection windows overlap each other.
+- A series can be silent for hours (the business KPIs on 2021-03-05). Silence is not zero:
+  a missing minute is a missing row, and a detector must decide what an absent value means.
+- Identifying values are already masked at the source (`IPAddress`, `OperName`,
+  `DatabaseName`, `TableName`): the dataset holds no personal data.

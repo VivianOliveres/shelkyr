@@ -1,0 +1,298 @@
+# Shelkyr local stack. Values come from infra-local/.env (copy .env.example), which Compose
+# reads from this directory on every command.
+#
+#   docker compose up -d                          # Postgres, MinIO, bucket init, MLflow, broker
+#   docker compose --profile connect up -d        # + Kafka Connect (S3 sink)
+#   docker compose --profile monitoring up -d     # + Prometheus, Grafana
+#   docker compose --profile '*' config --format json | python ../pipelines/src/devtools/compose_lint.py
+#
+# Every rule below (pinned tag, healthcheck, loopback ports, log rotation, memory limit) is
+# enforced by pipelines/src/devtools/compose_lint.py (`just compose-check`).
+#
+# ISOLATION BY DESIGN: this stack must be unable to meet any other stack on the machine.
+# Nothing here publishes a standard port, sets `container_name`, or mounts a path outside
+# this project: the project name below prefixes every container, volume and network.
+
+# A literal, not a variable: without it the project is named after this directory
+# (`infra-local`), a name any other repository with the same layout would share, volumes
+# included.
+#
+# Every variable read below starts with SHELKYR_. A shell variable wins over the env file,
+# so an unprefixed name (POSTGRES_PORT, DATABASE_URL) would silently take whatever value a
+# shell already exports.
+name: shelkyr-local
+
+x-logging: &logging
+  # Without a cap, json-file grows until the disk is full.
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-service: &service
+  restart: unless-stopped
+  logging: *logging
+
+# Runs once and exits. A dependant waits with `condition: service_completed_successfully`;
+# a one-shot nothing depends on carries the label `compose-lint.one-shot: "true"` instead.
+x-one-shot: &one-shot
+  restart: "no"
+  logging: *logging
+
+x-healthcheck: &healthcheck
+  interval: 10s
+  timeout: 5s
+  retries: 5
+  start_period: 20s
+
+services:
+  postgres:
+    <<: *service
+    # pgvector build of Postgres 17. A client image (psql, pg_dump) must use the same major.
+    image: pgvector/pgvector:0.8.7-pg17
+    # The image starts as root only to chown the data directory; a fresh named volume is
+    # already owned by `postgres`.
+    user: postgres
+    environment:
+      POSTGRES_DB: ${SHELKYR_POSTGRES_DB:?}
+      POSTGRES_USER: ${SHELKYR_POSTGRES_USER:?}
+      POSTGRES_PASSWORD: ${SHELKYR_POSTGRES_PASSWORD:?}
+      MLFLOW_DB_PASSWORD: ${SHELKYR_MLFLOW_DB_PASSWORD:?}
+    ports:
+      - "127.0.0.1:${SHELKYR_POSTGRES_PORT:-25432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Runs on the first start of an empty volume only.
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    # The 64 MB default is too small for parallel query workers.
+    shm_size: 256m
+    mem_limit: 1g
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+
+  minio:
+    <<: *service
+    # Upstream MinIO no longer publishes images; this is the maintained fork. It keeps the
+    # MINIO_* variables, the S3 API and the on-disk format. The distroless variant ships the
+    # server binary only (no shell, no client) and a world-writable /data, so it runs as any user.
+    image: pgsty/silo:RELEASE.2026-11-12T00-00-00Z-distroless
+    user: "65534:65534"
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${SHELKYR_S3_ACCESS_KEY_ID:?}
+      MINIO_ROOT_PASSWORD: ${SHELKYR_S3_SECRET_ACCESS_KEY:?}
+    ports:
+      - "127.0.0.1:${SHELKYR_S3_PORT:-29000}:9000"
+      - "127.0.0.1:${SHELKYR_S3_CONSOLE_PORT:-29001}:9001"
+    volumes:
+      - minio-data:/data
+    mem_limit: 1g
+    healthcheck:
+      <<: *healthcheck
+      # The server's own probe: the image has no curl or wget.
+      test: ["CMD", "/usr/bin/silo", "healthcheck", "ready"]
+
+  minio-init:
+    <<: *one-shot
+    # A client image of its own: the server image has no tools. Plain S3 API, so it keeps
+    # working if the server is replaced by another S3-compatible store.
+    image: amazon/aws-cli:2.41.1
+    user: "65534:65534"
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      AWS_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: ${SHELKYR_S3_ACCESS_KEY_ID:?}
+      AWS_SECRET_ACCESS_KEY: ${SHELKYR_S3_SECRET_ACCESS_KEY:?}
+      AWS_DEFAULT_REGION: us-east-1
+      S3_BUCKET: ${SHELKYR_S3_BUCKET:?}
+      HOME: /tmp
+    entrypoint: ["/bin/sh", "-ec"]
+    # Idempotent: an existing bucket is left alone and the run exits 0. `$$` defers
+    # expansion to the container shell.
+    command:
+      - |
+        if aws s3api head-bucket --bucket "$$S3_BUCKET" 2>/dev/null; then
+          echo "bucket $$S3_BUCKET already exists"
+        else
+          aws s3api create-bucket --bucket "$$S3_BUCKET" && echo "bucket $$S3_BUCKET created"
+        fi
+    mem_limit: 256m
+
+  mlflow:
+    <<: *service
+    # `-full` carries the Postgres and S3 drivers; the plain image has neither.
+    image: ghcr.io/mlflow/mlflow:v3.18.0-full
+    user: "65534:65534"
+    working_dir: /tmp
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      HOME: /tmp
+      # Passed by environment, not as a flag: a flag shows the password in the process list.
+      MLFLOW_BACKEND_STORE_URI: postgresql://mlflow:${SHELKYR_MLFLOW_DB_PASSWORD:?}@postgres:5432/mlflow
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: ${SHELKYR_S3_ACCESS_KEY_ID:?}
+      AWS_SECRET_ACCESS_KEY: ${SHELKYR_S3_SECRET_ACCESS_KEY:?}
+    # The server proxies artifacts, so a client needs MLFLOW_TRACKING_URI and no S3 key.
+    command:
+      - mlflow
+      - server
+      - --host=0.0.0.0
+      - --port=5000
+      - --workers=2
+      - --artifacts-destination=s3://${SHELKYR_S3_BUCKET:?}/mlflow-artifacts
+    ports:
+      - "127.0.0.1:${SHELKYR_MLFLOW_PORT:-25000}:5000"
+    mem_limit: 2g
+    healthcheck:
+      <<: *healthcheck
+      start_period: 60s
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)
+
+  # The broker embeds the schema registry (port 8081 inside the network), so there is no
+  # separate registry service.
+  # In the default stack: the replay reaches the detector through the broker.
+  redpanda:
+    <<: *service
+    image: docker.redpanda.com/redpandadata/redpanda:v26.2.7
+    command:
+      - redpanda
+      - start
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      # The external listener is advertised as the host sees it, so the host port must match.
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:${SHELKYR_KAFKA_PORT:-29092}
+      - --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr redpanda:33145
+      - --advertise-rpc-addr redpanda:33145
+      - --mode dev-container
+      - --smp 1
+      # Heap below the container limit, or the kernel kills the broker under load.
+      - --memory 1G
+      - --default-log-level=info
+    ports:
+      - "127.0.0.1:${SHELKYR_KAFKA_PORT:-29092}:19092"
+      - "127.0.0.1:${SHELKYR_SCHEMA_REGISTRY_PORT:-28081}:18081"
+      - "127.0.0.1:${SHELKYR_BROKER_ADMIN_PORT:-29644}:9644"
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    mem_limit: 2g
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+
+  kafka-connect:
+    <<: *service
+    profiles: ["connect"]
+    # Built once with the S3 sink baked in (kafka-connect/Dockerfile), so a start needs no
+    # network. Bump both versions here and in the Dockerfile together.
+    image: shelkyr-local/kafka-connect:7.9.11-s3-12.1.16
+    build:
+      context: ./kafka-connect
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: redpanda:9092
+      CONNECT_REST_PORT: 8083
+      CONNECT_REST_ADVERTISED_HOST_NAME: kafka-connect
+      CONNECT_GROUP_ID: kafka-connect
+      CONNECT_CONFIG_STORAGE_TOPIC: _connect-configs
+      CONNECT_OFFSET_STORAGE_TOPIC: _connect-offsets
+      CONNECT_STATUS_STORAGE_TOPIC: _connect-status
+      # Single broker: the default factor of 3 can never be satisfied.
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/confluent-hub-components
+      KAFKA_HEAP_OPTS: -Xms256M -Xmx1G
+      # Read by the S3 sink; a connector sets `store.url` to http://minio:9000.
+      AWS_ACCESS_KEY_ID: ${SHELKYR_S3_ACCESS_KEY_ID:?}
+      AWS_SECRET_ACCESS_KEY: ${SHELKYR_S3_SECRET_ACCESS_KEY:?}
+    ports:
+      - "127.0.0.1:${SHELKYR_KAFKA_CONNECT_PORT:-28083}:8083"
+    mem_limit: 2g
+    healthcheck:
+      <<: *healthcheck
+      start_period: 90s
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8083/connectors"]
+
+  prometheus:
+    <<: *service
+    profiles: ["monitoring"]
+    image: prom/prometheus:v3.16.0
+    ports:
+      - "127.0.0.1:${SHELKYR_PROMETHEUS_PORT:-29090}:9090"
+    volumes:
+      # A directory, not the file: a single-file bind mount keeps the old inode after an edit.
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    mem_limit: 1g
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/healthy"]
+
+  grafana:
+    <<: *service
+    profiles: ["monitoring"]
+    image: grafana/grafana:13.2.6
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: ${SHELKYR_GRAFANA_ADMIN_USER:?}
+      GF_SECURITY_ADMIN_PASSWORD: ${SHELKYR_GRAFANA_ADMIN_PASSWORD:?}
+    ports:
+      - "127.0.0.1:${SHELKYR_GRAFANA_PORT:-23000}:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    mem_limit: 512m
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
+
+  # GPU example (the template ships no GPU service). A GPU is reserved explicitly, by count
+  # or by `device_ids` (never both); `capabilities` is the only required field. The host
+  # needs the NVIDIA Container Toolkit.
+  #
+  # inference:
+  #   <<: *service
+  #   image: registry.example/inference:1.2.3
+  #   ports:
+  #     - "127.0.0.1:8000:8000"
+  #   mem_limit: 16g
+  #   healthcheck:
+  #     <<: *healthcheck
+  #     test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+  #   deploy:
+  #     resources:
+  #       reservations:
+  #         devices:
+  #           - driver: nvidia
+  #             count: 1
+  #             capabilities: [gpu]
+
+networks:
+  default:
+    name: shelkyr-local-net
+
+volumes:
+  postgres-data:
+  minio-data:
+  redpanda-data:
+  prometheus-data:
+  grafana-data:

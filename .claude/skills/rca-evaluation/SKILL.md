@@ -1,0 +1,133 @@
+---
+name: rca-evaluation
+description: Rules for any code that replays incident days, scores the anomaly detector or the root-cause explainer, or reports a detection or RCA metric - replay integrity, metric definitions, baselines, what to report. Load before writing or reviewing a detector, an explainer, the replayer or the backtest.
+---
+
+# RCA evaluation: replay and backtest
+
+The vocabulary is the glossary of `CLAUDE.md`. Splits, seeds, MLflow logging and the
+reviewer brief are in `ml-experiments`; LLM calls are in `llm-inference`. This skill adds
+what is specific to detecting and explaining incidents on a replayed timeline.
+
+The metric definitions below are the reference until a scoring module exists. From then on
+that module is the ONE definition: the services, the backtest and every report import it,
+and this section is replaced by its path.
+
+## Replay integrity
+
+**1. Nothing under test reads past the replay clock.** A detector or an explainer receives
+only events whose event time is at or before the clock. This covers what is easy to miss:
+
+- an aggregate, a baseline, a scaler or a seasonal profile fitted on the whole day or on
+  days after the one replayed;
+- a log template dictionary or a dependency graph built from the full dataset;
+- a threshold tuned on the incidents it is then scored on;
+- a file read by path instead of through the stream (the whole day is on disk).
+
+Anything fitted offline is fitted on train days only, and states which days.
+
+**2. Labels never enter the stream.** `record.csv` and `query.csv` are read by the scoring
+code and by nothing else. The explainer never receives an OpenRCA task window either: in
+Shelkyr it is triggered by a detection, not by the half-hour window of `query.csv`. A run
+that does give it the window is an OpenRCA-protocol run and is reported under that name.
+The replayer both publishes and scores, so it keeps the two apart: the publishing code
+never imports the label reader, and a test holds that. Replaying one incident means
+replaying a time window computed from its t0, starting early enough for the detector to
+build its state.
+
+**3. Time is event time.** Detection delay, windows and ordering are computed from event
+timestamps in UTC, never from the wall clock of the machine running the replay. Units
+differ by signal (`docs/bank-dataset.md`): they are converted once, when bronze is written.
+
+**4. The replay is deterministic.** Same day, same code, same configuration: the same
+detections. Events with equal timestamps have a defined order. A component that samples or
+calls a model at temperature above 0 is run several times and reported with its spread.
+
+**5. Days are the unit of splitting.** Incidents of one day share their context, so a day
+is entirely train, tuning or eval. The assignment of days is one constant, imported
+everywhere. The day without incident is not spent on tuning thresholds unless another source of
+normal periods exists for the reported false-positive number.
+
+## Metrics
+
+**6. Detection.** For each incident with root cause time t0:
+
+| metric | definition |
+|---|---|
+| detected | at least one detection inside the detection window `[t0 - 1 min, t0 + 15 min]` |
+| detection rate | detected incidents / incidents, as a count and a share |
+| detection delay | first detection in the window minus t0; negative when it comes before t0 |
+| false positive | a detection outside every incident's detection window |
+
+**The labels are a subset of the failures in the telemetry** (`docs/bank-dataset.md`): a
+false positive is a detection the labels do not explain, not a proven mistake. Report the
+count, and read a sample of them (rule 13) before calling a detector noisy. The day
+without incident has almost no traffic for nine hours, so its false-positive rate says
+little about a busy day.
+
+Report the delay as median and 90th percentile over detected incidents, never as a mean
+over all incidents. Report false positives as a count and a rate per hour of normal
+period, and separately for the day without incident.
+
+**7. Count episodes, not points.** A detector that stays raised for ten minutes produced
+one detection, at the time it first raised. Define how detections merge (the quiet gap that
+separates two episodes) in the scoring module and log it. Never use point adjustment
+(counting a whole labelled segment as found when one point in it is flagged): it makes a
+random scorer look good.
+
+**8. One detection, one incident.** Incidents can be 11 minutes apart and each is an
+independent failure to be found on its own, so detection windows overlap. A detection is
+matched to at most one incident (the earliest whose window contains it), and the matching
+is logged so a reader can audit it.
+
+**9. Root cause.** A candidate is scored on three elements, each against `record.csv`:
+component (exact), reason (exact, from the closed list), time (within one minute of t0, as
+OpenRCA does). Report each element alone and all three together, at top-1 and top-k for
+the k the explainer outputs. An explanation that names a component or a reason outside the
+known lists is invalid: count it, do not map it to the nearest value.
+
+**10. Measure the stages separately, then end to end.** The explainer is scored twice: on
+every incident with a detection supplied at t0 (what it can do), and on the detector's real
+detections (what the platform does). Low end-to-end accuracy with a missed detection is a
+detector problem, not an explainer problem.
+
+## What a result needs before it is believed
+
+**11. Baselines first.** They are built before the first real method and reported in every
+table:
+
+- detection: a static threshold on the business KPIs; a detector that fires at a fixed
+  rate regardless of data;
+- root cause: the most frequent component and the most frequent reason of the train days,
+  with no telemetry read at all.
+
+A method that does not beat these adds nothing, whatever its absolute score.
+
+**12. Few incidents, wide margins.** The dataset has 136 incidents and some reasons have
+fewer than ten. Report counts beside every share, a bootstrap interval resampled by
+incident, and per-reason and per-component tables as counts. A difference inside the
+interval is not a result.
+
+**13. Read the misses.** For missed incidents, false positives and wrong root causes, look
+at the telemetry around the time and say what they share (a reason, a component without
+logs or traces, an overlap with the previous incident).
+
+**14. Every backtest is an MLflow run** with: the days replayed and their role, the
+detector and explainer versions and parameters, the scoring parameters (window, merge gap),
+the code provenance, the metrics above, and the list of detections with their matching as
+an artifact.
+
+## Before writing: answer in one line each
+
+1. Which days are train, tuning and eval, and where is that assignment defined?
+2. For every input of the component under test: at what event time does it become
+   available, and what guarantees it is not read earlier?
+3. Which baseline does this compete with, and on which metric?
+4. Is this scored in isolation (detection supplied) or end to end?
+
+## Delivery evidence
+
+5. The MLflow run id, the days replayed and the number of incidents scored.
+6. The metrics table with counts, intervals and the baselines.
+7. Two replays of the same day giving the same detections (or the measured spread).
+8. What the misses have in common, and the reviewer brief of `ml-experiments`.

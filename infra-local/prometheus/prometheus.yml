@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+# List only targets that are always up: a target that is down by design teaches everyone
+# to ignore a red row.
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # A service running on the host is reached through the gateway (add
+  # `extra_hosts: ["host.docker.internal:host-gateway"]` to the prometheus service):
+  # - job_name: my-service
+  #   static_configs:
+  #     - targets: ["host.docker.internal:2112"]
