@@ -32,7 +32,7 @@ future**, and a simple method measured honestly beats a clever one measured loos
 
 | component | location | run |
 |---|---|---|
-| pipelines (Python): the dataset copy to `raw/` and its normalisation to `bronze/`, training, the replayer (reset, publish, wait, score) | `pipelines/` | `uv run python -m steps.<step> --start-date <d> --end-date <d>` |
+| pipelines (Python): the normalisation of `raw/Bank/` to `bronze/` (step `normalize_bank`, done), training, the replayer (reset, publish, wait, score) | `pipelines/` | `uv run python -m steps.<step> --start-date <d> --end-date <d>` |
 | local stack: Postgres, MinIO, MLflow, Redpanda | `infra-local/` | `just up`, `just ps` |
 | services (none exists yet): `service-anomaly-detector` (Rust), `service-explainer` (language open), each with its own HTTP API | `service-<name>/` | `cargo run --release` |
 
@@ -52,7 +52,7 @@ Python trains and benchmarks; Rust serves. Why, and the build order:
 | object-store paths, partition timezone | `pipelines/src/storage/paths.py` |
 | datasets, schemas, natural keys | `pipelines/src/storage/datasets.py` |
 | raw dataset: files, columns, units, traps | `docs/bank-dataset.md` (a dated profile; the files themselves win) |
-| incidents and their labels | `record.csv` under `SHELKYR_BANK_DATASET_DIR`, then the dataset the registry names |
+| incidents and their labels | the dataset `bronze_labels_bank_incident` of the registry (from `record.csv`) |
 | metric definitions (window, delay, false positive) | the `rca-evaluation` skill, then the ONE scoring module once it exists |
 | live models, thresholds, prompt versions | not created yet: the ONE config module the services and the backtest both import |
 | run status and counts | not created yet: a Postgres table; until then the object store, listed now |
@@ -69,7 +69,8 @@ loads it first: `set -a; . infra-local/.env; set +a`.
 - `raw/Bank/` in the bucket is the byte copy of the dataset, written once; `bronze/Bank/`
   is its normalised form and the only input of the replayer; then `silver/ gold/ ml/`.
   Every path comes from the path builder.
-- The local dataset directory is read by that copy step only; nothing writes under it.
+- The local dataset directory was copied to `raw/Bank/` by hand, once
+  (`.claude/decisions/infrastructure.md`); no code reads it and nothing writes under it.
 - Scratch files and logs: `~/.local/state/shelkyr/`, never `/tmp` (wiped at boot).
 - Experiment outputs: `ml/experiments/<date>-<short-name>/` in the object store.
 

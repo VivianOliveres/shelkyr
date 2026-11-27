@@ -6,7 +6,7 @@ anomaly detection, root cause analysis and how to evaluate them.
 
 | part | what it does |
 |---|---|
-| dataset preparation (Python, one shot) | copies the dataset to `raw/Bank/` and normalises it to `bronze/Bank/` |
+| dataset preparation (one shot, **done**) | the dataset is copied by hand to `raw/Bank/`; the step `normalize_bank` (Python) normalises it to `bronze/Bank/` |
 | replayer (Python, the orchestrator of a replay) | empties the topics, emits one time window of `bronze/Bank/` as a stream in event-time order, waits for the services to finish, scores them against the labels |
 | `service-anomaly-detector` (Rust, models fitted in Python) | scores the stream and publishes detections |
 | `service-explainer` (not designed yet) | consumes detections one at a time and proposes ranked root causes (component, reason, time) with their evidence |
@@ -25,9 +25,14 @@ delay, and the false positives on normal periods.
 | local DevOps | Docker Compose |
 | workflow | commits on `master`, a decision log, tests gated before every commit, mutation testing on the diff |
 
-None of the parts above exists yet: this repository currently holds the Claude Code
-configuration, the shared pipeline code of the template it was derived from, and the local
-stack.
+**Status.** The dataset preparation is done: the local stack runs, `raw/Bank/` holds the
+byte copy of the dataset and `bronze/Bank/` its normalised form, with the incidents under
+`bronze/labels/Bank/incident/` (`.claude/decisions/storage-layout.md`). The next part is the
+replayer. Nothing else in the table exists yet. The build order is in
+`.claude/decisions/architecture.md`.
+
+To rebuild bronze from `raw/Bank/`: `just step normalize_bank --start-date <d> --end-date <d>`
+(the days of the dataset are listed in `docs/bank-dataset.md`).
 
 ## Prerequisites
 
@@ -68,6 +73,7 @@ so it cannot meet another stack on the same machine; keep it so.
 | `.claude/rules/lang/python.md`, `rust.md`, `sql-migrations.md` | language conventions; the Rust rule holds event time and the model parity test | on a matching file |
 | `.claude/rules/pipelines/data-engineering.md`, `data-privacy.md` | pipeline rules | on a file under `pipelines/` (privacy: also migrations) |
 | `.claude/rules/devops/compose.md` | compose and Dockerfile conventions | on a file under `infra-local/`, a Dockerfile |
+| `.claude/skills/replay` | how a replay runs: the two ids, the six steps, the contract of a service | on demand |
 | `.claude/skills/rca-evaluation` | replay integrity, detection and root-cause metrics, baselines | preloaded in the `ml-python` agent |
 | `.claude/skills/ml-experiments`, `llm-inference` | ML and LLM rules, the explainer | preloaded in the `ml-python` agent |
 | `.claude/skills/commit`, `tdd` | procedures | on demand |
@@ -79,7 +85,7 @@ so it cannot meet another stack on the same machine; keep it so.
 | `justfile` | the commands: `just --list` | |
 | `pipelines/` | Python code, below | |
 | `infra-local/` | compose stack, `.env.example`, `migrate.sh` | |
-| `scripts/` | `mutate-diff.sh` and its test, `compose-check.sh`, `cargo-each.sh` | |
+| `scripts/` | `mutate-diff.sh` and its test, `smoke-stack.sh` (`just smoke`: every login works, the stack is isolated), `compose-check.sh`, `cargo-each.sh` | |
 | `docs/bank-dataset.md` | profile of the raw dataset | when a rule or an agent points to it |
 | `docs/ml-glossary.md` | ML and RCA vocabulary for human readers | never |
 
@@ -107,7 +113,7 @@ so it cannot meet another stack on the same machine; keep it so.
 |---|---|
 | `config.py` | the one typed configuration object |
 | `storage/` | path builder, dataset registry and `build_frame`, `S3Client` (the single IO door, backup-and-rollback), join/cast/control-total helpers, step lock |
-| `steps/` | the CLI helper, an example idempotent backfill and an example fail-open gate |
+| `steps/` | the CLI helper, `normalize_bank` (raw to bronze), an example idempotent backfill and an example fail-open gate |
 | `ml/` | training-sanity guards, evaluation (metrics, sweep, baselines, bootstrap interval, calibration), seeds and run provenance |
 | `llm/` | cost logging, sampling parameters |
 | `devtools/` | the three lints and the mutation wrapper |
@@ -116,7 +122,8 @@ so it cannot meet another stack on the same machine; keep it so.
 
 Shipped as examples, to be replaced when the first real code arrives:
 
-- `pipelines/src/storage/datasets.py`: the example dataset `bronze_items`.
+- `pipelines/src/storage/datasets.py`: the example dataset `bronze_items`, next to the five
+  Bank datasets.
 - `pipelines/src/steps/`: `backfill_example.py` and `gate_example.py`.
 - `pipelines/src/llm/cost.py` and `params.py`: the price table and the tuple of models that
   reject `temperature` ship empty.
@@ -126,19 +133,20 @@ Shipped as examples, to be replaced when the first real code arrives:
   scoring of the `rca-evaluation` skill has no code yet.
 - Each Rust crate: the `[lints.clippy]` block and `clippy.toml` of
   `.claude/rules/lang/rust.md`.
-- `infra-local/`: topics, the first migration, a volume backup with a tested restore, and
-  no vLLM service (the compose file holds a commented GPU example).
+- `infra-local/`: no topic yet, only the first two tables (`experiment`, `replay_run`), no
+  volume backup with a tested restore, and no vLLM service (the compose file holds a
+  commented GPU example).
 
 ## Not verified
 
-- No Claude Code session was run with this configuration: rule loading, the permission
-  rules of `settings.json` (the `!` carve-outs that keep `.env.example` writable, and the
-  absolute-path `Edit` deny rules) and the `ask` decisions of the hook are checked only by
-  the hook's test bench and against the documentation.
-- The compose stack was validated (`docker compose config` on every profile, compose lint)
-  and never started for this project.
+- The configuration has been used in sessions, but rule loading and the permission rules of
+  `settings.json` (the `!` carve-outs that keep `.env.example` writable) were never checked
+  one by one: the `ask` decisions of the hook are covered by its test bench only.
+- The Redpanda side of the stack is checked by `just smoke` only (one message produced and
+  consumed): no topic, schema or consumer of the project exists yet.
 - The object store image is `pgsty/silo`, a fork: the official MinIO images are no longer
   published. `rustfs/rustfs` is an alternative. Decide before relying on it.
-- `S3Client` was tested on a local directory, never against a live object store.
+- The write path of `S3Client` ran against the live object store for the bronze build; its
+  backup-and-rollback path is tested on a local directory only.
 - The Rust side ships no code. The clippy configuration, `scripts/cargo-each.sh` and the
   Rust half of `scripts/mutate-diff.sh` were run on toy crates only.
