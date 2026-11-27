@@ -23,7 +23,7 @@ delay, and the false positives on normal periods.
 | ML | PyTorch, HuggingFace, scikit-learn, MLflow; local LLM inference through vLLM |
 | live data | Postgres |
 | local DevOps | Docker Compose |
-| workflow | commits on `main`, a decision log, tests gated before every commit, mutation testing on the diff |
+| workflow | commits on `master`, a decision log, tests gated before every commit, mutation testing on the diff |
 
 None of the parts above exists yet: this repository currently holds the Claude Code
 configuration, the shared pipeline code of the template it was derived from, and the local

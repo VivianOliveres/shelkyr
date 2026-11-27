@@ -1,6 +1,6 @@
 # Git
 
-- Work and commit directly on `main`. A branch or a worktree (`isolation: worktree`
+- Work and commit directly on `master`. A branch or a worktree (`isolation: worktree`
   included) exists only when the owner asks for one: "the change is complex" is not a
   reason. The guard hook asks the owner before one is created, before `git push` and before
   `git reset --hard`.
