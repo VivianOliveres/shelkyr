@@ -24,7 +24,12 @@ import polars as pl
 
 from config import get_config
 from steps.cli import build_step_parser, resolve_date_range
-from storage.datasets import BANK_EVENT_TIME, DatasetContractError, get_spec
+from storage.datasets import (
+    BANK_EVENT_TIME,
+    BANK_EVENT_TIME_TYPE,
+    DatasetContractError,
+    get_spec,
+)
 from storage.frames import check_control_total
 from storage.locks import step_lock
 from storage.paths import (
@@ -109,7 +114,7 @@ def detect_unit(source: str, low: float, high: float) -> TimestampUnit:
     if len(units) > 1:
         raise SourceDataError(
             f"{source}: timestamps mix seconds and milliseconds (min {low}, max {high}). "
-            "Expected one unit per file"
+            "Expected one unit per file"  # pragma: no mutate - error wording is not asserted
         )
     return units.pop()
 
@@ -129,8 +134,9 @@ def _unit_of(source: str, value: float) -> TimestampUnit:
 def event_time(unit: TimestampUnit) -> pl.Expr:
     """The source timestamp as a UTC instant at millisecond precision."""
     epoch = pl.col(SOURCE_TIMESTAMP).cast(pl.Int64)  # strict: a float must be integral first
-    instant = pl.from_epoch(epoch, time_unit=unit.value).dt.cast_time_unit("ms")
-    return instant.dt.replace_time_zone("UTC").alias(BANK_EVENT_TIME)
+    instant = pl.from_epoch(epoch, time_unit=unit.value)
+    as_bronze = instant.dt.cast_time_unit(BANK_EVENT_TIME_TYPE.time_unit)
+    return as_bronze.dt.replace_time_zone(BANK_EVENT_TIME_TYPE.time_zone).alias(BANK_EVENT_TIME)
 
 
 def _epoch_to_instant(value: int, unit: TimestampUnit) -> datetime:
@@ -155,7 +161,11 @@ def _list_directories(s3: S3Client) -> list[date]:
     prefix = f"{RAW_BANK_TELEMETRY}/"
     names = [key.removeprefix(prefix) for key in s3.glob(f"{prefix}*")]
     directories = sorted(raw_bank_directory_day(n) for n in names if n not in IGNORED_ENTRIES)
-    logger.info("%s: %d telemetry directories", RAW_BANK_TELEMETRY, len(directories))
+    logger.info(
+        "%s: %d telemetry directories",  # pragma: no mutate - log wording
+        RAW_BANK_TELEMETRY,
+        len(directories),
+    )
     return directories
 
 
@@ -173,7 +183,7 @@ def _profile(s3: S3Client, key: str, schema: pl.Schema) -> SourceFile:
             ts.filter(~is_integral).first().alias("non_integral"),
         )
         .collect()
-        .row(0, named=True)
+        .row(named=True)  # one row: an aggregate; any other count raises
     )
     if not stats["rows"]:
         raise SourceDataError(f"{key}: no row. Every file of the frozen dataset has rows")
@@ -188,7 +198,12 @@ def _profile(s3: S3Client, key: str, schema: pl.Schema) -> SourceFile:
         last=_epoch_to_instant(int(stats["high"]), unit),
     )
     logger.info(
-        "%s: %d rows, unit %s, from %s to %s", key, source.rows, unit, source.first, source.last
+        "%s: %d rows, unit %s, from %s to %s",  # pragma: no mutate - log wording
+        key,
+        source.rows,
+        unit,
+        source.first,
+        source.last,
     )
     return source
 
@@ -220,7 +235,7 @@ def scan_day(s3: S3Client, source: SourceFile, dataset: str, day: date) -> pl.La
 def read_telemetry_day(raw: RawBank, dataset: str, day: date) -> pl.DataFrame:
     """Every row of `dataset` in `day`, from the neighbouring directories that exist."""
     parts = []
-    for directory in (day + timedelta(days=offset) for offset in (-1, 0, 1)):
+    for directory in (day - timedelta(days=1), day, day + timedelta(days=1)):
         if directory not in raw.directories:
             continue
         key = raw_bank_telemetry_key(directory, TELEMETRY_FILES[dataset])
@@ -229,7 +244,14 @@ def read_telemetry_day(raw: RawBank, dataset: str, day: date) -> pl.DataFrame:
         source = raw.source_file(key, dataset)
         _require_near_directory(source, directory)
         part = scan_day(raw.s3, source, dataset, day).collect()
-        logger.info("%s %s: %d of %d rows of %s", dataset, day, len(part), source.rows, key)
+        logger.info(
+            "%s %s: %d of %d rows of %s",  # pragma: no mutate - log wording
+            dataset,
+            day,
+            len(part),
+            source.rows,
+            key,
+        )
         parts.append(part)
     if not parts:
         return pl.DataFrame(schema=get_spec(dataset).schema)
@@ -239,7 +261,14 @@ def read_telemetry_day(raw: RawBank, dataset: str, day: date) -> pl.DataFrame:
 def read_labels_day(raw: RawBank, day: date) -> pl.DataFrame:
     source = raw.source_file(RAW_BANK_RECORD, LABELS)
     part = scan_day(raw.s3, source, LABELS, day).collect()
-    logger.info("%s %s: %d of %d rows of %s", LABELS, day, len(part), source.rows, source.key)
+    logger.info(
+        "%s %s: %d of %d rows of %s",  # pragma: no mutate - log wording
+        LABELS,
+        day,
+        len(part),
+        source.rows,
+        source.key,
+    )
     return part
 
 
@@ -268,7 +297,12 @@ def replace_partition(s3: S3Client, dataset: str, day: date, df: pl.DataFrame) -
     existing = s3.glob(spec.glob(day, BACKFILL_GLOB))
     with s3.backup_and_rollback(existing):
         if existing:
-            logger.info("%s %s: deleting %d file(s) of a prior run", dataset, day, len(existing))
+            logger.info(
+                "%s %s: deleting %d file(s) of a prior run",  # pragma: no mutate - log wording
+                dataset,
+                day,
+                len(existing),
+            )
             s3.rm(existing)
         if not df.is_empty():
             s3.write_parquet(df, output_key(dataset, day), dataset=dataset)
@@ -288,7 +322,7 @@ def _verify_written(s3: S3Client, dataset: str, day: date, *, expected_rows: int
         s3.scan_parquet([key], dataset=dataset)
         .select(pl.len().alias("rows"), column.min().alias("first"), column.max().alias("last"))
         .collect()
-        .row(0, named=True)
+        .row(named=True)  # one row: an aggregate; any other count raises
     )
     check_control_total(f"{dataset} rows {day}", expected_rows, found["rows"])
     start, end = partition_bounds(day)
@@ -310,12 +344,20 @@ def normalize_day(raw: RawBank, dataset: str, day: date, *, dry_run: bool) -> Da
     if dry_run:
         n_prior = len(raw.s3.glob(get_spec(dataset).glob(day, BACKFILL_GLOB)))
         logger.info(
-            "%s: dry run, would delete %d file(s) and write %d rows", label, n_prior, len(df)
+            "%s: dry run, would delete %d file(s) "  # pragma: no mutate - log wording
+            "and write %d rows",  # pragma: no mutate - log wording
+            label,
+            n_prior,
+            len(df),
         )
         return counts
     with step_lock(STEP, f"{dataset}__{day.isoformat()}"):
         replace_partition(raw.s3, dataset, day, df)
-    logger.info("%s: partition replaced, %d rows written", label, len(df))
+    logger.info(
+        "%s: partition replaced, %d rows written",  # pragma: no mutate - log wording
+        label,
+        len(df),
+    )
     return counts
 
 
@@ -333,7 +375,8 @@ def run(s3: S3Client, start: date, end: date, *, dry_run: bool) -> dict[str, Day
             )
     for dataset, total in totals.items():
         logger.info(
-            "%s %s to %s: %d rows in range, %d duplicates removed, %d rows written",
+            "%s %s to %s: %d rows in range, "  # pragma: no mutate - log wording
+            "%d duplicates removed, %d rows written",  # pragma: no mutate - log wording
             dataset,
             start,
             end,
@@ -348,7 +391,8 @@ def _date_range(args: argparse.Namespace) -> tuple[date, date]:
     # The default window ends yesterday: the frozen 2021 dataset has nothing there.
     if args.start_date is None:
         raise SystemExit(f"{STEP} needs --start-date and --end-date (the Bank days are in 2021-03)")
-    return resolve_date_range(args, LABELS)
+    # The dataset only sets the default window, and the dates are given: it is never read.
+    return resolve_date_range(args, LABELS)  # pragma: no mutate - dataset unused here
 
 
 def main(argv: list[str] | None = None) -> int:

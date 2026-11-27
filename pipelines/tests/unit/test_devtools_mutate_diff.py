@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 from devtools import mutate_diff
 
 SOURCE = """def add(a, b):
@@ -20,6 +23,67 @@ SHOWN = """# pkg.calc.x_clamp__mutmut_2: survived
 +    if x > high:
          return high
 """
+
+
+# `mutmut show` of a mutant that deletes a line: its diff has no `+` line.
+SHOWN_DELETION = """# pkg.calc.x_build__mutmut_13: timeout
+--- src/pkg/calc.py
++++ src/pkg/calc.py
+@@ -4,7 +4,6 @@
+     \"\"\"A spec.\"\"\"
+     schema = make_schema(source)
+     return Spec(
+-        name=name,
+         layer="bronze",
+         root=root,
+         schema=schema,
+"""
+
+# Below the bound, the import of a small module takes well under a second. Above it, the slow
+# fixtures end on their own, so no test leaves a process behind even if the bound is lost.
+IMPORT_TIMEOUT_S = 2
+SLOW_IMPORT_S = 3 * IMPORT_TIMEOUT_S
+
+# The shape of mutmut's copy of a module: every function goes through mutmut's own trampoline,
+# which runs the mutant named by MUTANT_UNDER_TEST. `LIMIT` calls it while the module imports.
+# Mutant 1 crashes the import, mutant 2 crashes it only after the bound, mutant 3 imports.
+MUTATED_MODULE = f"""
+import time
+from mutmut.mutation.trampoline import wrap_in_trampoline as _mutmut_mutated, MutantDict
+mutants_x_limit__mutmut: MutantDict = {{}}  # type: ignore
+@_mutmut_mutated(mutants_x_limit__mutmut)
+def limit(n: int) -> int:
+    return n + 1
+def x_limit__mutmut_orig(n: int) -> int:
+    return n + 1
+def x_limit__mutmut_1(n: int) -> int:
+    return None + 1
+def x_limit__mutmut_2(n: int) -> int:
+    time.sleep({SLOW_IMPORT_S})
+    return None + 1
+def x_limit__mutmut_3(n: int) -> int:
+    return n + 2
+
+mutants_x_limit__mutmut['_mutmut_orig'] = x_limit__mutmut_orig # type: ignore # mutmut generated
+mutants_x_limit__mutmut['x_limit__mutmut_1'] = x_limit__mutmut_1 # type: ignore # mutmut generated
+mutants_x_limit__mutmut['x_limit__mutmut_2'] = x_limit__mutmut_2 # type: ignore # mutmut generated
+mutants_x_limit__mutmut['x_limit__mutmut_3'] = x_limit__mutmut_3 # type: ignore # mutmut generated
+
+
+LIMIT = limit(1)
+"""
+
+# The same copy, where the original code is the slow one.
+SLOW_ORIGINAL_MODULE = (
+    f"import os, time\nif not os.environ['MUTANT_UNDER_TEST']:\n    time.sleep({SLOW_IMPORT_S})\n"
+    + MUTATED_MODULE
+)
+
+
+def _write_mutants_copy(tmp_path, monkeypatch, code: str = MUTATED_MODULE) -> None:
+    (tmp_path / "mutants" / "src" / "pkg").mkdir(parents=True)
+    (tmp_path / "mutants" / "src" / "pkg" / "calc.py").write_text(code)
+    monkeypatch.chdir(tmp_path)
 
 
 def _write_module(tmp_path, monkeypatch):
@@ -59,7 +123,189 @@ def test_locate_mutation_with_replaced_line_gives_absolute_line_and_mutant_text(
 
 
 def test_locate_mutation_with_unreadable_output_falls_back_to_first_line():
-    line, text = mutate_diff.locate_mutation("no diff here", first_line=12)
+    assert mutate_diff.locate_mutation("no diff here", first_line=12) == (
+        12,
+        "(could not locate the mutated line)",
+    )
 
-    assert line == 12
-    assert "could not locate" in text
+
+def test_locate_mutation_with_pure_deletion_gives_removed_line_marked_deleted():
+    # The function starts at line 58 and the removed line is its 7th.
+    assert mutate_diff.locate_mutation(SHOWN_DELETION, first_line=58) == (
+        64,
+        "deleted: name=name,",
+    )
+
+
+def test_module_of_source_path_gives_dotted_module():
+    assert mutate_diff.module_of("src/storage/datasets.py") == "storage.datasets"
+
+
+def test_crashes_at_import_with_mutant_raising_on_import_is_true_and_silent(
+    tmp_path, monkeypatch, capfd
+):
+    _write_mutants_copy(tmp_path, monkeypatch)
+
+    assert mutate_diff.crashes_at_import(
+        "pkg.calc.x_limit__mutmut_1", "pkg.calc", timeout_s=IMPORT_TIMEOUT_S
+    )
+    # The traceback of each import stays out of the report.
+    assert capfd.readouterr() == ("", "")
+
+
+def test_crashes_at_import_with_mutant_importing_cleanly_is_false(tmp_path, monkeypatch):
+    # A real survivor: its module imports, the mutant only differs once a test runs it.
+    _write_mutants_copy(tmp_path, monkeypatch)
+
+    assert not mutate_diff.crashes_at_import(
+        "pkg.calc.x_limit__mutmut_3", "pkg.calc", timeout_s=IMPORT_TIMEOUT_S
+    )
+
+
+def test_crashes_at_import_with_mutant_slower_than_the_bound_is_false(tmp_path, monkeypatch):
+    # A real timeout stays a timeout, even one that would crash later. The same bound is
+    # enough for the crashing mutant above, so it is the slowness that runs out of time here.
+    _write_mutants_copy(tmp_path, monkeypatch)
+
+    assert not mutate_diff.crashes_at_import(
+        "pkg.calc.x_limit__mutmut_2", "pkg.calc", timeout_s=IMPORT_TIMEOUT_S
+    )
+
+
+def test_crashes_at_import_when_module_fails_without_any_mutant_is_false(tmp_path, monkeypatch):
+    # A broken copy says nothing about the mutant: every mutant of it would look killed.
+    _write_mutants_copy(tmp_path, monkeypatch, MUTATED_MODULE + "raise ImportError('broken')\n")
+
+    assert not mutate_diff.crashes_at_import(
+        "pkg.calc.x_limit__mutmut_1", "pkg.calc", timeout_s=IMPORT_TIMEOUT_S
+    )
+
+
+def test_crashes_at_import_when_original_is_slower_than_the_bound_is_false(tmp_path, monkeypatch):
+    # An unbounded check of the original would wait, then see the mutant crash.
+    _write_mutants_copy(tmp_path, monkeypatch, SLOW_ORIGINAL_MODULE)
+
+    assert not mutate_diff.crashes_at_import(
+        "pkg.calc.x_limit__mutmut_1", "pkg.calc", timeout_s=IMPORT_TIMEOUT_S
+    )
+
+
+def test_crashes_at_import_with_mutant_of_another_module_is_false(tmp_path, monkeypatch):
+    # The trampoline runs a mutant only inside its own module: naming the wrong module
+    # imports the original code.
+    _write_mutants_copy(tmp_path, monkeypatch)
+
+    assert not mutate_diff.crashes_at_import(
+        "other.mod.x_limit__mutmut_1", "pkg.calc", timeout_s=IMPORT_TIMEOUT_S
+    )
+
+
+# `git diff --unified=0` of SOURCE: one line changed in `add`, one in `Box.double`.
+GIT_DIFF = """diff --git a/src/pkg/calc.py b/src/pkg/calc.py
+index 1111111..2222222 100644
+--- a/src/pkg/calc.py
++++ b/src/pkg/calc.py
+@@ -2 +2 @@ def add(a, b):
+-    return a - b
++    return a + b
+@@ -7 +7 @@ class Box:
+-        return x + 2
++        return x * 2
+"""
+
+
+def _shown(name: str, status: str, mutated: str) -> str:
+    """`mutmut show` of a mutant of `add`, the way mutmut prints it."""
+    return (
+        f"# {name}: {status}\n--- src/pkg/calc.py\n+++ src/pkg/calc.py\n@@ -1,2 +1,2 @@\n"
+        f" def add(a, b):\n-    return a + b\n+    {mutated}\n"
+    )
+
+
+class FakeCommands:
+    """git and mutmut as the driver calls them: canned output per exact command line."""
+
+    def __init__(self, statuses: dict[str, str], mutmut_run_code: int = 0) -> None:
+        listing = "".join(f"    {name}: {status}\n" for name, status in statuses.items())
+        self.outputs = {
+            ("git", "diff", "--unified=0", "--relative", "base-ref", "--", "src"): (0, GIT_DIFF),
+            ("git", "ls-files", "--others", "--exclude-standard", "--", "src"): (0, ""),
+            (
+                "mutmut",
+                "run",
+                "pkg.calc.x_add__mutmut_*",
+                "pkg.calc.xǁBoxǁdouble__mutmut_*",
+            ): (mutmut_run_code, ""),
+            ("mutmut", "results", "--all", "true"): (0, listing),
+        }
+        for name, status in statuses.items():
+            self.outputs[("mutmut", "show", name)] = (0, _shown(name, status, "return a - b"))
+
+    def run(self, args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        code, stdout = self.outputs[tuple(args)]  # an unexpected command fails the test here
+        return subprocess.CompletedProcess(args, code, stdout=stdout)
+
+
+def _run_main(tmp_path, monkeypatch, commands: FakeCommands, crashing: set[str]) -> int:
+    _write_module(tmp_path, monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["mutate_diff.py", "base-ref"])
+    monkeypatch.setattr(mutate_diff, "subprocess", commands)
+    monkeypatch.setattr(
+        mutate_diff,
+        "crashes_at_import",
+        lambda name, module: module == "pkg.calc" and name in crashing,
+    )
+    return mutate_diff.main()
+
+
+def test_main_with_timeout_crashing_at_import_counts_it_killed_and_exits_0(
+    tmp_path, monkeypatch, capsys
+):
+    crashing = {"pkg.calc.x_add__mutmut_2", "pkg.calc.x_add__mutmut_4"}
+    commands = FakeCommands(
+        {"pkg.calc.x_add__mutmut_1": "killed"} | dict.fromkeys(crashing, "timeout")
+    )
+
+    code = _run_main(tmp_path, monkeypatch, commands, crashing=crashing)
+
+    assert code == 0
+    assert capsys.readouterr().out == (
+        "mutate-diff (python): 2 changed function(s) since base-ref\n"
+        "\nmutants: 3  killed: 1  killed at import: 2  not killed: 0\n"
+        "killed at import (mutmut said timeout; the module raises with the mutant active):\n"
+        "  pkg.calc.x_add__mutmut_2\n"
+        "  pkg.calc.x_add__mutmut_4\n"
+    )
+
+
+def test_main_with_timeout_importing_cleanly_reports_it_not_killed_and_exits_1(
+    tmp_path, monkeypatch, capsys
+):
+    commands = FakeCommands({"pkg.calc.x_add__mutmut_2": "timeout"})
+
+    code = _run_main(tmp_path, monkeypatch, commands, crashing=set())
+
+    assert code == 1
+    assert capsys.readouterr().out == (
+        "mutate-diff (python): 2 changed function(s) since base-ref\n"
+        "\nmutants: 1  killed: 0  killed at import: 0  not killed: 1\n"
+        "NOT KILLED ON A CHANGED LINE: add a test, or justify in one line:\n"
+        "  src/pkg/calc.py:2  timeout  pkg.calc.x_add__mutmut_2\n"
+        "      mutant: return a - b\n"
+    )
+
+
+def test_main_with_survivor_never_checks_its_import(tmp_path, monkeypatch, capsys):
+    # Only a timeout can be an import crash in disguise: a survivor ran its tests and passed.
+    commands = FakeCommands({"pkg.calc.x_add__mutmut_3": "survived"})
+
+    code = _run_main(tmp_path, monkeypatch, commands, crashing={"pkg.calc.x_add__mutmut_3"})
+
+    assert code == 1
+    assert "killed at import: 0  not killed: 1" in capsys.readouterr().out
+
+
+def test_main_when_mutmut_fails_exits_2(tmp_path, monkeypatch):
+    commands = FakeCommands({}, mutmut_run_code=1)
+
+    assert _run_main(tmp_path, monkeypatch, commands, crashing=set()) == 2

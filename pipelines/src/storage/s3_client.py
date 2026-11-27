@@ -118,7 +118,11 @@ class S3Client:
         buffer = io.BytesIO()
         ordered.write_parquet(buffer, compression="snappy")
         self._fs.pipe_file(self._path(key), buffer.getvalue())  # one PUT: no partial object
-        logger.info("Wrote %d rows to %s", len(ordered), key)
+        logger.info(
+            "Wrote %d rows to %s",  # pragma: no mutate - log wording
+            len(ordered),
+            key,
+        )
 
     def scan_csv(self, key: str, *, schema: pl.Schema) -> pl.LazyFrame:
         """Lazy read of one CSV object with an explicit schema: nothing is inferred.
@@ -128,9 +132,14 @@ class S3Client:
         """
         if not key.endswith(".csv") or "*" in key:
             raise ValueError(f"Not a CSV object key: {key!r}. Expected one key ending in .csv")
-        with self._fs.open(self._path(key), "rt", encoding="utf-8") as handle:
+        with self._fs.open(
+            self._path(key),
+            "rt",
+            # Explicit: the default is the locale encoding, UTF-8 on this machine only.
+            encoding="utf-8",  # pragma: no mutate - equal to the default here
+        ) as handle:
             header_line = str(handle.readline())
-        header = next(csv.reader([header_line]), [])
+        header = next(csv.reader([header_line]))  # one line in, one row out, even if empty
         if header != list(schema):
             raise DatasetContractError(f"{key}: header {header}, expected {list(schema)}")
         return pl.scan_csv(

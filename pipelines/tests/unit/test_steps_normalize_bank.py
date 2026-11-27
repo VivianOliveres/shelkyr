@@ -1,4 +1,5 @@
 import logging
+import re
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -10,18 +11,25 @@ from config import get_config
 from steps import normalize_bank
 from steps.normalize_bank import (
     LABELS,
+    PLAUSIBLE_FROM,
+    PLAUSIBLE_UNTIL,
+    STEP,
     TELEMETRY_FILES,
     SourceDataError,
     TimestampUnit,
     detect_unit,
     output_key,
+    replace_partition,
     run,
     source_schema,
 )
-from storage.datasets import get_spec
+from storage.datasets import DatasetContractError, get_spec
+from storage.frames import ControlTotalError
+from storage.locks import LockHeldError, step_lock
 from storage.paths import (
     PARQUET_GLOB,
     RAW_BANK_RECORD,
+    RAW_BANK_TELEMETRY,
     raw_bank_telemetry_key,
     success_marker,
 )
@@ -32,7 +40,7 @@ APP = "bronze_bank_metric_app"
 CONTAINER = "bronze_bank_metric_container"
 LOG = "bronze_bank_log_service"
 TRACE = "bronze_bank_trace_span"
-D04, D05, D06 = date(2021, 3, 4), date(2021, 3, 5), date(2021, 3, 6)
+D03, D04, D05, D06 = date(2021, 3, 3), date(2021, 3, 4), date(2021, 3, 5), date(2021, 3, 6)
 
 
 def at(day: date, hour: int, minute: int = 0, second: int = 0) -> datetime:
@@ -155,6 +163,18 @@ def step_log():
     logger.setLevel(level)
 
 
+def assert_logged(records: list[logging.LogRecord], *values: object) -> None:
+    """One record carries exactly these values, and its message renders each of them.
+
+    Matching on the arguments, not on the wording: the paths, days and counts are what a
+    step's log owes its reader.
+    """
+    matching = [record for record in records if record.args == values]
+    assert len(matching) == 1, [record.args for record in records]
+    message = matching[0].getMessage()
+    assert all(str(value) in message for value in values), message
+
+
 def written(s3: S3Client, dataset: str, day: date) -> pl.DataFrame:
     return s3.read_parquet([output_key(dataset, day)], dataset=dataset)
 
@@ -213,6 +233,19 @@ def test_run_with_timestamp_outside_the_dataset_fails_naming_file_and_value(root
         run(s3, D04, D04, dry_run=False)
 
 
+def test_detect_unit_with_only_the_largest_value_outside_the_dataset_names_the_file():
+    with pytest.raises(SourceDataError, match=r"f\.csv: timestamp 1700000000 is outside"):
+        detect_unit("f.csv", epoch_s(at(D04, 12)), 1_700_000_000)
+
+
+def test_detect_unit_at_the_bounds_of_the_dataset_includes_the_first_instant_only():
+    first, end = int(PLAUSIBLE_FROM.timestamp()), int(PLAUSIBLE_UNTIL.timestamp())
+
+    assert detect_unit("f.csv", first, first) is TimestampUnit.SECONDS
+    with pytest.raises(SourceDataError, match=f"timestamp {end} is outside"):
+        detect_unit("f.csv", end, end)
+
+
 # --- partitioning by event time -----------------------------------------------------------
 
 
@@ -242,6 +275,43 @@ def test_run_with_row_two_days_from_its_directory_fails_instead_of_losing_it(roo
 
     with pytest.raises(SourceDataError, match=r"2021_03_06/metric/metric_app\.csv.*more than one"):
         run(s3, D05, D05, dry_run=False)
+
+
+def test_run_with_row_at_the_midnight_two_days_after_its_directory_fails(root, s3):
+    # No run reads directory 03_04 for day 03_06: the row would be lost.
+    write_directory(root, D04, **{APP: [app_row(epoch_s(at(D06, 0)))]})
+
+    with pytest.raises(SourceDataError, match=r"2021_03_04/metric/metric_app\.csv.*more than one"):
+        run(s3, D05, D05, dry_run=False)
+
+
+def test_run_with_row_at_the_midnight_starting_the_previous_day_reads_it(root, s3):
+    write_directory(root, D04)
+    write_directory(
+        root, D05, **{APP: [app_row(epoch_s(at(D04, 0))), app_row(epoch_s(at(D05, 9)))]}
+    )
+
+    run(s3, D04, D04, dry_run=False)
+
+    assert written(s3, APP, D04)["timestamp"].to_list() == [
+        epoch_s(at(D04, 0)),
+        epoch_s(at(D04, 12)),
+    ]
+
+
+def test_run_with_rows_at_midnight_writes_each_to_the_day_it_starts(root, s3):
+    write_directory(
+        root, D04, **{APP: [app_row(epoch_s(at(D04, 0))), app_row(epoch_s(at(D05, 0)))]}
+    )
+    write_directory(root, D05)
+
+    run(s3, D04, D05, dry_run=False)
+
+    assert written(s3, APP, D04)["timestamp"].to_list() == [epoch_s(at(D04, 0))]
+    assert written(s3, APP, D05)["timestamp"].to_list() == [
+        epoch_s(at(D05, 0)),
+        epoch_s(at(D05, 12)),
+    ]
 
 
 # --- duplicates ---------------------------------------------------------------------------
@@ -282,6 +352,20 @@ def test_run_with_two_different_rows_on_one_key_fails_and_keeps_prior_output(roo
         run(s3, D04, D04, dry_run=False)
 
     assert written(s3, TRACE, D04).equals(prior)
+
+
+def test_run_with_many_conflicting_keys_names_the_three_smallest_in_order(root, s3):
+    ts = epoch_ms(at(D04, 10))
+    spans = [span_row(ts, f"span-{n}", duration=d) for n in "dbac" for d in (7, 9)]
+    write_directory(root, D04, **{TRACE: spans})
+
+    with pytest.raises(SourceDataError, match="8 different rows share a natural key") as raised:
+        run(s3, D04, D04, dry_run=False)
+
+    message = str(raised.value)
+    positions = [message.find(f"'span-{n}'") for n in "abc"]
+    assert -1 not in positions and positions == sorted(positions), message
+    assert "'span-d'" not in message
 
 
 # --- order and idempotency -----------------------------------------------------------------
@@ -325,6 +409,66 @@ def test_run_with_dry_run_writes_nothing(root, s3):
     assert not (root / "bronze").exists()
 
 
+def test_run_with_dry_run_after_a_run_logs_the_files_it_would_delete_and_the_rows(
+    root, s3, step_log
+):
+    write_directory(root, D04)
+    run(s3, D04, D04, dry_run=False)
+    before = {key: (root / key).read_bytes() for key in partition_files(s3, APP, D04)}
+    step_log.clear()
+
+    run(s3, D04, D04, dry_run=True)
+
+    assert_logged(step_log, f"{APP} {D04}", 1, 1)
+    assert {key: (root / key).read_bytes() for key in partition_files(s3, APP, D04)} == before
+
+
+def test_run_twice_logs_the_prior_files_it_deletes(root, s3, step_log):
+    write_directory(root, D04)
+    run(s3, D04, D04, dry_run=False)
+    step_log.clear()
+
+    run(s3, D04, D04, dry_run=False)
+
+    assert_logged(step_log, APP, D04, 1)
+
+
+def test_run_logs_each_stage_with_its_keys_days_and_counts(root, s3, step_log):
+    write_directory(root, D04)
+    key = raw_bank_telemetry_key(D04, TELEMETRY_FILES[APP])
+    noon = at(D04, 12).astimezone(UTC)
+
+    run(s3, D04, D04, dry_run=False)
+
+    assert_logged(step_log, RAW_BANK_TELEMETRY, 1)
+    assert_logged(step_log, key, 1, TimestampUnit.SECONDS, noon, noon)
+    assert_logged(step_log, APP, D04, 1, 1, key)
+    assert_logged(step_log, LABELS, D04, 1, 1, RAW_BANK_RECORD)
+    assert_logged(step_log, f"{APP} {D04}", 1)
+    assert_logged(step_log, APP, D04, D04, 1, 0, 1)
+
+
+def test_run_keeps_the_files_another_writer_left_in_the_partition(root, s3):
+    # Only the files of a prior backfill are this step's to delete.
+    write_directory(root, D04)
+    other = f"{get_spec(APP).prefix(D04)}/part-00000.parquet"
+    run(s3, D04, D04, dry_run=False)
+    s3.write_parquet(written(s3, APP, D04), other, dataset=APP)
+
+    run(s3, D04, D04, dry_run=False)
+
+    assert partition_files(s3, APP, D04) == sorted([other, output_key(APP, D04)])
+
+
+def test_run_while_another_run_holds_the_partition_lock_refuses_and_writes_nothing(root, s3):
+    write_directory(root, D04)
+
+    with step_lock(STEP, f"{APP}__{D04.isoformat()}"), pytest.raises(LockHeldError):
+        run(s3, D04, D04, dry_run=False)
+
+    assert partition_files(s3, APP, D04) == []
+
+
 # --- empty days and failed reads ------------------------------------------------------------
 
 
@@ -364,6 +508,64 @@ def test_run_with_file_missing_in_existing_directory_fails_and_keeps_prior_outpu
     assert written(s3, LOG, D04).equals(prior)
 
 
+def test_run_with_file_holding_only_its_header_fails_naming_it(root, s3):
+    write_directory(root, D04)
+    write_csv(root, raw_bank_telemetry_key(D04, TELEMETRY_FILES[LOG]), LOG, [])
+
+    with pytest.raises(SourceDataError, match=r"2021_03_04/log/log_service\.csv: no row"):
+        run(s3, D04, D04, dry_run=False)
+
+    assert partition_files(s3, LOG, D04) == []
+
+
+# --- check of the written file ---------------------------------------------------------------
+
+
+def bronze_app_frame(*moments: datetime) -> pl.DataFrame:
+    """Rows as the step builds them, at the given instants."""
+    rows = [
+        app_row(epoch_s(m), f"S{i}") | {"event_time": m.astimezone(UTC)}
+        for i, m in enumerate(moments)
+    ]
+    return pl.DataFrame(rows, schema=get_spec(APP).schema, orient="row")
+
+
+@pytest.mark.parametrize(
+    "moments",
+    [
+        pytest.param((at(D04, 12), at(D05, 0)), id="last row at the midnight ending the day"),
+        pytest.param((at(D03, 23, 59), at(D04, 12)), id="first row before the day"),
+    ],
+)
+def test_replace_partition_with_row_outside_its_day_fails_and_restores_prior_file(
+    root, s3, moments
+):
+    write_directory(root, D04)
+    run(s3, D04, D04, dry_run=False)
+    prior = written(s3, APP, D04)
+
+    with pytest.raises(DatasetContractError, match=re.escape(output_key(APP, D04))):
+        replace_partition(s3, APP, D04, bronze_app_frame(*moments))
+
+    assert written(s3, APP, D04).equals(prior)
+
+
+def test_replace_partition_with_rows_from_the_first_instant_of_the_day_writes_them(s3):
+    replace_partition(s3, APP, D04, bronze_app_frame(at(D04, 0), at(D04, 23, 59, 59)))
+
+    assert written(s3, APP, D04)["event_time"].to_list() == [
+        at(D04, 0).astimezone(UTC),
+        at(D04, 23, 59, 59).astimezone(UTC),
+    ]
+
+
+def test_verify_written_with_fewer_rows_than_built_names_the_dataset_and_day(s3):
+    s3.write_parquet(bronze_app_frame(at(D04, 12)), output_key(APP, D04), dataset=APP)
+
+    with pytest.raises(ControlTotalError, match=rf"{APP}.*{D04}"):
+        normalize_bank._verify_written(s3, APP, D04, expected_rows=2)
+
+
 # --- labels --------------------------------------------------------------------------------
 
 
@@ -397,7 +599,10 @@ def test_run_with_non_integral_incident_timestamp_fails_naming_file_and_value(ro
 
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_main_with_dates_normalises_only_those_days(root, s3, monkeypatch, dry_run):
-    monkeypatch.setattr(normalize_bank.S3Client, "from_config", lambda config: s3)
+    configs = []
+    monkeypatch.setattr(
+        normalize_bank.S3Client, "from_config", lambda config: configs.append(config) or s3
+    )
     write_directory(root, D04)
     write_directory(root, D05)
     argv = ["--start-date", "2021-03-04", "--end-date", "2021-03-04"]
@@ -405,8 +610,17 @@ def test_main_with_dates_normalises_only_those_days(root, s3, monkeypatch, dry_r
     status = normalize_bank.main(argv + ["--dry-run"] * dry_run)
 
     assert status == 0
+    assert configs == [get_config()]
     assert (root / output_key(APP, D04)).exists() is not dry_run
     assert not (root / output_key(APP, D05)).exists()
+
+
+def test_main_help_describes_the_step_with_its_docstring(capsys):
+    with pytest.raises(SystemExit):
+        normalize_bank.main(["--help"])
+
+    first_line = (normalize_bank.__doc__ or "").splitlines()[0]
+    assert " ".join(first_line.split()) in " ".join(capsys.readouterr().out.split())
 
 
 def test_main_without_dates_refuses_instead_of_using_the_default_window():

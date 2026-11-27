@@ -8,7 +8,9 @@ from storage.datasets import (
     DATASETS,
     SCHEMAS,
     DatasetContractError,
+    DatasetSpec,
     TimeSemantics,
+    _bank_spec,
     build_frame,
     get_spec,
     registry_problems,
@@ -35,28 +37,71 @@ def test_registry_problems_on_shipped_registry_is_empty():
     assert registry_problems(DATASETS) == []
 
 
+INGESTION = TimeSemantics.INGESTION_TIME
+
+
 @pytest.mark.parametrize(
     ("change", "expected"),
     [
-        ({"name": "other"}, "named 'other'"),
-        ({"natural_key": ()}, "empty natural key"),
-        ({"natural_key": ("nope",)}, "natural key not in schema"),
-        ({"required": ("amount",)}, "natural key not required"),
-        ({"required": ("id", "nope")}, "required column not in schema"),
-        ({"time_column": "nope"}, "time column not in schema"),
-        ({"reprocess_days": -1}, "negative reprocess_days"),
-        ({"time_semantics": TimeSemantics.INGESTION_TIME}, "ingestion-time dataset"),
-        ({"schema": pl.Schema()}, "empty schema"),
-        ({"sort_key": ("created_utc", "nope")}, "sort key not in schema"),
-        ({"sort_key": ("created_utc",)}, "sort key does not hold the natural key"),
+        ({"name": "other"}, ["registered under 'bronze_items' but named 'other'"]),
+        ({"layer": "lake"}, ["unknown layer 'lake'"]),
+        ({"root": ""}, ["empty root"]),
+        ({"natural_key": ()}, ["empty natural key"]),
+        (
+            {"natural_key": ("nope",)},
+            [
+                "natural key not in schema",
+                "natural key not required",
+                "sort key does not hold the natural key",
+            ],
+        ),
+        ({"required": ("amount",)}, ["natural key not required"]),
+        ({"required": ("id", "nope")}, ["required column not in schema"]),
+        ({"time_column": "nope"}, ["time column not in schema"]),
+        ({"reprocess_days": -1}, ["negative reprocess_days"]),
+        (
+            {"time_semantics": INGESTION, "reprocess_days": 1},
+            ["ingestion-time dataset with a reprocessing window"],
+        ),
+        (
+            {"schema": pl.Schema()},
+            [
+                "empty schema",
+                "natural key not in schema",
+                "required column not in schema",
+                "time column not in schema",
+                "sort key not in schema",
+            ],
+        ),
+        ({"sort_key": ("id", "nope")}, ["sort key not in schema"]),
+        ({"sort_key": ("created_utc",)}, ["sort key does not hold the natural key"]),
     ],
 )
-def test_registry_problems_with_incomplete_spec_names_the_problem(change, expected):
+def test_registry_problems_with_incomplete_spec_names_exactly_its_problems(change, expected):
     broken = dataclasses.replace(SPEC, **change)
 
     problems = registry_problems({"bronze_items": broken})
 
-    assert any(expected in problem for problem in problems), problems
+    assert problems == [f"bronze_items: {problem}" for problem in expected]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param({"reprocess_days": 0}, id="event time, no reprocessing window"),
+        pytest.param(
+            {"time_semantics": INGESTION, "reprocess_days": 0}, id="ingestion time, no window"
+        ),
+        pytest.param(
+            {"natural_key": tuple(SPEC.schema), "required": tuple(SPEC.schema), "sort_key": ()},
+            id="natural key on every column, every column required",
+        ),
+    ],
+)
+def test_registry_problems_with_spec_on_a_limit_of_its_contract_is_empty(change):
+    spec = dataclasses.replace(SPEC, **change)
+
+    assert registry_problems({"bronze_items": spec}) == []
 
 
 def test_registry_problems_with_two_datasets_on_one_prefix_reports_it():
@@ -144,6 +189,27 @@ def test_registry_problems_with_sort_key_on_every_column_is_empty():
     spec = dataclasses.replace(SPEC, sort_key=tuple(SPEC.schema))
 
     assert registry_problems({"bronze_items": spec}) == []
+
+
+def test_bank_spec_registers_a_bronze_event_time_dataset_sorted_by_event_time_then_key():
+    # Called here, not only at import: the registry is built before any mutant is active.
+    source = {"timestamp": pl.Int64, "cmdb_id": pl.String, "value": pl.Float64}
+
+    spec = _bank_spec("bronze_bank_sample", "Bank/sample", source, ("timestamp", "cmdb_id"))
+
+    schema = pl.Schema({**source, "event_time": pl.Datetime("ms", "UTC")})
+    assert spec == DatasetSpec(
+        name="bronze_bank_sample",
+        layer="bronze",
+        root="Bank/sample",
+        schema=schema,
+        natural_key=("timestamp", "cmdb_id"),
+        required=("timestamp", "cmdb_id", "value", "event_time"),
+        time_semantics=TimeSemantics.EVENT_TIME,
+        time_column="event_time",
+        reprocess_days=1,
+        sort_key=("event_time", "timestamp", "cmdb_id"),
+    )
 
 
 def test_bank_specs_add_only_event_time_and_sort_by_it_first():

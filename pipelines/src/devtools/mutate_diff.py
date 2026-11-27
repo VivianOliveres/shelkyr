@@ -4,11 +4,18 @@ mutmut has no diff option: this wrapper maps the changed lines to the functions 
 them, runs only those functions' mutants, then reports the survivors that sit on a changed
 line. mutmut works in its own `mutants/` copy, so the source files are never modified.
 
+A mutant that breaks the import of its own module is reported by mutmut as a "timeout"
+(pytest cannot collect the selected tests and exits 4, mutmut's worker turns that into exit
+code 255, which mutmut's table names "timeout"). It is killed: no test of that module can
+pass. This wrapper re-checks each "timeout" by importing the module with the mutant active
+and counts it as "killed at import" when that import raises; see `crashes_at_import`.
+
 Run from the Python project directory:  python -m devtools.mutate_diff [<base-ref>]
 Exit code: 0 no survivor on a changed line, 1 at least one, 2 the run itself failed.
 """
 
 import ast
+import os
 import re
 import subprocess
 import sys
@@ -16,6 +23,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SOURCE_ROOT = "src"
+MUTANTS_DIR = "mutants"  # mutmut's copy of the project, where it runs the tests
+# One module imports in well under a second, polars included; a mutant looping at import
+# runs into this bound and stays a timeout.
+IMPORT_TIMEOUT_S = 10.0
+# A MUTANT_UNDER_TEST that names no mutant of the module: mutmut's trampoline runs the original.
+NO_MUTANT = ""
 NOT_KILLED = {"survived", "no tests", "timeout", "suspicious"}
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _SHOW_HUNK = re.compile(r"^@@ -(\d+)")
@@ -54,9 +67,14 @@ def _defs(body: list[ast.stmt]) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
     return [node for node in body if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)]
 
 
+def module_of(path: str) -> str:
+    """The dotted module of a source file, as mutmut names it: `src/a/b.py` is `a.b`."""
+    return ".".join(Path(path).relative_to(SOURCE_ROOT).with_suffix("").parts)
+
+
 def functions_of(path: str) -> list[Function]:
     """Top-level functions and class methods: the units mutmut names."""
-    module = ".".join(Path(path).relative_to(SOURCE_ROOT).with_suffix("").parts)
+    module = module_of(path)
     body = ast.parse(Path(path).read_text()).body
     named = [(f"x_{node.name}", node) for node in _defs(body)]
     for cls in (node for node in body if isinstance(node, ast.ClassDef)):
@@ -77,8 +95,12 @@ def touched_functions(changed: dict[str, set[int]]) -> list[Function]:
 
 
 def locate_mutation(shown: str, first_line: int) -> tuple[int, str]:
-    """Absolute line and mutated text, from the output of `mutmut show` (a diff of one function)."""
-    old_line = removed_at = None
+    """Absolute line and mutated text, from the output of `mutmut show` (a diff of one function).
+
+    A mutant that only deletes (an argument removed) has no `+` line: it is placed on the
+    first removed line, its text marked `deleted: `.
+    """
+    old_line = removed_at = deleted = None
     for line in shown.splitlines():
         if hunk := _SHOW_HUNK.match(line):
             old_line = int(hunk[1])
@@ -87,9 +109,38 @@ def locate_mutation(shown: str, first_line: int) -> tuple[int, str]:
         elif line.startswith("+"):
             return first_line + (removed_at or old_line) - 1, line[1:].strip()
         else:
-            removed_at = old_line if line.startswith("-") else removed_at
+            if line.startswith("-"):
+                removed_at = old_line
+                text = line.removeprefix("-").strip()
+                deleted = deleted or (first_line + old_line - 1, f"deleted: {text}")
             old_line += 1
-    return first_line, "(could not locate the mutated line)"
+    return deleted or (first_line, "(could not locate the mutated line)")
+
+
+def _imports(module: str, mutant: str, timeout_s: float) -> bool | None:
+    """Whether `module` imports in mutmut's copy with `mutant` active; None: not in time."""
+    # mutmut's trampoline runs the mutant named by MUTANT_UNDER_TEST.
+    env = os.environ | {"MUTANT_UNDER_TEST": mutant, "PYTHONPATH": SOURCE_ROOT}
+    command = [sys.executable, "-c", "import importlib, sys; importlib.import_module(sys.argv[1])"]
+    try:
+        run = subprocess.run(
+            [*command, module], cwd=MUTANTS_DIR, env=env, capture_output=True, timeout=timeout_s
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    return run.returncode == 0
+
+
+def crashes_at_import(name: str, module: str, timeout_s: float = IMPORT_TIMEOUT_S) -> bool:
+    """Whether mutant `name` makes `module` raise on import, in mutmut's copy.
+
+    Both imports must end within `timeout_s`: a mutant looping at import is a real timeout.
+    The module must import without any mutant first, or a broken copy would make every
+    mutant of it look killed. A mutant whose crash only shows when another module imports
+    this one is not detected, and stays a timeout.
+    """
+    original = _imports(module, NO_MUTANT, timeout_s)
+    return original is True and _imports(module, name, timeout_s) is False
 
 
 def mutant_line(name: str, function: Function) -> tuple[int, str]:
@@ -125,14 +176,22 @@ def main() -> int:
         return 2
     results = results_for(functions)
     killed = sum(status == "killed" for status, _ in results.values())
-    on_changed, elsewhere = [], []
+    at_import, on_changed, elsewhere = [], [], []
     for name, (status, function) in sorted(results.items()):
-        if status in NOT_KILLED:
+        if status == "timeout" and crashes_at_import(name, module_of(function.path)):
+            at_import.append(f"  {name}")
+        elif status in NOT_KILLED:
             line, text = mutant_line(name, function)
             target = on_changed if line in changed[function.path] else elsewhere
             target.append(f"  {function.path}:{line}  {status}  {name}\n      mutant: {text}")
     survivors = len(on_changed) + len(elsewhere)
-    print(f"\nmutants: {len(results)}  killed: {killed}  not killed: {survivors}")
+    print(
+        f"\nmutants: {len(results)}  killed: {killed}  killed at import: {len(at_import)}"
+        f"  not killed: {survivors}"
+    )
+    if at_import:
+        print("killed at import (mutmut said timeout; the module raises with the mutant active):")
+        print("\n".join(at_import))
     if elsewhere:
         print("not killed, on unchanged lines of a changed function (report only):")
         print("\n".join(elsewhere))

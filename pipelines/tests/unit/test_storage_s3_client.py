@@ -1,6 +1,9 @@
+import logging
 from datetime import UTC, date, datetime
 
+import fsspec
 import polars as pl
+import pyarrow.parquet as pq
 import pytest
 
 from config import load_config
@@ -88,17 +91,58 @@ def test_write_parquet_with_sort_key_writes_rows_by_event_time_then_natural_key(
     assert s3.read_parquet([key], dataset=dataset)["log_id"].to_list() == ["b", "c", "a"]
 
 
+def test_write_parquet_compresses_every_column_with_snappy(s3, tmp_path):
+    # The output filenames say `.snappy.parquet`; the Polars default would be zstd.
+    s3.write_parquet(frame("1", "2"), KEY, dataset=DATASET)
+
+    metadata = pq.ParquetFile(tmp_path / "store" / KEY).metadata
+    row_group = metadata.row_group(0)
+    codecs = {row_group.column(i).compression for i in range(metadata.num_columns)}
+    assert codecs == {"SNAPPY"}
+
+
+def test_write_parquet_logs_the_row_count_and_the_key(s3, caplog):
+    with caplog.at_level(logging.INFO, logger="storage.s3_client"):
+        s3.write_parquet(frame("1", "2"), KEY, dataset=DATASET)
+
+    [record] = [r for r in caplog.records if r.name == "storage.s3_client"]
+    assert record.args == (2, KEY)
+    assert KEY in record.getMessage()
+
+
+SOURCE_SCHEMA = pl.Schema({"timestamp": pl.Int64, "tc": pl.String, "value": pl.Float64})
+
+
 def test_scan_csv_with_header_matching_schema_reads_declared_types(s3, tmp_path):
     path = tmp_path / "store" / "raw" / "f.csv"
     path.parent.mkdir(parents=True)
-    path.write_text("timestamp,tc\n1614787200,ServiceTest1\n")
+    # Inference would read `007` and `12` as integers: only the declared schema keeps them.
+    path.write_text("timestamp,tc,value\n1614787200,007,12\n")
 
-    df = s3.scan_csv(
-        "raw/f.csv", schema=pl.Schema({"timestamp": pl.Int64, "tc": pl.String})
-    ).collect()
+    df = s3.scan_csv("raw/f.csv", schema=SOURCE_SCHEMA).collect()
 
-    assert df.schema == pl.Schema({"timestamp": pl.Int64, "tc": pl.String})
-    assert df.rows() == [(1614787200, "ServiceTest1")]
+    assert df.schema == SOURCE_SCHEMA
+    assert df.rows() == [(1614787200, "007", 12.0)]
+
+
+def test_scan_csv_passes_the_store_credentials_to_the_scan(tmp_path, monkeypatch):
+    # Without them a scan of the object store fails; a local scan ignores them.
+    options = {"aws_region": "invented-region"}
+    s3 = S3Client(fsspec.filesystem("file"), str(tmp_path), storage_options=options)
+    (tmp_path / "f.csv").write_text("timestamp,tc,value\n1614787200,S1,1.5\n")
+    seen: list[dict | None] = []
+    scan = pl.scan_csv
+
+    def recording_scan(source, **kwargs) -> pl.LazyFrame:
+        seen.append(kwargs.get("storage_options"))
+        return scan(source, **kwargs)
+
+    monkeypatch.setattr(pl, "scan_csv", recording_scan)
+
+    rows = s3.scan_csv("f.csv", schema=SOURCE_SCHEMA).collect().rows()
+
+    assert seen == [options]
+    assert rows == [(1614787200, "S1", 1.5)]
 
 
 def test_scan_csv_with_reordered_header_refuses_instead_of_mistyping(s3, tmp_path):
