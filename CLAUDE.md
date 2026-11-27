@@ -20,10 +20,11 @@ future**, and a simple method measured honestly beats a clever one measured loos
 | detection window | the interval around t0 inside which a detection counts as finding the incident |
 | detection delay | detection time minus t0, for a detected incident |
 | normal period | replayed time outside every incident's window; a detection there is a false positive |
-| replay | emitting the telemetry of a day in event-time order, as if it were live |
+| available time | the instant a telemetry row could first be known (`available_time` in bronze): its event time, plus a span's duration or a business KPI's minute |
+| replay | emitting the telemetry of a day in available-time order, as if it were live |
 | experiment | one configuration under test (algorithms, parameters, normal state, architecture); has an experiment id |
 | replay run | one execution of an experiment on one time window; has a replay run id |
-| replay clock | the event time the replay has reached; nothing after it may be read |
+| replay clock | the available time the replay has reached; nothing after it may be read |
 | pollution | any information from after the replay clock (labels included) reaching a component under test |
 | candidate | one (component, reason, time) root cause proposed by the explainer, with its evidence |
 | backtest | a replay of labelled days scored against `record.csv` |

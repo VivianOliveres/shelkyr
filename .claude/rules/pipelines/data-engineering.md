@@ -16,9 +16,10 @@ Stack: Polars, Parquet on an S3-compatible store, layers `bronze/ silver/ gold/ 
 - The dataset (`docs/bank-dataset.md`) is copied once, byte for byte, from
   `SHELKYR_BANK_DATASET_DIR` to `raw/Bank/` in the bucket; the local files are never
   modified, and every later step reads the bucket. `bronze/Bank/` is its normalised form in
-  Parquet, one partition per source day, ready for the replayer: explicit types,
+  Parquet, one partition per day of available time, ready for the replayer: explicit types,
   timestamps in UTC in one unit (the unit of the trace timestamps changes between days),
-  rows sorted by event time. Nothing is dropped, aggregated or derived there.
+  rows sorted by available time. Nothing is dropped or aggregated there; the one derived
+  column is `available_time`.
 - A source day is a UTC+8 day and so is a partition (the partition timezone of the path
   builder); timestamps inside the data are UTC. Never derive a day from a UTC timestamp by
   hand: `storage.paths.partition_date`.

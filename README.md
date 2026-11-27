@@ -7,7 +7,7 @@ anomaly detection, root cause analysis and how to evaluate them.
 | part | what it does |
 |---|---|
 | dataset preparation (one shot, **done**) | the dataset is copied by hand to `raw/Bank/`; the step `normalize_bank` (Python) normalises it to `bronze/Bank/` |
-| replayer (Python, the orchestrator of a replay) | empties the topics, emits one time window of `bronze/Bank/` as a stream in event-time order, waits for the services to finish, scores them against the labels |
+| replayer (Python, the orchestrator of a replay) | empties the topics, emits one time window of `bronze/Bank/` as a stream in available-time order, waits for the services to finish, scores them against the labels |
 | `service-anomaly-detector` (Rust, models fitted in Python) | scores the stream and publishes detections |
 | `service-explainer` (not designed yet) | consumes detections one at a time and proposes ranked root causes (component, reason, time) with their evidence |
 | backtest (Python) | scores detections and root causes against the labelled incidents |

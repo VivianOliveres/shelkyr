@@ -132,18 +132,27 @@ No key repeats across directories, and no column of any file holds a null. Row t
 214.3 million spans once the duplicates are removed.
 
 `bronze/Bank/` is the normalised form (`.claude/decisions/storage-layout.md`): partitioned
-by event time, so four small partitions exist on days without a directory (03-03, 03-08,
-03-11, 03-22).
+by `available_time`, so small span partitions exist on days without a directory (03-03,
+03-08, 03-11, 03-22: from 16 to 303 spans). The business KPI rows at 23:59 become available
+at midnight and sit in the next day. Measured on 2026-11-27: 943 spans and 99 business KPI
+rows sit in a later day than their event time; no row lands after 03-25.
 
 ## Traps
 
 - A span's `duration` is known when the span ends, yet the row carries the start time; a
   business KPI row describes a minute that is only complete at its end. Emitting such a
-  row at its `timestamp` shows a consumer a little of the future: the replayer decides
-  when each row becomes visible.
-- The unit of `duration` is not established. It does not change on 03-23 to 03-25 when
-  the unit of `timestamp` does (its 99th percentile stays between 2,249 and 5,591 on every
-  day); one span of 03-09 has a duration of 16,996,491.
+  row at its `timestamp` shows a consumer a little of the future: bronze carries an
+  `available_time` for that (`.claude/decisions/storage-layout.md`).
+- `duration` is read as milliseconds (profile of 2026-11-27, 30 minutes of 03-04 and of
+  03-24): no child span lasts longer than its parent (0 of 74,105 pairs), a child typically
+  starts 3 ms into a parent of 87 ms, the median is 0 to 1 and the 99th percentile 301 to
+  642. Seconds would make one request in a hundred last minutes; microseconds would start
+  most children after their parent's end. The parent links are not clean: on 03-04, 8% of
+  the children start before their parent. The longest span, in the directory of 03-09,
+  has a duration of 46,705,593 (13 hours).
+- Whether a business KPI timestamp marks the start or the end of its minute cannot be read
+  from the data: the traces are a small sample of the requests (about 5,500 root spans for
+  640,000 counted requests on 03-04) and do not line up with the counts at any shift.
 
 - The components that carry labels, the ones that log and the ones that trace are three
   different sets, and the same sets on every day: this is how the system was instrumented,

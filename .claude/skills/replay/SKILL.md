@@ -41,7 +41,7 @@ A result is compared across experiments and aggregated over the replay runs of o
 2. **Start.** Open the MLflow run and publish the start-of-replay message: the two ids and
    the experiment's configuration.
 3. **Publish.** Read the window from `bronze/Bank/` and publish it to Redpanda in
-   event-time order, at the requested speed. Every message carries the experiment id and
+   available-time order, at the requested speed. Every message carries the experiment id and
    the replay run id.
 4. **Close.** Publish the end-of-replay marker, with both ids, on every topic.
 5. **Wait.** Poll the status endpoint of each service until it reports the run as done. A
@@ -58,7 +58,7 @@ A result is compared across experiments and aggregated over the replay runs of o
 - It processes messages of the current replay run id only.
 - It writes the experiment id and the replay run id as columns of every row it stores for
   a run, and in every message it publishes.
-- It exposes a status endpoint: both ids, its build version, latest event time processed,
+- It exposes a status endpoint: both ids, its build version, latest available time processed,
   done or not.
 - `service-explainer` handles one detection at a time, in the order of the detection topic.
   Open question (`.claude/decisions/architecture.md`): how what it reads besides the
@@ -90,7 +90,7 @@ in `.claude/decisions/architecture.md`. The rules that shape it:
   holds the location and a hash.
 - A normal state is fitted offline on train days and logged by version in each backtest.
   Anything recomputed during a replay comes from that run's stream: it is run state,
-  written under the replay run id with its event time.
+  written under the replay run id with its available time.
 
 ## Before starting a replay
 

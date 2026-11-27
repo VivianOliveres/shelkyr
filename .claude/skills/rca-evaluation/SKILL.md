@@ -16,7 +16,7 @@ and this section is replaced by its path.
 ## Replay integrity
 
 **1. Nothing under test reads past the replay clock.** A detector or an explainer receives
-only events whose event time is at or before the clock. This covers what is easy to miss:
+only events whose available time is at or before the clock. This covers what is easy to miss:
 
 - an aggregate, a baseline, a scaler or a seasonal profile fitted on the whole day or on
   days after the one replayed;
@@ -35,9 +35,11 @@ never imports the label reader, and a test holds that. Replaying one incident me
 replaying a time window computed from its t0, starting early enough for the detector to
 build its state.
 
-**3. Time is event time.** Detection delay, windows and ordering are computed from event
-timestamps in UTC, never from the wall clock of the machine running the replay. Units
-differ by signal (`docs/bank-dataset.md`): they are converted once, when bronze is written.
+**3. Time comes from the data.** Ordering, the replay clock, the detection time and the
+detection delay are computed from `available_time` (UTC), the instant a row could first be
+known, never from the wall clock of the machine running the replay. `event_time` says when
+the thing happened and is kept beside it. Both are written once, when bronze is written
+(`.claude/decisions/storage-layout.md`); units differ by signal (`docs/bank-dataset.md`).
 
 **4. The replay is deterministic.** Same day, same code, same configuration: the same
 detections. Events with equal timestamps have a defined order. A component that samples or
@@ -120,7 +122,7 @@ an artifact.
 ## Before writing: answer in one line each
 
 1. Which days are train, tuning and eval, and where is that assignment defined?
-2. For every input of the component under test: at what event time does it become
+2. For every input of the component under test: at what available time does it become
    available, and what guarantees it is not read earlier?
 3. Which baseline does this compete with, and on which metric?
 4. Is this scored in isolation (detection supplied) or end to end?

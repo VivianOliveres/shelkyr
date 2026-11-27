@@ -185,3 +185,35 @@ once written.
   contract to compare experiments.
 - Keeping every checkpoint of the run state: large, rarely read; a window can be replayed
   with history when a miss needs it.
+
+## 2026-11-27: One replay topic, three deliveries, a skeleton detector first
+
+**Problem**: the replayer was next to build, with no service to wait for or to score, and
+two choices open: the topic layout and the pace of a replay.
+**Decided** (by the owner, on options laid out by Claude):
+- **One topic, one partition, every signal**: the broker's order is the order of the
+  stream. One Avro schema: an envelope with the two ids, `event_time`, `available_time`
+  and a union of the message kinds (the four signals, start of replay, end of replay).
+  Messages are ordered by `available_time`, then a fixed order of the signals, then the
+  natural key, so two replays of one window publish the same bytes. The schema files live
+  with the replayer and the Rust services read the same files.
+- **Pace**: as fast as the broker accepts by default; an optional `--speed <factor>` paces
+  a replay for watching it. The speed never changes a result.
+- **Three deliveries**:
+  - A: the replayer up to the end marker (schema, experiment file and ids, reset, start,
+    publish, close), proven by an integration test that reads the topic back.
+  - C (asked by the owner): the crate `service-anomaly-detector` as a skeleton that
+    consumes the topic, decodes the messages, follows the start and end messages, logs
+    what it receives and exposes the status endpoint; the replayer gains its wait step. It
+    writes nothing to Postgres yet and grows into the detector. Proven by an end-to-end
+    replay of a short window.
+  - B: the ONE scoring module, the baselines and the score step, with the first real
+    detector.
+**Rejected**:
+- One topic per signal with clock messages (Claude's recommendation): closer to a real
+  platform and it tells a missing row from a late one, but the detector must merge four
+  streams. The owner chose the simpler consumer.
+- A throwaway crate for the skeleton: the consumer the architecture names is the detector.
+**Open**: how a detector tells a missing business KPI minute from a late one now that no
+clock message exists (the next message of any signal moves the clock); the questions on
+the explainer of the 2026-11-26 entries.
