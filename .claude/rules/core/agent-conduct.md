@@ -69,7 +69,7 @@ before implementing (`.claude/decisions/README.md`).
   Dropping a table or a database, deleting a topic, deleting objects outside a step's own
   delete-before-write, changing a schedule, a real send (send-side CLIs are dry-run by
   default). The one exception is the reset the replayer runs at the start of a replay
-  (the `replay` skill): emptying the replay topics is its purpose. Deleting old run state from Postgres is not
-  part of it and stays a hand-back.
+  (the `replay` skill): emptying the replay topics is its purpose. Deleting old run state
+  from Postgres is not part of it and stays a hand-back.
 
 Give the options and your recommendation.
