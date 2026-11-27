@@ -35,3 +35,21 @@ partition; timestamps inside the data are UTC. Chosen by Claude during setup, to
 confirmed by the owner before the first bronze write.
 **Rejected**: UTC partitions, which split every source day over two partitions and every
 incident day of the labels over two as well.
+
+## 2026-11-27: First start of the stack: two tables, a smoke test, a manual raw copy
+
+**Problem**: the stack had never been started; the plan needed a first step that proves
+the services, their logins and the isolation before any pipeline or service is written.
+**Decided** (by the owner, on Claude's proposal unless stated):
+- The first migration creates `experiment` and `replay_run` only, the two tables whose
+  shape is settled; the others come with the first detector.
+- The check of every login is a repeatable smoke test (`just smoke`), which also checks
+  the container prefix and the port range.
+- The raw dataset is copied to `raw/Bank/` by hand, once, with the S3 client of the
+  compose file (`.DS_Store` files excluded). The owner's choice: a one-shot copy needs no
+  code; the real code starts with the normalisation pipeline.
+- No topic is created: their layout is open and belongs with the replayer.
+**Rejected**:
+- All seven tables up front: five of them would be rewritten once a detector exists.
+- A pipeline step for the raw copy, with the path builder and checksums (Claude's
+  proposal): rejected by the owner as code for something done once.

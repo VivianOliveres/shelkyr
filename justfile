@@ -69,6 +69,10 @@ ps:
 logs service:
     {{compose}} logs -f --tail 100 {{service}}
 
+# Check the running stack: every login, a refused wrong login, isolation (needs `just up`)
+smoke:
+    scripts/smoke-stack.sh
+
 # Validate the compose file (all profiles) and run the compose lint
 compose-check:
     scripts/compose-check.sh
