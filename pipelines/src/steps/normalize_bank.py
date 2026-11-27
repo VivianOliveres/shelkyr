@@ -3,31 +3,41 @@
 Writes the four telemetry datasets under `bronze/Bank/` and the incidents of `record.csv`
 under `bronze/labels/Bank/incident/` (`query.csv` is not ingested).
 
-- A partition holds the rows whose EVENT TIME falls in its day (partition timezone), whatever
-  source directory they come from: day D reads the directories D-1, D and D+1 that exist.
 - Source columns are kept as read; `event_time` (UTC, ms) is added from `timestamp`, whose
   unit (seconds or milliseconds) is detected per file from the magnitude of its values.
+  Telemetry also gets `available_time`, the instant the row could first be known (rules:
+  `storage.datasets.bank_availability_delay`); a row without one, or known before its
+  event time (a null or negative `duration`), fails the step.
+- A partition holds the rows whose AVAILABLE TIME falls in its day (partition timezone; the
+  event time for the labels), sorted by it then by the natural key, whatever source
+  directory they come from: day D reads the directories D-1, D and D+1 that exist. A file
+  with a row available outside the three days that read it fails the step: the row would
+  be lost. A run covering every day the rows fall in writes each distinct row exactly once.
 - Exact duplicate rows are removed and counted; two different rows on one natural key fail.
 - Empty source: the dataset is frozen, so a day with no row is trusted. Its prior files are
   deleted and it gets its `_SUCCESS` marker and no file. A failed read raises before the
   partition is touched.
 
-Run: `just step normalize_bank --start-date 2021-03-03 --end-date 2021-03-25`
+Run: `just step normalize_bank --start-date 2021-03-03 --end-date 2021-03-26`
 """
 
 import argparse
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
+from typing import Any
 
 import polars as pl
 
 from config import get_config
 from steps.cli import build_step_parser, resolve_date_range
 from storage.datasets import (
+    BANK_AVAILABLE_TIME,
     BANK_EVENT_TIME,
     BANK_EVENT_TIME_TYPE,
     DatasetContractError,
+    bank_availability_delay,
+    bank_available_time,
     get_spec,
 )
 from storage.frames import check_control_total
@@ -65,6 +75,8 @@ PLAUSIBLE_FROM = datetime(2021, 3, 1, tzinfo=UTC)
 PLAUSIBLE_UNTIL = datetime(2021, 4, 1, tzinfo=UTC)
 # The macOS metadata file the dataset ships in its telemetry directory.
 IGNORED_ENTRIES = frozenset({".DS_Store"})
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+MILLISECOND = timedelta(milliseconds=1)
 
 
 class SourceDataError(ValueError):
@@ -87,21 +99,24 @@ class SourceFile:
     key: str
     rows: int
     unit: TimestampUnit
-    first: datetime  # event time of its earliest row
-    last: datetime  # event time of its latest row
+    # The column that places a row in its partition, and its first and last value in the file.
+    time_column: str
+    first: datetime
+    last: datetime
 
 
 @dataclass(frozen=True)
 class DayCounts:
-    rows_in_day: int  # rows whose event time falls in the day, before deduplication
+    rows_in_day: int  # rows the day's time column places in it, before deduplication
     duplicates: int  # exact duplicates removed
     rows_written: int  # rows of the written file (or that a dry run would write)
 
 
 def source_schema(dataset: str) -> pl.Schema:
-    """The columns of the raw file: the registered schema without the added event time."""
+    """The columns of the raw file: the registered schema without the columns bronze adds."""
+    added = (BANK_EVENT_TIME, BANK_AVAILABLE_TIME)
     schema = get_spec(dataset).schema
-    return pl.Schema({name: dtype for name, dtype in schema.items() if name != BANK_EVENT_TIME})
+    return pl.Schema({name: dtype for name, dtype in schema.items() if name not in added})
 
 
 def detect_unit(source: str, low: float, high: float) -> TimestampUnit:
@@ -143,6 +158,10 @@ def _epoch_to_instant(value: int, unit: TimestampUnit) -> datetime:
     return datetime.fromtimestamp(value / unit.per_second, tz=UTC)
 
 
+def _epoch_ms_to_instant(value: int) -> datetime:
+    return EPOCH + value * MILLISECOND  # exact, where a float division may round
+
+
 class RawBank:
     """The raw Bank copy as one run sees it: its telemetry directories, each file profiled once."""
 
@@ -153,7 +172,7 @@ class RawBank:
 
     def source_file(self, key: str, dataset: str) -> SourceFile:
         if key not in self._files:
-            self._files[key] = _profile(self.s3, key, source_schema(dataset))
+            self._files[key] = _profile(self.s3, key, dataset)
         return self._files[key]
 
 
@@ -169,67 +188,130 @@ def _list_directories(s3: S3Client) -> list[date]:
     return directories
 
 
-def _profile(s3: S3Client, key: str, schema: pl.Schema) -> SourceFile:
+def _profile(s3: S3Client, key: str, dataset: str) -> SourceFile:
     """Count, unit and time span of one file: one scan, before any of its rows is used."""
     ts = pl.col(SOURCE_TIMESTAMP)
     as_float = ts.cast(pl.Float64)  # exact: epoch milliseconds of 2021 fit in 53 bits
     is_integral = as_float.is_finite() & (as_float == as_float.floor())
+    delay = bank_availability_delay(dataset)
     stats = (
-        s3.scan_csv(key, schema=schema)
+        s3.scan_csv(key, schema=source_schema(dataset))
         .select(
             pl.len().alias("rows"),
+            ts.null_count().alias("null_timestamps"),
             ts.min().alias("low"),
             ts.max().alias("high"),
             ts.filter(~is_integral).first().alias("non_integral"),
+            *_availability_stats(dataset, delay),
         )
         .collect()
         .row(named=True)  # one row: an aggregate; any other count raises
     )
     if not stats["rows"]:
         raise SourceDataError(f"{key}: no row. Every file of the frozen dataset has rows")
+    if stats["null_timestamps"]:
+        raise SourceDataError(
+            f"{key}: {stats['null_timestamps']} row(s) with a null timestamp, so no partition. "
+            "Expected one in every row"  # pragma: no mutate - error wording is not asserted
+        )
     if stats["non_integral"] is not None:
         raise SourceDataError(f"{key}: timestamp {stats['non_integral']} is not an integer")
     unit = detect_unit(key, stats["low"], stats["high"])
-    source = SourceFile(
-        key=key,
-        rows=stats["rows"],
-        unit=unit,
-        first=_epoch_to_instant(int(stats["low"]), unit),
-        last=_epoch_to_instant(int(stats["high"]), unit),
-    )
+    first = _epoch_to_instant(int(stats["low"]), unit)
+    last = _epoch_to_instant(int(stats["high"]), unit)
     logger.info(
         "%s: %d rows, unit %s, from %s to %s",  # pragma: no mutate - log wording
         key,
-        source.rows,
+        stats["rows"],
         unit,
-        source.first,
-        source.last,
+        first,
+        last,
     )
-    return source
+    if delay is not None:  # a telemetry row is placed by its available time, not its event
+        first, last = _available_range(key, delay, stats, unit)
+    return SourceFile(key, stats["rows"], unit, get_spec(dataset).time_column, first, last)
+
+
+def _availability_stats(dataset: str, delay: pl.Expr | None) -> list[pl.Expr]:
+    """The aggregates of the availability delay and time, for a dataset that has them.
+
+    The unit of the file is detected from this same scan, so the range of `available_time`
+    is computed under each unit and the detected one is kept: one pass over a file of
+    several GB. It is aggregated as epoch milliseconds: the wrong unit can give an instant
+    a Python datetime cannot hold.
+    """
+    if delay is None:
+        return []
+    stats = [
+        delay.null_count().alias("null_delays"),
+        delay.min().alias("delay_first"),
+        delay.max().alias("delay_last"),
+    ]
+    for unit in TimestampUnit:
+        epoch_ms = bank_available_time(dataset, event_time(unit)).dt.epoch("ms")
+        stats += [epoch_ms.min().alias(f"first_{unit}"), epoch_ms.max().alias(f"last_{unit}")]
+    return stats
+
+
+def _available_range(
+    key: str, delay: pl.Expr, stats: dict[str, Any], unit: TimestampUnit
+) -> tuple[datetime, datetime]:
+    """The first and last `available_time` of a file; fails on a row without one or known early."""
+    if stats["null_delays"]:
+        raise SourceDataError(
+            f"{key}: {stats['null_delays']} row(s) with a null {_delay_source(delay)}, so no "
+            f"{BANK_AVAILABLE_TIME}. "
+            "Expected a value in every row"  # pragma: no mutate - error wording is not asserted
+        )
+    if stats["delay_first"] < timedelta(0):
+        raise SourceDataError(
+            f"{key}: {_delay_source(delay)} gives a delay of "
+            f"{stats['delay_first'] // MILLISECOND} ms, "
+            "a row known before it happens. "  # pragma: no mutate - error wording is not asserted
+            "Expected 0 ms or more"  # pragma: no mutate - error wording is not asserted
+        )
+    first = _epoch_ms_to_instant(stats[f"first_{unit}"])
+    last = _epoch_ms_to_instant(stats[f"last_{unit}"])
+    logger.info(
+        "%s: availability delay from %s to %s, %s from %s to %s",  # pragma: no mutate - log wording
+        key,
+        stats["delay_first"],
+        stats["delay_last"],
+        BANK_AVAILABLE_TIME,
+        first,
+        last,
+    )
+    return first, last
+
+
+def _delay_source(delay: pl.Expr) -> str:
+    """The source column of a delay that can be null or negative: no rule reads more than one."""
+    (column,) = delay.meta.root_names()
+    return column
 
 
 def _require_near_directory(source: SourceFile, directory: date) -> None:
-    """Day D reads only D-1, D and D+1: a row further from its directory would be lost."""
+    """Day D reads only D-1, D and D+1: a row placed further from its directory would be lost."""
     earliest, _ = partition_bounds(directory - timedelta(days=1))
     _, latest = partition_bounds(directory + timedelta(days=1))
     if source.first < earliest or source.last >= latest:
         raise SourceDataError(
-            f"{source.key}: rows from {source.first} to {source.last}, more than one day from "
-            f"its directory {directory}. Expected every row from {earliest} to before {latest}"
+            f"{source.key}: {source.time_column} from {source.first} to "
+            f"{source.last}, more than one day from its directory {directory}. "
+            f"Expected every row from {earliest} to before {latest}"
         )
 
 
 def scan_day(s3: S3Client, source: SourceFile, dataset: str, day: date) -> pl.LazyFrame:
-    """The rows of one file whose event time falls in `day`, with `event_time` added."""
+    """The rows of one file that the dataset's time column places in `day`, columns added."""
     start, end = partition_bounds(day)
-    ts = pl.col(SOURCE_TIMESTAMP)
-    low = int(start.timestamp()) * source.unit.per_second
-    high = int(end.timestamp()) * source.unit.per_second
-    return (
-        s3.scan_csv(source.key, schema=source_schema(dataset))
-        .filter((ts >= low) & (ts < high))
-        .with_columns(event_time(source.unit))
+    rows = s3.scan_csv(source.key, schema=source_schema(dataset)).with_columns(
+        event_time(source.unit)
     )
+    if source.time_column == BANK_AVAILABLE_TIME:
+        rows = rows.with_columns(bank_available_time(dataset, pl.col(BANK_EVENT_TIME)))
+    time = pl.col(source.time_column)
+    return rows.filter((time >= start) & (time < end))
 
 
 def read_telemetry_day(raw: RawBank, dataset: str, day: date) -> pl.DataFrame:
@@ -315,22 +397,49 @@ def output_key(dataset: str, day: date) -> str:
 
 
 def _verify_written(s3: S3Client, dataset: str, day: date, *, expected_rows: int) -> None:
-    """The file just written holds the rows built, all inside its day."""
+    """The file just written holds the rows built, inside its day, in order, none known early."""
     key = output_key(dataset, day)
-    column = pl.col(BANK_EVENT_TIME)
+    column = get_spec(dataset).time_column
+    time, event = pl.col(column), pl.col(BANK_EVENT_TIME)
+    start, end = partition_bounds(day)
     found = (
         s3.scan_parquet([key], dataset=dataset)
-        .select(pl.len().alias("rows"), column.min().alias("first"), column.max().alias("last"))
+        .select(
+            pl.len().alias("rows"),
+            time.min().alias("first"),
+            time.max().alias("last"),
+            (time.diff() < 0).sum().alias("out_of_order"),
+            (time < event).sum().alias("before_event"),
+            (event < start).sum().alias("earlier_day"),
+        )
         .collect()
         .row(named=True)  # one row: an aggregate; any other count raises
     )
     check_control_total(f"{dataset} rows {day}", expected_rows, found["rows"])
-    start, end = partition_bounds(day)
     if found["first"] < start or found["last"] >= end:
         raise DatasetContractError(
-            f"{key}: event time from {found['first']} to {found['last']}, "
+            f"{key}: {column} from {found['first']} to {found['last']}, "
             f"expected from {start} to before {end}"
         )
+    if found["out_of_order"]:
+        raise DatasetContractError(
+            f"{key}: {found['out_of_order']} row(s) out of order on {column}. "
+            "Expected the rows sorted by it"  # pragma: no mutate - error wording is not asserted
+        )
+    if found["before_event"]:
+        raise DatasetContractError(
+            f"{key}: {found['before_event']} row(s) available before their event time. "
+            f"Expected {column} at or after {BANK_EVENT_TIME}"
+        )
+    logger.info(
+        "%s: %d rows from %s to %s, %d of them with an event "  # pragma: no mutate - log wording
+        "time in an earlier day",  # pragma: no mutate - log wording
+        key,
+        found["rows"],
+        found["first"],
+        found["last"],
+        found["earlier_day"],
+    )
 
 
 def normalize_day(raw: RawBank, dataset: str, day: date, *, dry_run: bool) -> DayCounts:

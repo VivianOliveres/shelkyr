@@ -1,5 +1,5 @@
 import dataclasses
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import polars as pl
 import pytest
@@ -11,6 +11,8 @@ from storage.datasets import (
     DatasetSpec,
     TimeSemantics,
     _bank_spec,
+    bank_availability_delay,
+    bank_available_time,
     build_frame,
     get_spec,
     registry_problems,
@@ -212,10 +214,75 @@ def test_bank_spec_registers_a_bronze_event_time_dataset_sorted_by_event_time_th
     )
 
 
-def test_bank_specs_add_only_event_time_and_sort_by_it_first():
-    spec = get_spec("bronze_bank_trace_span")
+def test_bank_spec_of_a_telemetry_dataset_adds_available_time_and_places_rows_by_it():
+    source = {"timestamp": pl.Int64, "span_id": pl.String, "duration": pl.Int64}
+
+    spec = _bank_spec("bronze_bank_trace_span", "Bank/sample", source, ("span_id",))
+
+    instant = pl.Datetime("ms", "UTC")
+    assert spec.schema == pl.Schema({**source, "event_time": instant, "available_time": instant})
+    assert spec.required == tuple(spec.schema)
+    assert spec.time_column == "available_time"
+    assert spec.sort_key == ("available_time", "span_id")
+
+
+@pytest.mark.parametrize(
+    "dataset",
+    [
+        "bronze_bank_metric_app",
+        "bronze_bank_metric_container",
+        "bronze_bank_log_service",
+        "bronze_bank_trace_span",
+    ],
+)
+def test_bank_telemetry_specs_end_with_event_and_available_time_sorted_by_available_time(
+    dataset,
+):
+    spec = get_spec(dataset)
+
+    assert list(spec.schema)[-2:] == ["event_time", "available_time"]
+    assert spec.schema["available_time"] == pl.Datetime("ms", "UTC")
+    assert spec.sort_key == ("available_time", *spec.natural_key)
+    assert spec.time_column == "available_time"
+
+
+def test_bank_labels_spec_has_no_available_time_and_stays_sorted_by_event_time():
+    spec = get_spec("bronze_labels_bank_incident")
 
     assert list(spec.schema)[-1] == "event_time"
-    assert spec.schema["event_time"] == pl.Datetime("ms", "UTC")
-    assert spec.sort_key == ("event_time", "span_id")
-    assert spec.required == tuple(spec.schema)
+    assert "available_time" not in spec.schema
+    assert spec.sort_key == ("event_time", "timestamp", "component")
+    assert spec.time_column == "event_time"
+
+
+EVENT = datetime(2021, 3, 4, 2, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("dataset", "delay"),
+    [
+        pytest.param("bronze_bank_metric_app", timedelta(minutes=1), id="metric_app"),
+        pytest.param("bronze_bank_metric_container", timedelta(0), id="metric_container"),
+        pytest.param("bronze_bank_log_service", timedelta(0), id="log_service"),
+        pytest.param("bronze_bank_trace_span", timedelta(milliseconds=4321), id="trace_span"),
+    ],
+)
+def test_bank_available_time_adds_each_dataset_delay_to_the_event_time(dataset, delay):
+    events = pl.DataFrame(
+        {"event_time": [EVENT], "duration": [4321]},
+        schema={"event_time": pl.Datetime("ms", "UTC"), "duration": pl.Int64},
+    )
+
+    found = events.select(bank_available_time(dataset, pl.col("event_time")))
+
+    assert found.schema == pl.Schema({"available_time": pl.Datetime("ms", "UTC")})
+    assert found["available_time"].to_list() == [EVENT + delay]
+
+
+def test_bank_availability_delay_of_the_labels_is_none():
+    assert bank_availability_delay("bronze_labels_bank_incident") is None
+
+
+def test_bank_available_time_of_the_labels_fails_naming_the_dataset():
+    with pytest.raises(DatasetContractError, match="bronze_labels_bank_incident: no availability"):
+        bank_available_time("bronze_labels_bank_incident", pl.col("event_time"))

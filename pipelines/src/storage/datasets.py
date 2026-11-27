@@ -50,16 +50,55 @@ class DatasetSpec:
         return f"{self.prefix(day)}/{pattern}"
 
 
-# The one column bronze adds to a Bank file: the source `timestamp` as a UTC instant.
+# The columns bronze adds to a Bank file: the source `timestamp` as a UTC instant, and for
+# telemetry the instant a consumer could first have known the row. Both at one type.
 BANK_EVENT_TIME = "event_time"
+BANK_AVAILABLE_TIME = "available_time"
 BANK_EVENT_TIME_TYPE = pl.Datetime("ms", "UTC")
+
+
+def bank_availability_delay(dataset: str) -> pl.Expr | None:
+    """How long after its event time a row of `dataset` becomes available; None: no such time.
+
+    The one definition of the rules (`.claude/decisions/storage-layout.md`, 2026-11-27). A
+    span is known when it ends; a business KPI row describes a minute, assumed to start at
+    its timestamp: at worst it is seen a minute late, never early. The labels have none.
+    """
+    # Added to an instant, a duration takes the instant's unit: no `time_unit` is needed.
+    zero = pl.duration()
+    delays = {
+        "bronze_bank_metric_app": pl.duration(minutes=1),
+        "bronze_bank_metric_container": zero,
+        "bronze_bank_log_service": zero,
+        "bronze_bank_trace_span": pl.duration(milliseconds=pl.col("duration")),
+    }
+    return delays.get(dataset)
+
+
+def bank_available_time(dataset: str, event: pl.Expr) -> pl.Expr:
+    """The `available_time` of each row of `dataset`, from its event time `event`."""
+    delay = bank_availability_delay(dataset)
+    if delay is None:
+        raise DatasetContractError(
+            f"{dataset}: no availability time. Expected a telemetry dataset of bronze/Bank/"
+        )
+    return (event + delay).alias(BANK_AVAILABLE_TIME)
 
 
 def _bank_spec(
     name: str, root: str, source: dict[str, PolarsDataType], key: tuple[str, ...]
 ) -> DatasetSpec:
-    """A Bank file in bronze: its source columns as read, plus `event_time`, nothing null."""
-    schema = pl.Schema({**source, BANK_EVENT_TIME: BANK_EVENT_TIME_TYPE})
+    """A Bank file in bronze: its source columns as read, plus `event_time`, nothing null.
+
+    A dataset with an availability rule also gets `available_time`, which places its rows
+    in partitions and orders them: the order of the replayed stream.
+    """
+    added = {BANK_EVENT_TIME: BANK_EVENT_TIME_TYPE}
+    time_column = BANK_EVENT_TIME
+    if bank_availability_delay(name) is not None:
+        added[BANK_AVAILABLE_TIME] = BANK_EVENT_TIME_TYPE
+        time_column = BANK_AVAILABLE_TIME
+    schema = pl.Schema({**source, **added})
     return DatasetSpec(
         name=name,
         layer="bronze",
@@ -68,11 +107,11 @@ def _bank_spec(
         natural_key=key,
         required=tuple(schema),
         time_semantics=TimeSemantics.EVENT_TIME,
-        time_column=BANK_EVENT_TIME,
+        time_column=time_column,
         # A source directory holds rows of the day before its own.
         reprocess_days=1,
-        # The replayer emits in event-time order; the key breaks ties deterministically.
-        sort_key=(BANK_EVENT_TIME, *key),
+        # The key breaks ties deterministically.
+        sort_key=(time_column, *key),
     )
 
 
