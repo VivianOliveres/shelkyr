@@ -21,6 +21,10 @@ setup:
 test:
     cd pipelines && uv run pytest tests/unit -q
 
+# Run one pipeline step with the environment: `just step normalize_bank --start-date 2021-03-05 --end-date 2021-03-05`
+step name *args:
+    cd pipelines/src && uv run python -m steps.{{name}} {{args}}
+
 # Python integration tests: need `just up` first
 test-integration:
     cd pipelines && uv run pytest tests/integration -q

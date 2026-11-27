@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
@@ -65,3 +65,41 @@ def test_iter_days_over_range_includes_both_ends():
 def test_iter_days_with_end_before_start_raises():
     with pytest.raises(ValueError, match="before start"):
         list(paths.iter_days(DAY, date(2026, 2, 28)))
+
+
+@pytest.mark.parametrize("zone", ["Asia/Shanghai", "Europe/Paris"])
+def test_partition_bounds_agree_with_partition_date_on_both_edges(zone, monkeypatch):
+    monkeypatch.setenv("SHELKYR_PARTITION_TIMEZONE", zone)
+    get_config.cache_clear()
+    day = date(2021, 3, 28)  # a daylight-saving change in Paris
+
+    start, end = paths.partition_bounds(day)
+
+    edges = [paths.partition_date(start), paths.partition_date(end - timedelta(milliseconds=1))]
+    after = paths.partition_date(end)
+    get_config.cache_clear()
+    assert start.tzinfo is UTC and end.tzinfo is UTC
+    assert edges == [day, day]
+    assert after == day + timedelta(days=1)
+
+
+def test_partition_bounds_in_shanghai_start_at_sixteen_utc_the_day_before(monkeypatch):
+    monkeypatch.setenv("SHELKYR_PARTITION_TIMEZONE", "Asia/Shanghai")
+    get_config.cache_clear()
+
+    start, end = paths.partition_bounds(date(2021, 3, 4))
+
+    get_config.cache_clear()
+    assert (int(start.timestamp()), int(end.timestamp())) == (1614787200, 1614873600)
+
+
+def test_raw_bank_telemetry_key_names_the_directory_of_the_day():
+    key = paths.raw_bank_telemetry_key(date(2021, 3, 4), "metric/metric_app.csv")
+
+    assert key == "raw/Bank/telemetry/2021_03_04/metric/metric_app.csv"
+    assert paths.raw_bank_directory_day("2021_03_04") == date(2021, 3, 4)
+
+
+def test_raw_bank_directory_day_with_other_name_raises():
+    with pytest.raises(ValueError, match="'notes': expected YYYY_MM_DD"):
+        paths.raw_bank_directory_day("notes")

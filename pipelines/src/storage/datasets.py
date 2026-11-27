@@ -8,6 +8,7 @@ from datetime import date
 from enum import StrEnum
 
 import polars as pl
+from polars._typing import PolarsDataType
 
 from storage.paths import LAYERS, PARQUET_GLOB, Layer, day_prefix
 
@@ -34,6 +35,13 @@ class DatasetSpec:
     time_semantics: TimeSemantics
     time_column: str
     reprocess_days: int  # days before the newest one that a scheduled run rewrites (late rows)
+    # Row order of a written file. Empty means the natural key; any other value must hold
+    # every natural-key column, so the order is total and a re-run writes the same file.
+    sort_key: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.sort_key:
+            object.__setattr__(self, "sort_key", self.natural_key)
 
     def prefix(self, day: date, hour: int | None = None) -> str:
         return day_prefix(self.layer, self.root, day, hour)
@@ -41,6 +49,93 @@ class DatasetSpec:
     def glob(self, day: date, pattern: str = PARQUET_GLOB) -> str:
         return f"{self.prefix(day)}/{pattern}"
 
+
+# The one column bronze adds to a Bank file: the source `timestamp` as a UTC instant.
+BANK_EVENT_TIME = "event_time"
+BANK_EVENT_TIME_TYPE = pl.Datetime("ms", "UTC")
+
+
+def _bank_spec(
+    name: str, root: str, source: dict[str, PolarsDataType], key: tuple[str, ...]
+) -> DatasetSpec:
+    """A Bank file in bronze: its source columns as read, plus `event_time`, nothing null."""
+    schema = pl.Schema({**source, BANK_EVENT_TIME: BANK_EVENT_TIME_TYPE})
+    return DatasetSpec(
+        name=name,
+        layer="bronze",
+        root=root,
+        schema=schema,
+        natural_key=key,
+        required=tuple(schema),
+        time_semantics=TimeSemantics.EVENT_TIME,
+        time_column=BANK_EVENT_TIME,
+        # A source directory holds rows of the day before its own.
+        reprocess_days=1,
+        # The replayer emits in event-time order; the key breaks ties deterministically.
+        sort_key=(BANK_EVENT_TIME, *key),
+    )
+
+
+_BANK_SPECS = (
+    _bank_spec(
+        "bronze_bank_metric_app",
+        "Bank/metric_app",
+        {
+            "timestamp": pl.Int64,
+            "rr": pl.Float64,
+            "sr": pl.Float64,
+            "cnt": pl.Int64,
+            "mrt": pl.Float64,
+            "tc": pl.String,
+        },
+        ("timestamp", "tc"),
+    ),
+    _bank_spec(
+        "bronze_bank_metric_container",
+        "Bank/metric_container",
+        {"timestamp": pl.Int64, "cmdb_id": pl.String, "kpi_name": pl.String, "value": pl.Float64},
+        ("timestamp", "cmdb_id", "kpi_name"),
+    ),
+    _bank_spec(
+        "bronze_bank_log_service",
+        "Bank/log_service",
+        {
+            "log_id": pl.String,
+            "timestamp": pl.Int64,
+            "cmdb_id": pl.String,
+            "log_name": pl.String,
+            "value": pl.String,
+        },
+        ("log_id",),
+    ),
+    _bank_spec(
+        "bronze_bank_trace_span",
+        "Bank/trace_span",
+        {
+            "timestamp": pl.Int64,
+            "cmdb_id": pl.String,
+            "parent_id": pl.String,
+            "span_id": pl.String,
+            "trace_id": pl.String,
+            "duration": pl.Int64,
+        },
+        ("span_id",),
+    ),
+    # The labels: outside `Bank/`, the prefix the replayer reads. `timestamp` stays the float
+    # the file holds (`1614841020.0`); `datetime` is UTC+8 wall time, kept as written.
+    _bank_spec(
+        "bronze_labels_bank_incident",
+        "labels/Bank/incident",
+        {
+            "level": pl.String,
+            "component": pl.String,
+            "timestamp": pl.Float64,
+            "datetime": pl.String,
+            "reason": pl.String,
+        },
+        ("timestamp", "component"),
+    ),
+)
 
 DATASETS: dict[str, DatasetSpec] = {
     "bronze_items": DatasetSpec(
@@ -63,6 +158,7 @@ DATASETS: dict[str, DatasetSpec] = {
         time_column="created_utc",
         reprocess_days=3,
     ),
+    **{spec.name: spec for spec in _BANK_SPECS},
 }
 
 SCHEMAS: dict[str, pl.Schema] = {name: spec.schema for name, spec in DATASETS.items()}
@@ -119,6 +215,8 @@ def _spec_problems(key: str, spec: DatasetSpec) -> list[str]:
         "required column not in schema": not set(spec.required) <= set(spec.schema),
         "natural key not required": not set(spec.natural_key) <= set(spec.required),
         "time column not in schema": spec.time_column not in spec.schema,
+        "sort key not in schema": not set(spec.sort_key) <= set(spec.schema),
+        "sort key does not hold the natural key": not set(spec.natural_key) <= set(spec.sort_key),
         "negative reprocess_days": spec.reprocess_days < 0,
         # A fixed past would make the lateness window meaningless.
         "ingestion-time dataset with a reprocessing window": (

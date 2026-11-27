@@ -51,6 +51,71 @@ def test_write_parquet_with_unordered_rows_writes_them_sorted_by_natural_key(s3)
     assert s3.read_parquet([KEY], dataset=DATASET)["id"].to_list() == ["1", "2", "3"]
 
 
+def test_write_parquet_with_sort_key_writes_rows_by_event_time_then_natural_key(s3):
+    dataset = "bronze_bank_log_service"
+    spec = DATASETS[dataset]
+    noon, later = datetime(2021, 3, 4, 4, tzinfo=UTC), datetime(2021, 3, 4, 5, tzinfo=UTC)
+    rows = [
+        {
+            "log_id": "a",
+            "timestamp": 1,
+            "cmdb_id": "c",
+            "log_name": "gc",
+            "value": "v",
+            "event_time": later,
+        },
+        {
+            "log_id": "c",
+            "timestamp": 1,
+            "cmdb_id": "c",
+            "log_name": "gc",
+            "value": "v",
+            "event_time": noon,
+        },
+        {
+            "log_id": "b",
+            "timestamp": 1,
+            "cmdb_id": "c",
+            "log_name": "gc",
+            "value": "v",
+            "event_time": noon,
+        },
+    ]
+    key = f"{spec.prefix(date(2021, 3, 4))}/part-00000.parquet"
+
+    s3.write_parquet(build_frame(dataset, rows), key, dataset=dataset)
+
+    assert s3.read_parquet([key], dataset=dataset)["log_id"].to_list() == ["b", "c", "a"]
+
+
+def test_scan_csv_with_header_matching_schema_reads_declared_types(s3, tmp_path):
+    path = tmp_path / "store" / "raw" / "f.csv"
+    path.parent.mkdir(parents=True)
+    path.write_text("timestamp,tc\n1614787200,ServiceTest1\n")
+
+    df = s3.scan_csv(
+        "raw/f.csv", schema=pl.Schema({"timestamp": pl.Int64, "tc": pl.String})
+    ).collect()
+
+    assert df.schema == pl.Schema({"timestamp": pl.Int64, "tc": pl.String})
+    assert df.rows() == [(1614787200, "ServiceTest1")]
+
+
+def test_scan_csv_with_reordered_header_refuses_instead_of_mistyping(s3, tmp_path):
+    path = tmp_path / "store" / "raw" / "f.csv"
+    path.parent.mkdir(parents=True)
+    path.write_text("tc,timestamp\nServiceTest1,1614787200\n")
+    schema = pl.Schema({"timestamp": pl.Int64, "tc": pl.String})
+
+    with pytest.raises(DatasetContractError, match=r"raw/f\.csv: header \['tc', 'timestamp'\]"):
+        s3.scan_csv("raw/f.csv", schema=schema)
+
+
+def test_scan_csv_with_non_csv_key_refuses(s3):
+    with pytest.raises(ValueError, match="Not a CSV object key"):
+        s3.scan_csv("raw/*.csv", schema=pl.Schema({"a": pl.Int64}))
+
+
 def test_write_parquet_with_duplicate_natural_key_refuses_and_writes_nothing(s3):
     with pytest.raises(DatasetContractError, match="duplicate"):
         s3.write_parquet(frame("1", "1"), KEY, dataset=DATASET)

@@ -4,7 +4,7 @@ Keys are relative to the bucket; the IO door (`storage.s3_client.S3Client`) adds
 """
 
 from collections.abc import Iterator
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -19,6 +19,11 @@ SUCCESS_MARKER = "_SUCCESS"
 # Outside every layer root, so no reader glob can ever pick a backup up as data.
 BACKUP_ROOT = "_backup"
 
+# The byte copy of the Bank dataset: not a layer, written once, read by the bronze step.
+RAW_BANK_RECORD = "raw/Bank/record.csv"
+RAW_BANK_TELEMETRY = "raw/Bank/telemetry"
+_RAW_BANK_DIRECTORY = "%Y_%m_%d"
+
 
 def partition_timezone() -> ZoneInfo:
     """The single timezone of every partition key. Timestamps inside the data stay UTC."""
@@ -30,6 +35,27 @@ def partition_date(moment: datetime) -> date:
     if moment.tzinfo is None:
         raise ValueError(f"Naive datetime {moment!r}: a partition date needs an aware instant")
     return moment.astimezone(partition_timezone()).date()
+
+
+def partition_bounds(day: date) -> tuple[datetime, datetime]:
+    """The instants, in UTC, where the partition `day` starts (included) and ends (excluded)."""
+    zone = partition_timezone()
+    start = datetime.combine(day, time(), tzinfo=zone)
+    end = datetime.combine(day + timedelta(days=1), time(), tzinfo=zone)
+    return start.astimezone(UTC), end.astimezone(UTC)
+
+
+def raw_bank_directory_day(name: str) -> date:
+    """The day a telemetry directory of the raw Bank copy is named after (`2021_03_04`)."""
+    try:
+        return datetime.strptime(name, _RAW_BANK_DIRECTORY).date()
+    except ValueError as error:
+        raise ValueError(f"Bank telemetry directory '{name}': expected YYYY_MM_DD") from error
+
+
+def raw_bank_telemetry_key(directory: date, file: str) -> str:
+    """`raw/Bank/telemetry/YYYY_MM_DD/<file>`, `file` being e.g. `metric/metric_app.csv`."""
+    return f"{RAW_BANK_TELEMETRY}/{directory.strftime(_RAW_BANK_DIRECTORY)}/{file}"
 
 
 def day_prefix(layer: Layer, root: str, day: date, hour: int | None = None) -> str:

@@ -37,8 +37,13 @@ holds a macOS `.DS_Store` file: ignore it.
   Traces are in epoch **milliseconds** from 2021-03-04 to 2021-03-12 and in epoch
   **seconds** on 2021-03-23, 24 and 25. Detect the unit from the magnitude of the value,
   per file, and fail on anything else.
-- A file can start a little before its day and end after it (the traces of `2021_03_09`
-  start the evening before): the directory name is not a filter.
+- A file can start a little before its day and end after it: the directory name is not a
+  filter. Measured on 2026-11-27: always within one day of the directory. `metric_app` has
+  11 rows at 23:59 of the day before in most directories; `trace_span` has from 2 to 1,028
+  rows before (`2021_03_09` starts at 19:44 the evening before) and `2021_03_04` runs
+  14,222 spans past midnight. Metrics of containers and logs never leave their day.
+- Trace timestamps in seconds (03-23, 24, 25) give many spans the same instant: their order
+  inside a second is not known.
 
 ## Labels
 
@@ -110,7 +115,35 @@ reason: the last one of 03-04 is at 22:25 and the first one of 03-06 at 00:53.
   (Tomcat, MG, IG and the docker hosts); Apache, MySQL and Redis emit none, so the call
   graph built from traces does not contain them.
 
+## Keys and duplicates
+
+Measured on 2026-11-27 over the ten days, and enforced by the normalisation step:
+
+| file | natural key | duplicates |
+|---|---|---|
+| `metric_app.csv` | `timestamp`, `tc` | none |
+| `metric_container.csv` | `timestamp`, `cmdb_id`, `kpi_name` | none |
+| `log_service.csv` | `log_id` | none |
+| `trace_span.csv` | `span_id` | 5,585 exact duplicate rows, on 03-10, 03-12, 03-23, 03-24 and 03-25 |
+| `record.csv` | `timestamp`, `component` | none |
+
+No key repeats across directories, and no column of any file holds a null. Row totals:
+130,743 business KPI rows, 12.2 million container metric rows, 21.4 million log lines and
+214.3 million spans once the duplicates are removed.
+
+`bronze/Bank/` is the normalised form (`.claude/decisions/storage-layout.md`): partitioned
+by event time, so four small partitions exist on days without a directory (03-03, 03-08,
+03-11, 03-22).
+
 ## Traps
+
+- A span's `duration` is known when the span ends, yet the row carries the start time; a
+  business KPI row describes a minute that is only complete at its end. Emitting such a
+  row at its `timestamp` shows a consumer a little of the future: the replayer decides
+  when each row becomes visible.
+- The unit of `duration` is not established. It does not change on 03-23 to 03-25 when
+  the unit of `timestamp` does (its 99th percentile stays between 2,249 and 5,591 on every
+  day); one span of 03-09 has a duration of 16,996,491.
 
 - The components that carry labels, the ones that log and the ones that trace are three
   different sets, and the same sets on every day: this is how the system was instrumented,

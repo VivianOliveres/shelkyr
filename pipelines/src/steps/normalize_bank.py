@@ -1,0 +1,362 @@
+"""Normalise the raw OpenRCA Bank copy (`raw/Bank/`) to bronze, one day partition at a time.
+
+Writes the four telemetry datasets under `bronze/Bank/` and the incidents of `record.csv`
+under `bronze/labels/Bank/incident/` (`query.csv` is not ingested).
+
+- A partition holds the rows whose EVENT TIME falls in its day (partition timezone), whatever
+  source directory they come from: day D reads the directories D-1, D and D+1 that exist.
+- Source columns are kept as read; `event_time` (UTC, ms) is added from `timestamp`, whose
+  unit (seconds or milliseconds) is detected per file from the magnitude of its values.
+- Exact duplicate rows are removed and counted; two different rows on one natural key fail.
+- Empty source: the dataset is frozen, so a day with no row is trusted. Its prior files are
+  deleted and it gets its `_SUCCESS` marker and no file. A failed read raises before the
+  partition is touched.
+
+Run: `just step normalize_bank --start-date 2021-03-03 --end-date 2021-03-25`
+"""
+
+import argparse
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from enum import StrEnum
+
+import polars as pl
+
+from config import get_config
+from steps.cli import build_step_parser, resolve_date_range
+from storage.datasets import BANK_EVENT_TIME, DatasetContractError, get_spec
+from storage.frames import check_control_total
+from storage.locks import step_lock
+from storage.paths import (
+    BACKFILL_GLOB,
+    RAW_BANK_RECORD,
+    RAW_BANK_TELEMETRY,
+    backfill_filename,
+    iter_days,
+    partition_bounds,
+    raw_bank_directory_day,
+    raw_bank_telemetry_key,
+    success_marker,
+)
+from storage.s3_client import S3Client
+from utils.logging import get_logger
+
+logger = get_logger(__name__)
+
+STEP = "normalize_bank"
+SOURCE_TIMESTAMP = "timestamp"
+# Dataset -> its file in a telemetry directory of the raw copy.
+TELEMETRY_FILES: dict[str, str] = {
+    "bronze_bank_metric_app": "metric/metric_app.csv",
+    "bronze_bank_metric_container": "metric/metric_container.csv",
+    "bronze_bank_log_service": "log/log_service.csv",
+    "bronze_bank_trace_span": "trace/trace_span.csv",
+}
+LABELS = "bronze_labels_bank_incident"
+OUTPUT_FILENAME = backfill_filename("bank")
+# Every instant of the dataset falls in March 2021. Bounds a month wide still keep the
+# seconds and the milliseconds ranges a thousand times apart, so a magnitude is one unit.
+PLAUSIBLE_FROM = datetime(2021, 3, 1, tzinfo=UTC)
+PLAUSIBLE_UNTIL = datetime(2021, 4, 1, tzinfo=UTC)
+# The macOS metadata file the dataset ships in its telemetry directory.
+IGNORED_ENTRIES = frozenset({".DS_Store"})
+
+
+class SourceDataError(ValueError):
+    """A raw file breaks the contract of the dataset: the step stops before writing."""
+
+
+class TimestampUnit(StrEnum):
+    SECONDS = "s"
+    MILLISECONDS = "ms"
+
+    @property
+    def per_second(self) -> int:
+        return 1 if self is TimestampUnit.SECONDS else 1000
+
+
+@dataclass(frozen=True)
+class SourceFile:
+    """One raw CSV object, profiled once per run."""
+
+    key: str
+    rows: int
+    unit: TimestampUnit
+    first: datetime  # event time of its earliest row
+    last: datetime  # event time of its latest row
+
+
+@dataclass(frozen=True)
+class DayCounts:
+    rows_in_day: int  # rows whose event time falls in the day, before deduplication
+    duplicates: int  # exact duplicates removed
+    rows_written: int  # rows of the written file (or that a dry run would write)
+
+
+def source_schema(dataset: str) -> pl.Schema:
+    """The columns of the raw file: the registered schema without the added event time."""
+    schema = get_spec(dataset).schema
+    return pl.Schema({name: dtype for name, dtype in schema.items() if name != BANK_EVENT_TIME})
+
+
+def detect_unit(source: str, low: float, high: float) -> TimestampUnit:
+    """The unit of a file's timestamps, from its smallest and largest value.
+
+    The two plausible ranges are disjoint and every value lies between the two extremes, so
+    the extremes in one range put every value in it.
+    """
+    units = {_unit_of(source, low), _unit_of(source, high)}
+    if len(units) > 1:
+        raise SourceDataError(
+            f"{source}: timestamps mix seconds and milliseconds (min {low}, max {high}). "
+            "Expected one unit per file"
+        )
+    return units.pop()
+
+
+def _unit_of(source: str, value: float) -> TimestampUnit:
+    for unit in TimestampUnit:
+        start = PLAUSIBLE_FROM.timestamp() * unit.per_second
+        end = PLAUSIBLE_UNTIL.timestamp() * unit.per_second
+        if start <= value < end:
+            return unit
+    raise SourceDataError(
+        f"{source}: timestamp {value} is outside the dataset: expected epoch seconds or "
+        f"milliseconds from {PLAUSIBLE_FROM:%Y-%m-%d} to {PLAUSIBLE_UNTIL:%Y-%m-%d} UTC"
+    )
+
+
+def event_time(unit: TimestampUnit) -> pl.Expr:
+    """The source timestamp as a UTC instant at millisecond precision."""
+    epoch = pl.col(SOURCE_TIMESTAMP).cast(pl.Int64)  # strict: a float must be integral first
+    instant = pl.from_epoch(epoch, time_unit=unit.value).dt.cast_time_unit("ms")
+    return instant.dt.replace_time_zone("UTC").alias(BANK_EVENT_TIME)
+
+
+def _epoch_to_instant(value: int, unit: TimestampUnit) -> datetime:
+    return datetime.fromtimestamp(value / unit.per_second, tz=UTC)
+
+
+class RawBank:
+    """The raw Bank copy as one run sees it: its telemetry directories, each file profiled once."""
+
+    def __init__(self, s3: S3Client) -> None:
+        self.s3 = s3
+        self.directories = _list_directories(s3)
+        self._files: dict[str, SourceFile] = {}
+
+    def source_file(self, key: str, dataset: str) -> SourceFile:
+        if key not in self._files:
+            self._files[key] = _profile(self.s3, key, source_schema(dataset))
+        return self._files[key]
+
+
+def _list_directories(s3: S3Client) -> list[date]:
+    prefix = f"{RAW_BANK_TELEMETRY}/"
+    names = [key.removeprefix(prefix) for key in s3.glob(f"{prefix}*")]
+    directories = sorted(raw_bank_directory_day(n) for n in names if n not in IGNORED_ENTRIES)
+    logger.info("%s: %d telemetry directories", RAW_BANK_TELEMETRY, len(directories))
+    return directories
+
+
+def _profile(s3: S3Client, key: str, schema: pl.Schema) -> SourceFile:
+    """Count, unit and time span of one file: one scan, before any of its rows is used."""
+    ts = pl.col(SOURCE_TIMESTAMP)
+    as_float = ts.cast(pl.Float64)  # exact: epoch milliseconds of 2021 fit in 53 bits
+    is_integral = as_float.is_finite() & (as_float == as_float.floor())
+    stats = (
+        s3.scan_csv(key, schema=schema)
+        .select(
+            pl.len().alias("rows"),
+            ts.min().alias("low"),
+            ts.max().alias("high"),
+            ts.filter(~is_integral).first().alias("non_integral"),
+        )
+        .collect()
+        .row(0, named=True)
+    )
+    if not stats["rows"]:
+        raise SourceDataError(f"{key}: no row. Every file of the frozen dataset has rows")
+    if stats["non_integral"] is not None:
+        raise SourceDataError(f"{key}: timestamp {stats['non_integral']} is not an integer")
+    unit = detect_unit(key, stats["low"], stats["high"])
+    source = SourceFile(
+        key=key,
+        rows=stats["rows"],
+        unit=unit,
+        first=_epoch_to_instant(int(stats["low"]), unit),
+        last=_epoch_to_instant(int(stats["high"]), unit),
+    )
+    logger.info(
+        "%s: %d rows, unit %s, from %s to %s", key, source.rows, unit, source.first, source.last
+    )
+    return source
+
+
+def _require_near_directory(source: SourceFile, directory: date) -> None:
+    """Day D reads only D-1, D and D+1: a row further from its directory would be lost."""
+    earliest, _ = partition_bounds(directory - timedelta(days=1))
+    _, latest = partition_bounds(directory + timedelta(days=1))
+    if source.first < earliest or source.last >= latest:
+        raise SourceDataError(
+            f"{source.key}: rows from {source.first} to {source.last}, more than one day from "
+            f"its directory {directory}. Expected every row from {earliest} to before {latest}"
+        )
+
+
+def scan_day(s3: S3Client, source: SourceFile, dataset: str, day: date) -> pl.LazyFrame:
+    """The rows of one file whose event time falls in `day`, with `event_time` added."""
+    start, end = partition_bounds(day)
+    ts = pl.col(SOURCE_TIMESTAMP)
+    low = int(start.timestamp()) * source.unit.per_second
+    high = int(end.timestamp()) * source.unit.per_second
+    return (
+        s3.scan_csv(source.key, schema=source_schema(dataset))
+        .filter((ts >= low) & (ts < high))
+        .with_columns(event_time(source.unit))
+    )
+
+
+def read_telemetry_day(raw: RawBank, dataset: str, day: date) -> pl.DataFrame:
+    """Every row of `dataset` in `day`, from the neighbouring directories that exist."""
+    parts = []
+    for directory in (day + timedelta(days=offset) for offset in (-1, 0, 1)):
+        if directory not in raw.directories:
+            continue
+        key = raw_bank_telemetry_key(directory, TELEMETRY_FILES[dataset])
+        if not raw.s3.exists(key):
+            raise SourceDataError(f"{key}: missing, while its directory {directory} exists")
+        source = raw.source_file(key, dataset)
+        _require_near_directory(source, directory)
+        part = scan_day(raw.s3, source, dataset, day).collect()
+        logger.info("%s %s: %d of %d rows of %s", dataset, day, len(part), source.rows, key)
+        parts.append(part)
+    if not parts:
+        return pl.DataFrame(schema=get_spec(dataset).schema)
+    return pl.concat(parts)
+
+
+def read_labels_day(raw: RawBank, day: date) -> pl.DataFrame:
+    source = raw.source_file(RAW_BANK_RECORD, LABELS)
+    part = scan_day(raw.s3, source, LABELS, day).collect()
+    logger.info("%s %s: %d of %d rows of %s", LABELS, day, len(part), source.rows, source.key)
+    return part
+
+
+def drop_exact_duplicates(df: pl.DataFrame, dataset: str, label: str) -> tuple[pl.DataFrame, int]:
+    """Remove rows equal in every column; raise when different rows share a natural key."""
+    key = list(get_spec(dataset).natural_key)
+    unique = df.unique()
+    n_removed = len(df) - len(unique)
+    conflicting = unique.filter(unique.select(key).is_duplicated())
+    if not conflicting.is_empty():
+        examples = conflicting.select(key).unique().sort(key).head(3).rows()
+        raise SourceDataError(
+            f"{label}: {len(conflicting)} different rows share a natural key {tuple(key)}, "
+            f"e.g. {examples}. Expected a repeated key to repeat the whole row"
+        )
+    logger.info(
+        "%s: %d exact duplicate row(s) removed, %d rows left", label, n_removed, len(unique)
+    )
+    return unique, n_removed
+
+
+def replace_partition(s3: S3Client, dataset: str, day: date, df: pl.DataFrame) -> None:
+    """Delete what a prior run left, write, verify. The prior files come back on any failure."""
+    spec = get_spec(dataset)
+    prefix = spec.prefix(day)
+    existing = s3.glob(spec.glob(day, BACKFILL_GLOB))
+    with s3.backup_and_rollback(existing):
+        if existing:
+            logger.info("%s %s: deleting %d file(s) of a prior run", dataset, day, len(existing))
+            s3.rm(existing)
+        if not df.is_empty():
+            s3.write_parquet(df, output_key(dataset, day), dataset=dataset)
+            _verify_written(s3, dataset, day, expected_rows=len(df))
+        s3.write_marker(success_marker(prefix))  # last: readers tell "empty" from "missing"
+
+
+def output_key(dataset: str, day: date) -> str:
+    return f"{get_spec(dataset).prefix(day)}/{OUTPUT_FILENAME}"
+
+
+def _verify_written(s3: S3Client, dataset: str, day: date, *, expected_rows: int) -> None:
+    """The file just written holds the rows built, all inside its day."""
+    key = output_key(dataset, day)
+    column = pl.col(BANK_EVENT_TIME)
+    found = (
+        s3.scan_parquet([key], dataset=dataset)
+        .select(pl.len().alias("rows"), column.min().alias("first"), column.max().alias("last"))
+        .collect()
+        .row(0, named=True)
+    )
+    check_control_total(f"{dataset} rows {day}", expected_rows, found["rows"])
+    start, end = partition_bounds(day)
+    if found["first"] < start or found["last"] >= end:
+        raise DatasetContractError(
+            f"{key}: event time from {found['first']} to {found['last']}, "
+            f"expected from {start} to before {end}"
+        )
+
+
+def normalize_day(raw: RawBank, dataset: str, day: date, *, dry_run: bool) -> DayCounts:
+    """Build one partition from the raw copy, then replace it. Returns its counts."""
+    label = f"{dataset} {day}"
+    in_day = (
+        read_labels_day(raw, day) if dataset == LABELS else read_telemetry_day(raw, dataset, day)
+    )
+    df, n_duplicates = drop_exact_duplicates(in_day, dataset, label)
+    counts = DayCounts(rows_in_day=len(in_day), duplicates=n_duplicates, rows_written=len(df))
+    if dry_run:
+        n_prior = len(raw.s3.glob(get_spec(dataset).glob(day, BACKFILL_GLOB)))
+        logger.info(
+            "%s: dry run, would delete %d file(s) and write %d rows", label, n_prior, len(df)
+        )
+        return counts
+    with step_lock(STEP, f"{dataset}__{day.isoformat()}"):
+        replace_partition(raw.s3, dataset, day, df)
+    logger.info("%s: partition replaced, %d rows written", label, len(df))
+    return counts
+
+
+def run(s3: S3Client, start: date, end: date, *, dry_run: bool) -> dict[str, DayCounts]:
+    """Normalise every day of the range, dataset by dataset. Returns the totals per dataset."""
+    raw = RawBank(s3)
+    totals = {dataset: DayCounts(0, 0, 0) for dataset in (*TELEMETRY_FILES, LABELS)}
+    for day in iter_days(start, end):
+        for dataset, total in totals.items():
+            counts = normalize_day(raw, dataset, day, dry_run=dry_run)
+            totals[dataset] = DayCounts(
+                total.rows_in_day + counts.rows_in_day,
+                total.duplicates + counts.duplicates,
+                total.rows_written + counts.rows_written,
+            )
+    for dataset, total in totals.items():
+        logger.info(
+            "%s %s to %s: %d rows in range, %d duplicates removed, %d rows written",
+            dataset,
+            start,
+            end,
+            total.rows_in_day,
+            total.duplicates,
+            total.rows_written,
+        )
+    return totals
+
+
+def _date_range(args: argparse.Namespace) -> tuple[date, date]:
+    # The default window ends yesterday: the frozen 2021 dataset has nothing there.
+    if args.start_date is None:
+        raise SystemExit(f"{STEP} needs --start-date and --end-date (the Bank days are in 2021-03)")
+    return resolve_date_range(args, LABELS)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_step_parser(__doc__ or STEP).parse_args(argv)
+    start, end = _date_range(args)
+    run(S3Client.from_config(get_config()), start, end, dry_run=args.dry_run)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

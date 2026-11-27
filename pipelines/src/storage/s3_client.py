@@ -1,5 +1,6 @@
 """The single IO door: all object-store parquet IO goes through `S3Client`."""
 
+import csv
 import io
 from collections.abc import Generator, Iterable, Sequence
 from contextlib import contextmanager
@@ -105,19 +106,36 @@ class S3Client:
         return lazy
 
     def write_parquet(self, df: pl.DataFrame, key: str, *, dataset: str) -> None:
-        """Validate against the registry, sort by the natural key, write one file."""
+        """Validate against the registry, sort by the spec's sort key, write one file."""
         _require_parquet_keys([key])
         if df.is_empty():
             raise DatasetContractError(f"{dataset}: refusing to write an empty frame to {key}")
         validate_frame(dataset, df)
         # Row order after a join or a group-by is not guaranteed: without a sort, two runs on
         # the same input can write different files and "identical on re-run" cannot be checked.
-        ordered = df.sort(get_spec(dataset).natural_key)
+        ordered = df.sort(get_spec(dataset).sort_key)
         self._track(key)
         buffer = io.BytesIO()
         ordered.write_parquet(buffer, compression="snappy")
         self._fs.pipe_file(self._path(key), buffer.getvalue())  # one PUT: no partial object
         logger.info("Wrote %d rows to %s", len(ordered), key)
+
+    def scan_csv(self, key: str, *, schema: pl.Schema) -> pl.LazyFrame:
+        """Lazy read of one CSV object with an explicit schema: nothing is inferred.
+
+        The header must name the schema's columns in its order: `schema=` assigns types by
+        position, so a reordered file would otherwise be read with the wrong types.
+        """
+        if not key.endswith(".csv") or "*" in key:
+            raise ValueError(f"Not a CSV object key: {key!r}. Expected one key ending in .csv")
+        with self._fs.open(self._path(key), "rt", encoding="utf-8") as handle:
+            header_line = str(handle.readline())
+        header = next(csv.reader([header_line]), [])
+        if header != list(schema):
+            raise DatasetContractError(f"{key}: header {header}, expected {list(schema)}")
+        return pl.scan_csv(
+            self._uris([key])[0], schema=schema, storage_options=self._storage_options
+        )
 
     def write_marker(self, key: str) -> None:
         """An empty object, written last by a step: 'this partition is complete'."""

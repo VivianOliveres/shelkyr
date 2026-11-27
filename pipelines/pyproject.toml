@@ -31,6 +31,8 @@ markers = ["integration: needs the compose stack (excluded from pre-commit)"]
 
 [tool.mutmut]
 source_paths = ["src/"]
+# Unit tests only: the integration tests need the running stack and leak MLflow state.
+pytest_add_cli_args_test_selection = ["tests/unit"]
 
 [tool.pyrefly]
 project-includes = ["src/"]

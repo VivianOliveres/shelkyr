@@ -47,6 +47,8 @@ def test_registry_problems_on_shipped_registry_is_empty():
         ({"reprocess_days": -1}, "negative reprocess_days"),
         ({"time_semantics": TimeSemantics.INGESTION_TIME}, "ingestion-time dataset"),
         ({"schema": pl.Schema()}, "empty schema"),
+        ({"sort_key": ("created_utc", "nope")}, "sort key not in schema"),
+        ({"sort_key": ("created_utc",)}, "sort key does not hold the natural key"),
     ],
 )
 def test_registry_problems_with_incomplete_spec_names_the_problem(change, expected):
@@ -118,3 +120,36 @@ def test_validate_frame_with_mistyped_column_raises():
 
     with pytest.raises(DatasetContractError, match="schema mismatch"):
         validate_frame("bronze_items", df)
+
+
+def test_dataset_spec_without_sort_key_sorts_by_natural_key():
+    spec = dataclasses.replace(SPEC, natural_key=("id", "source"), sort_key=())
+
+    assert spec.sort_key == ("id", "source")
+
+
+def test_registry_problems_with_bad_sort_keys_names_each_exactly():
+    bad = {
+        "missing": dataclasses.replace(SPEC, name="missing", root="a", sort_key=("id", "nope")),
+        "partial": dataclasses.replace(SPEC, name="partial", root="b", sort_key=("amount",)),
+    }
+
+    assert registry_problems(bad) == [
+        "missing: sort key not in schema",
+        "partial: sort key does not hold the natural key",
+    ]
+
+
+def test_registry_problems_with_sort_key_on_every_column_is_empty():
+    spec = dataclasses.replace(SPEC, sort_key=tuple(SPEC.schema))
+
+    assert registry_problems({"bronze_items": spec}) == []
+
+
+def test_bank_specs_add_only_event_time_and_sort_by_it_first():
+    spec = get_spec("bronze_bank_trace_span")
+
+    assert list(spec.schema)[-1] == "event_time"
+    assert spec.schema["event_time"] == pl.Datetime("ms", "UTC")
+    assert spec.sort_key == ("event_time", "span_id")
+    assert spec.required == tuple(spec.schema)
