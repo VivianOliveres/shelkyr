@@ -6,6 +6,8 @@ set dotenv-path := "infra-local/.env"
 set dotenv-override := true
 
 compose := "docker compose -f infra-local/docker-compose.yml"
+# Every crate of the tree, an untracked one included: a crate not yet added is still tested.
+rust_manifests := "git ls-files --cached --others --exclude-standard -- '*Cargo.toml'"
 
 # List the recipes
 default:
@@ -29,6 +31,15 @@ step name *args:
 replay experiment *args:
     experiment="$(realpath -- {{quote(experiment)}})" && cd pipelines/src && uv run python -m replayer "$experiment" {{args}}
 
+# Run service-anomaly-detector with the environment; its JSON log also goes to ~/.local/state/shelkyr/logs/.
+# Stop it with Ctrl-C, or `kill <pid>` (the pid of `just` or the one its "starting" line logs): both stop it gracefully.
+detector:
+    mkdir -p "$HOME/.local/state/shelkyr/logs"
+    cd service-anomaly-detector && cargo build --release
+    # exec: the binary replaces the recipe's shell, so a signal to `just` reaches it; behind a
+    # pipe it would not. tee -i ignores Ctrl-C and drains the last lines once the binary exits.
+    exec service-anomaly-detector/target/release/service-anomaly-detector > >(tee -ia "$HOME/.local/state/shelkyr/logs/service-anomaly-detector.log") 2>&1
+
 # Python integration tests: need `just up` first
 test-integration:
     cd pipelines && uv run pytest tests/integration -q
@@ -43,11 +54,11 @@ lint:
 
 # Tests of every Rust crate (a database-backed suite needs the bootstrapped test database)
 test-rust:
-    git ls-files '*Cargo.toml' | xargs -r scripts/cargo-each.sh "test"
+    {{rust_manifests}} | xargs -r scripts/cargo-each.sh "test"
 
 # fmt and clippy (warnings denied) on every Rust crate
 lint-rust:
-    git ls-files '*Cargo.toml' | xargs -r scripts/cargo-each.sh "fmt --check;clippy --all-targets -- -D warnings"
+    {{rust_manifests}} | xargs -r scripts/cargo-each.sh "fmt --check;clippy --all-targets -- -D warnings"
 
 # Mutation testing on the lines changed since BASE (default: uncommitted work)
 mutate base="HEAD":

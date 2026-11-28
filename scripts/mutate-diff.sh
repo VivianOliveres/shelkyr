@@ -4,6 +4,10 @@
 # Python: mutmut through pipelines/src/devtools/mutate_diff.py. Rust: cargo-mutants --in-diff,
 # once per cargo workspace. Proof for the Rust half: scripts/test-mutate-diff.sh
 # Both tools mutate a copy; the fingerprint check below proves the working tree is untouched.
+# Rust: the copy is of the whole repository (tracked and untracked files, not the ignored
+# ones), and cargo-mutants runs --in-place inside it. Its own copy holds the workspace alone,
+# and a crate may compile in a file from outside it (service-anomaly-detector reads the
+# replayer's schema).
 # Exit code: 0 every mutant on a changed line was killed, 1 some survived, 2 a tool failed.
 set -uo pipefail
 
@@ -45,6 +49,17 @@ workspace_of() {
   dirname "$manifest"
 }
 
+# The files git would show, as they are now: what the build reads, without target/ or .venv/.
+copy_repository() {
+  local into=$1
+  mkdir -p "$into" || return 1
+  git ls-files -z --cached --others --exclude-standard --deduplicate |
+    while IFS= read -r -d '' file; do
+      [[ -e "$file" || -L "$file" ]] && printf '%s\0' "$file"   # skip a deleted tracked file
+    done |
+    xargs -0 -r cp -a --parents -t "$into"
+}
+
 rust_files=$(changed '*.rs')
 if [[ -z "$rust_files" ]]; then
   echo "mutate-diff (rust): no .rs change since $base"
@@ -55,13 +70,15 @@ else
   scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/mutate-diff.XXXXXX")
   trap 'rm -rf "$scratch"' EXIT
   workspaces=$(while IFS= read -r file; do workspace_of "$file"; done <<<"$rust_files" | sort -u)
+  copy_repository "$scratch/tree" || note 2
   while IFS= read -r workspace; do
     [[ -n "$workspace" ]] || continue
     echo "mutate-diff (rust): $workspace"
     (cd "$workspace" && workspace_diff) >"$scratch/changes.diff"
     # mutants.out goes outside the workspace so the working tree stays as it was.
     rm -rf "$scratch/out"
-    (cd "$workspace" && cargo mutants --in-diff "$scratch/changes.diff" --output "$scratch/out")
+    copied="$scratch/tree/${workspace#"$root"}"
+    (cd "$copied" && cargo mutants --in-place --in-diff "$scratch/changes.diff" --output "$scratch/out")
     # Exit codes, from the cargo-mutants documentation: 0 all caught, 2 mutants missed,
     # 3 timeouts, 1 usage, 4 baseline tests failing, 5 and 6 unusable diff, 70 internal.
     case $? in

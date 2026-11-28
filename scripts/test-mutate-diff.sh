@@ -66,5 +66,18 @@ expect "a change with nothing to mutate passes" 0 "mutate-diff (rust)"
 sed -i 's/    a + b/    b + a/' service-demo/src/lib.rs
 expect "a changed line covered by a test passes" 0 "mutate-diff (rust)"
 
+# A crate that compiles in a file from outside its directory, as service-anomaly-detector
+# does with the replayer's schema: the copy must hold that file, or nothing builds. The
+# function is left untested so that its survivor proves it was mutated.
+mkdir -p shared
+printf '42\n' >shared/answer.txt
+cat >>service-demo/src/lib.rs <<'RS'
+
+pub fn answer_len() -> usize {
+    include_str!("../../shared/answer.txt").trim().len()
+}
+RS
+expect "a crate reading a file outside its directory is mutated" 1 "answer_len"
+
 if (( failures )); then echo "test-mutate-diff: $failures mismatch(es)"; exit 1; fi
 echo "test-mutate-diff: all cases as expected"
