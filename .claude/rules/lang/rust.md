@@ -104,14 +104,19 @@ excessive-nesting-threshold = 3
 ## Avro over Kafka
 
 - A producer serializes with Avro and registers the schema; the schema file lives next to
-  the crate. Evolve it backward-compatibly: an incompatible change breaks the downstream
-  sink.
-- Delivery is at-least-once: the handler is idempotent and the offset is committed after
-  the work, never before. A redelivered event must not produce a second detection.
-- Every message carries its event time in UTC with the unit in the field name; the key is
-  the component, so one component's events stay ordered within a partition.
-- A topic of a finished replay is not reused by the next one: a replay run has an id, and
-  consumers ignore events of another run.
+  the producing code, and a consumer reads that same file (the replay topic's is the
+  replayer's, in `pipelines/src/replayer/`). Evolve it backward-compatibly: an
+  incompatible change breaks the downstream sink.
+- A topic a service produces to is delivered at-least-once: the handler is idempotent and
+  the offset is committed after the work, never before. A redelivered event must not
+  produce a second detection.
+- The replay topic is the exception, by decision (`.claude/decisions/architecture.md`,
+  2026-11-27 and 2026-11-28): one topic with one partition and no key, so the broker's
+  order is the order of the stream; it is never deleted, the replayer empties it by
+  deleting its records, and offsets only grow. Its consumer assigns the partition by
+  hand, commits nothing, and ignores the messages of any replay run but the current one.
+- Every message carries its times in UTC; on any other topic the key is the component, so
+  one component's events stay ordered within a partition.
 - Decide explicitly what one undecodable message does (skip and count, or stop): a `?` on
   decode kills the consumer on the first bad payload.
 - A polling collector keeps its poll loop and its produce loop in separate tasks joined by
