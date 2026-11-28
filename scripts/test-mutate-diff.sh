@@ -8,7 +8,9 @@ set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cargo mutants --version >/dev/null 2>&1 || { echo "cannot run: cargo-mutants is missing" >&2; exit 2; }
 
-repo=$(mktemp -d "${TMPDIR:-/var/tmp}/test-mutate-diff.XXXXXX")
+# Scratch under Shelkyr's state directory, never /tmp or /var/tmp (CLAUDE.md).
+mkdir -p "$HOME/.local/state/shelkyr/test-mutate-diff" || exit 2
+repo=$(mktemp -d "$HOME/.local/state/shelkyr/test-mutate-diff/run.XXXXXX") || exit 2
 trap 'rm -rf "$repo"' EXIT
 cd "$repo" || exit 2
 git init -q -b main .
@@ -18,7 +20,7 @@ commit() { git add -A && git -c user.name=test -c user.email=test@example.invali
 # cargo-mutants cannot match, and the run would pass with nothing tested.
 mkdir -p scripts service-demo/src
 cp "$here/mutate-diff.sh" scripts/
-printf 'target/\nmutants.out*/\n' >.gitignore
+printf 'target/\nmutants.out*/\n.env\n' >.gitignore
 printf '[package]\nname = "service-demo"\nversion = "0.1.0"\nedition = "2021"\n' >service-demo/Cargo.toml
 cat >service-demo/src/lib.rs <<'RS'
 pub fn add(a: i32, b: i32) -> i32 {
@@ -78,6 +80,33 @@ pub fn answer_len() -> usize {
 }
 RS
 expect "a crate reading a file outside its directory is mutated" 1 "answer_len"
+commit "add answer_len"
+
+# A gitignored file (the env file holds secrets) never reaches the copy: the demo's own test,
+# run by cargo-mutants inside the copy only, fails the baseline if it is there. The change
+# carries a tested function: with no mutant on a changed line, no baseline would run.
+printf 'SHELKYR_DEMO_SECRET=not-a-real-one\n' >.env
+cat >>service-demo/src/lib.rs <<'RS'
+
+pub fn twice(a: i32) -> i32 {
+    a * 2
+}
+
+#[cfg(test)]
+mod copy_tests {
+    #[test]
+    fn twice_doubles() {
+        assert_eq!(super::twice(4), 8);
+    }
+
+    #[test]
+    fn the_ignored_env_file_is_not_in_the_copy() {
+        let env = concat!(env!("CARGO_MANIFEST_DIR"), "/../.env");
+        assert!(!std::path::Path::new(env).exists(), "{env} was copied");
+    }
+}
+RS
+expect "a gitignored .env is absent from the copy" 0 "caught"
 
 if (( failures )); then echo "test-mutate-diff: $failures mismatch(es)"; exit 1; fi
 echo "test-mutate-diff: all cases as expected"

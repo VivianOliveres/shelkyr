@@ -67,7 +67,13 @@ elif ! cargo mutants --version >/dev/null 2>&1; then
   echo "mutate-diff (rust): cargo-mutants is missing: cargo install --locked cargo-mutants" >&2
   note 2
 else
-  scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/mutate-diff.XXXXXX")
+  # Scratch lives under Shelkyr's state directory, never /tmp or /var/tmp (CLAUDE.md). A run
+  # killed by SIGKILL leaves its copy behind (about 1 GB once built): each run removes the
+  # copies more than a day old first.
+  scratch_root="$HOME/.local/state/shelkyr/mutate-diff"
+  mkdir -p "$scratch_root" || exit 2
+  find "$scratch_root" -mindepth 1 -maxdepth 1 -name 'run.*' -mmin +1440 -exec rm -rf {} +
+  scratch=$(mktemp -d "$scratch_root/run.XXXXXX") || exit 2
   trap 'rm -rf "$scratch"' EXIT
   workspaces=$(while IFS= read -r file; do workspace_of "$file"; done <<<"$rust_files" | sort -u)
   copy_repository "$scratch/tree" || note 2
