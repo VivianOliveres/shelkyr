@@ -1,4 +1,5 @@
-"""Replay one window of `bronze/Bank/` to the replay topic: reset, start, publish, close.
+"""Replay one window of `bronze/Bank/` to the replay topic: reset, start, publish, close, and
+wait for the services under test.
 
     just replay experiments/skeleton.toml \\
         --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00 [--speed 60]
@@ -7,6 +8,10 @@ The window is `[start, end)` on available time. Both bounds are ISO 8601 instant
 offset: a naive one is refused, since the dataset's days are UTC+8 and its data UTC.
 `--speed` paces the replay against available time (60: one hour of data per minute); by
 default it goes as fast as the broker accepts. The speed never changes what is published.
+
+An experiment with a `[detector]` section waits for service-anomaly-detector (`just
+detector`): it must answer before anything is touched, and report the run done within
+`--wait-timeout` seconds after the close. Without one, the replay waits for no service.
 
 Every endpoint must be Shelkyr's own (loopback, Shelkyr's port range): checked before any
 client is opened.
@@ -29,6 +34,7 @@ from replayer.broker import ReplayProducer
 from replayer.experiment import load_experiment
 from replayer.isolation import require_shelkyr_endpoints
 from replayer.replay import ReplayRequest, ReplayResult, ReplayTerminated, Stack, run_replay
+from replayer.wait import DETECTOR, WAIT_TIMEOUT_S, Service
 from replayer.window import ReplayWindow, parse_instant
 from storage.s3_client import S3Client
 from utils.logging import get_logger
@@ -38,16 +44,31 @@ logger = get_logger(__name__)
 EXIT_TERMINATED = 128 + signal.SIGTERM
 
 
-def _speed(text: str) -> float:
+def _positive(text: str) -> float | None:
+    """The number `text` names if it is positive and finite, else None."""
     try:
-        speed = float(text)
+        value = float(text)
     except ValueError:
-        speed = math.nan
-    if not (math.isfinite(speed) and speed > 0):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _speed(text: str) -> float:
+    speed = _positive(text)
+    if speed is None:
         raise argparse.ArgumentTypeError(
             f"Replay speed '{text}': expected a positive factor, e.g. 60 for an hour a minute"
         )
     return speed
+
+
+def _wait_timeout(text: str) -> float:
+    seconds = _positive(text)
+    if seconds is None:
+        raise argparse.ArgumentTypeError(
+            f"Wait timeout '{text}': expected a positive number of seconds"
+        )
+    return seconds
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -76,6 +97,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=_speed,
         help="Pace factor on available time (default: max)",  # pragma: no mutate - help wording
     )
+    parser.add_argument(
+        "--wait-timeout",
+        type=_wait_timeout,
+        default=WAIT_TIMEOUT_S,
+        metavar="SECONDS",
+        help="Per service, in seconds (default: %(default)s)",  # pragma: no mutate - help wording
+    )
     return parser
 
 
@@ -87,7 +115,7 @@ def parse_request(argv: list[str] | None = None) -> ReplayRequest:
         experiment = load_experiment(args.experiment)
     except ValueError as error:  # ExperimentFileError included
         parser.error(str(error))
-    return ReplayRequest(experiment, window, args.speed)
+    return ReplayRequest(experiment, window, args.speed, args.wait_timeout)
 
 
 @contextmanager
@@ -105,6 +133,7 @@ def open_stack(config: Config) -> Generator[Stack]:
             registry=registry,
             producer=ReplayProducer(config.kafka_bootstrap_servers),
             db=db,
+            detector=Service(DETECTOR, config.anomaly_detector_url),
         )
 
 
@@ -123,8 +152,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return EXIT_TERMINATED
     logger.info(
-        "Replay run id: %s",  # pragma: no mutate - log wording
+        "Replay run id: %s, status %s",  # pragma: no mutate - log wording
         result.replay_run_id,
+        result.status.value,
     )
     return 0
 

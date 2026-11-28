@@ -11,6 +11,8 @@ from config import load_config
 from replayer.__main__ import parse_request
 from replayer.isolation import ForeignEndpointError
 from replayer.replay import ReplayResult, ReplayTerminated, Stack
+from replayer.run_registry import RunStatus
+from replayer.wait import DETECTOR, WAIT_TIMEOUT_S, Service
 
 SKELETON = str(REPO / "experiments" / "skeleton.toml")
 WINDOW = ["--start", "2021-03-04T10:00:00+08:00", "--end", "2021-03-04T11:00:00+08:00"]
@@ -23,6 +25,21 @@ def test_parse_request_reads_the_experiment_and_the_window():
     assert request.window.start == datetime(2021, 3, 4, 2, tzinfo=UTC)
     assert request.window.end == datetime(2021, 3, 4, 3, tzinfo=UTC)
     assert request.speed is None
+    assert request.wait_timeout_s == WAIT_TIMEOUT_S
+
+
+def test_parse_request_with_a_wait_timeout_reads_the_seconds():
+    assert parse_request([SKELETON, *WINDOW, "--wait-timeout", "90"]).wait_timeout_s == 90.0
+
+
+@pytest.mark.parametrize("seconds", ["0", "-5", "soon", "nan", "inf"])
+def test_parse_request_with_a_wait_timeout_not_positive_and_finite_exits_naming_it(seconds, capsys):
+    with pytest.raises(SystemExit):
+        parse_request([SKELETON, *WINDOW, "--wait-timeout", seconds])
+
+    assert f"Wait timeout '{seconds}': expected a positive number of seconds" in (
+        capsys.readouterr().err
+    )
 
 
 def test_parse_request_with_speed_reads_the_factor():
@@ -64,6 +81,7 @@ def test_parse_request_help_shows_the_module_documentation_as_written(capsys):
     shown = capsys.readouterr().out
     assert "    just replay experiments/skeleton.toml \\\n" in shown
     assert "--speed SPEED" in shown
+    assert "--wait-timeout SECONDS" in shown
 
 
 def test_parse_request_with_a_bound_below_the_millisecond_exits_naming_it(capsys):
@@ -144,7 +162,12 @@ def test_open_stack_opens_each_client_on_its_configured_endpoint(clients):
 
     with cli.open_stack(config) as stack:
         assert stack == Stack(
-            s3="s3", admin="admin", registry="registry", producer="producer", db="db"
+            s3="s3",
+            admin="admin",
+            registry="registry",
+            producer="producer",
+            db="db",
+            detector=Service(DETECTOR, "http://127.0.0.1:28090"),
         )
 
     assert clients == {
@@ -159,14 +182,15 @@ def test_open_stack_opens_each_client_on_its_configured_endpoint(clients):
 
 def test_replay_runs_the_request_on_the_opened_stack(clients, monkeypatch):
     seen = []
-    result = ReplayResult("run-1", {}, 1.0)
+    result = ReplayResult("run-1", {}, 1.0, RunStatus.DONE, {DETECTOR: "v"})
     monkeypatch.setattr(
         cli, "run_replay", lambda request, stack: seen.append((request, stack)) or result
     )
     request = parse_request([SKELETON, *WINDOW])
 
     assert cli.replay(request, load_config(OWN)) is result
-    assert seen == [(request, Stack("s3", "admin", "registry", "producer", "db"))]
+    detector = Service(DETECTOR, "http://127.0.0.1:28090")
+    assert seen == [(request, Stack("s3", "admin", "registry", "producer", "db", detector))]
 
 
 def test_main_replays_the_parsed_request_with_the_process_configuration(monkeypatch):
@@ -174,14 +198,18 @@ def test_main_replays_the_parsed_request_with_the_process_configuration(monkeypa
     config = load_config(OWN)
     monkeypatch.setattr(cli, "get_config", lambda: config)
     monkeypatch.setattr(
-        cli, "replay", lambda request, cfg: seen.append((request, cfg)) or ReplayResult("r", {}, 0)
+        cli,
+        "replay",
+        lambda request, cfg: (
+            seen.append((request, cfg)) or ReplayResult("r", {}, 0, RunStatus.PUBLISHED, {})
+        ),
     )
     records = capture(monkeypatch, cli.logger)
 
     assert cli.main([SKELETON, *WINDOW]) == 0
     ((request, used),) = seen
     assert (request, used) == (parse_request([SKELETON, *WINDOW]), config)
-    assert records == ["Replay run id: r"]
+    assert records == ["Replay run id: r, status published"]
 
 
 def test_main_on_sigterm_exits_with_the_conventional_code(monkeypatch):

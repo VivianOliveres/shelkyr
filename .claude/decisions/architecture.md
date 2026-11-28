@@ -243,3 +243,30 @@ implementation. Proposed by the implementing agent and by Claude, accepted by th
 - An experiment id from the file's bytes: a comment would make a new experiment.
 - Honouring `NO_PROXY` as an exemption to the proxy refusal: one more rule to get wrong for
   a variable this stack never needs.
+
+## 2026-11-28: The reset empties the replay topic by deleting its records, never the topic
+
+**Problem**: the reset deleted the replay topic and created it again before every replay. A
+long-lived librdkafka consumer does not survive that: it keeps the fetch position and the
+leader epoch of the deleted topic, and when the new partition's leader epoch is older than
+the cached one it ignores the new topic's metadata as outdated and stops fetching, with no
+error to the application. Found by the Rust agent on librdkafka 2.16 while writing the
+`service-anomaly-detector` consumer, which had to work around it (fresh clients after every
+quiet period, a probe of the topic's first message, rewinds).
+**Decided** (by the owner, on Claude's recommendation): the reset deletes the records of the
+topic up to its high watermark (Kafka DeleteRecords, `AdminClient.delete_records`), then
+checks the topic empty (low watermark equal to high watermark) with one partition; a
+missing topic is created first, with the settings it always had. The replayer never deletes
+the topic (`pipelines/src/replayer/broker.py`). Consequences a consumer can rely on: the
+topic id is stable, offsets only grow across replays, a replay's start message is at the
+offset the reset returns (MLflow param `topic_start_offset`), and a consumer positioned below
+the new low watermark gets "offset out of range" and resets by its `auto.offset.reset`
+(`earliest`: the start of the new replay). Checked on this stack's Redpanda on 2026-11-28, on
+a scratch topic: the deletion is immediate, closed segments are freed at once, and the
+active segment (at most `segment.bytes`, 128 MiB here) stays on disk until it rolls, so a
+day of about 540 MB leaves at most one segment behind.
+**Rejected**:
+- Deleting and recreating the topic (the previous reset): the silent stall above.
+- Keeping it and working around it in every consumer: each service would carry the same
+  fragile code (client swaps on idle, probes, rewinds), and a missed case is a run that
+  never finishes.

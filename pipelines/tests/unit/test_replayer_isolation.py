@@ -46,6 +46,11 @@ def test_require_shelkyr_endpoints_with_the_defaults_passes():
         ("SHELKYR_DATABASE_URL", "postgresql://u:invented-pw@127.0.0.1:5432/shelkyr"),
         ("SHELKYR_DATABASE_URL", "postgresql://u:invented-pw@db.example:25432/shelkyr"),
         ("SHELKYR_DATABASE_URL", "postgresql://u:invented-pw@127.0.0.1:30000/shelkyr"),
+        ("SHELKYR_ANOMALY_DETECTOR_PORT", "8080"),
+        ("SHELKYR_ANOMALY_DETECTOR_PORT", "30000"),
+        ("SHELKYR_ANOMALY_DETECTOR_PORT", "28090@detector.example"),
+        ("SHELKYR_ANOMALY_DETECTOR_PORT", "28090/elsewhere"),
+        ("SHELKYR_ANOMALY_DETECTOR_PORT", ""),
     ],
 )
 def test_endpoint_problems_with_a_foreign_endpoint_name_its_variable(variable, value):
@@ -223,3 +228,18 @@ def test_require_shelkyr_brokers_with_two_foreign_brokers_names_both():
         "redpanda:9092 is not a loopback host with a port in 20000-29999; "
         "localhost:9092 is not a loopback host with a port in 20000-29999"
     )
+
+
+def test_endpoint_problems_with_a_detector_port_that_is_not_a_number_name_it():
+    problems = endpoint_problems(load_config(OWN | {"SHELKYR_ANOMALY_DETECTOR_PORT": "28090@x"}))
+
+    assert problems == ["SHELKYR_ANOMALY_DETECTOR_PORT: '28090@x' is not a port number"]
+
+
+def test_endpoint_problems_with_a_detector_port_out_of_the_range_name_it():
+    problems = endpoint_problems(load_config(OWN | {"SHELKYR_ANOMALY_DETECTOR_PORT": "8080"}))
+
+    assert problems == [
+        "SHELKYR_ANOMALY_DETECTOR_PORT: 127.0.0.1:8080 is not a loopback host with a port in "
+        "20000-29999"
+    ]

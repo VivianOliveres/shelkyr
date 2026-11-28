@@ -28,9 +28,10 @@ delay, and the false positives on normal periods.
 **Status.** The dataset preparation is done: the local stack runs, `raw/Bank/` holds the
 byte copy of the dataset and `bronze/Bank/` its normalised form, with the incidents under
 `bronze/labels/Bank/incident/` (`.claude/decisions/storage-layout.md`). The replayer
-resets, publishes a window and closes it (`just replay`, the `replay` skill); it does not
-wait for the services nor score them yet, as no service exists. Nothing else in the table
-exists yet. The build order is in `.claude/decisions/architecture.md`.
+resets, publishes a window, closes it and waits for the services under test (`just
+replay`, the `replay` skill); it does not score them yet. `service-anomaly-detector` is a
+skeleton that consumes the replay topic and reports each run done (`just detector`); it
+detects nothing yet. Nothing else in the table exists yet. The build order is in `.claude/decisions/architecture.md`.
 
 To rebuild bronze from `raw/Bank/`: `just step normalize_bank --start-date <d> --end-date <d>`
 (the days of the dataset are listed in `docs/bank-dataset.md`).
@@ -116,7 +117,7 @@ so it cannot meet another stack on the same machine; keep it so.
 | `config.py` | the one typed configuration object |
 | `storage/` | path builder, dataset registry and `build_frame`, `S3Client` (the single IO door, backup-and-rollback), join/cast/control-total helpers, step lock |
 | `steps/` | the CLI helper, `normalize_bank` (raw to bronze), an example idempotent backfill and an example fail-open gate |
-| `replayer/` | the replayer: message contract (`replay_message.avsc`), experiment ids, endpoint isolation, topic reset, publishing, the `experiment` and `replay_run` rows |
+| `replayer/` | the replayer: message contract (`replay_message.avsc`), experiment ids, endpoint isolation, topic reset, publishing, the wait for the services, the `experiment` and `replay_run` rows |
 | `ml/` | training-sanity guards, evaluation (metrics, sweep, baselines, bootstrap interval, calibration), seeds and run provenance |
 | `llm/` | cost logging, sampling parameters |
 | `devtools/` | the three lints and the mutation wrapper |
@@ -146,8 +147,8 @@ Shipped as examples, to be replaced when the first real code arrives:
   `settings.json` (the `!` carve-outs that keep `.env.example` writable) were never checked
   one by one: the `ask` decisions of the hook are covered by its test bench only.
 - The Redpanda side of the stack is checked by `just smoke` (one message produced and
-  consumed) and by the replayer's integration test, which reads the replay topic back; no
-  service consumes it yet.
+  consumed), by the replayer's integration test, which reads the replay topic back, and by
+  its end-to-end test, which replays two windows to `service-anomaly-detector`.
 - The object store image is `pgsty/silo`, a fork: the official MinIO images are no longer
   published. `rustfs/rustfs` is an alternative. Decide before relying on it.
 - The write path of `S3Client` ran against the live object store for the bronze build; its

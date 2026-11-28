@@ -1,7 +1,9 @@
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 import pytest
+from replayer_bronze import REPO
 
 from replayer.experiment import Experiment
 from replayer.run_registry import (
@@ -9,6 +11,7 @@ from replayer.run_registry import (
     RunStatus,
     check_experiment,
     insert_replay_run,
+    set_service_versions,
     set_status,
     write_experiment,
 )
@@ -110,9 +113,10 @@ def test_insert_replay_run_writes_the_run_as_started_with_its_window():
 
 
 @pytest.mark.parametrize(
-    ("status", "finished"), [(RunStatus.PUBLISHED, False), (RunStatus.FAILED, True)]
+    ("status", "finished"),
+    [(RunStatus.PUBLISHED, False), (RunStatus.FAILED, True), (RunStatus.DONE, True)],
 )
-def test_set_status_updates_the_run_and_ends_it_only_on_failure(status, finished):
+def test_set_status_updates_the_run_and_ends_it_when_failed_or_done(status, finished):
     db = FakeConnection()
 
     set_status(db, "run-1", status)
@@ -129,5 +133,30 @@ def test_set_status_of_an_unknown_run_raises():
         set_status(db, "run-1", RunStatus.PUBLISHED)
 
 
-def test_run_status_values_are_those_the_table_accepts():
-    assert {status.value for status in RunStatus} == {"started", "published", "failed"}
+def test_run_status_values_are_those_the_check_constraint_of_the_table_accepts():
+    migration = REPO / "infra-local" / "migrations" / "000001_experiment_and_replay_run.up.sql"
+
+    match = re.search(r"CHECK \(status IN \(([^)]*)\)\)", migration.read_text(encoding="utf-8"))
+
+    assert match, "the CHECK constraint of replay_run.status moved"
+    accepted = {value.strip().strip("'") for value in match[1].split(",")}
+    assert accepted == {"started", "published", "done", "failed"}
+    assert {status.value for status in RunStatus} == accepted
+
+
+def test_set_service_versions_writes_the_version_of_each_service_as_json():
+    db = FakeConnection()
+
+    set_service_versions(db, "run-1", {"service-anomaly-detector": "0.1.0+394f1df78fb6"})
+
+    ((sql, params),) = db.executed
+    assert sql == "UPDATE replay_run SET service_versions = %s WHERE replay_run_id = %s"
+    assert params[0].obj == {"service-anomaly-detector": "0.1.0+394f1df78fb6"}
+    assert params[1] == "run-1"
+
+
+def test_set_service_versions_of_an_unknown_run_raises():
+    db = FakeConnection(rowcounts=[0])
+
+    with pytest.raises(LookupError, match="No replay_run row run-1"):
+        set_service_versions(db, "run-1", {"service-anomaly-detector": "v"})

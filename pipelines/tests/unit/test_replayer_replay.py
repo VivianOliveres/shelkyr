@@ -9,11 +9,20 @@ from test_replayer_broker import FakeAdmin
 from test_replayer_run_registry import EXPERIMENT, FakeConnection
 
 from config import get_config
-from replayer import broker, publish, replay
+from replayer import broker, publish, replay, wait
 from replayer.broker import DeliveryError
 from replayer.contract import SIGNALS, TOPIC, decode
+from replayer.experiment import Experiment
 from replayer.replay import MLFLOW_EXPERIMENT, ReplayRequest, Stack, run_replay
-from replayer.run_registry import ExperimentConflictError
+from replayer.run_registry import ExperimentConflictError, RunStatus
+from replayer.wait import (
+    DETECTOR,
+    FetchError,
+    Service,
+    ServiceNotReadyError,
+    ServiceRunError,
+    ServiceWaitTimeout,
+)
 from replayer.window import ReplayWindow
 from storage.frames import ControlTotalError
 from storage.locks import LockHeldError, step_lock
@@ -21,6 +30,8 @@ from storage.s3_client import MissingPartitionError, S3Client
 
 RUN_ID = "f" * 32
 SCHEMA_ID = 9
+# The topic as earlier replays left it: offsets never restart at 0.
+TOPIC_HIGH = 1_181_023
 
 
 class FakeRun:
@@ -91,6 +102,62 @@ class FakeProducer:
         self.flushed = True
 
 
+VERSION = "0.1.0+394f1df78fb6"
+DETECTOR_URL = "http://127.0.0.1:28090"
+# An experiment with no service under test: no [detector] section.
+PUBLISH_ONLY = Experiment(
+    "publish-only", {"name": "publish-only"}, '{"name":"publish-only"}', "1" * 16
+)
+
+
+@dataclass
+class FakeDetector:
+    """Answers `/ready` and `/status` like service-anomaly-detector, from what the producer sent.
+
+    `stale_polls`: how many status polls still show the previous run done.
+    """
+
+    producer: FakeProducer
+    ready: bool = True
+    stale_polls: int = 0
+    changes: dict = field(default_factory=dict)
+    urls: list[str] = field(default_factory=list)
+    # Called on each status poll, after it is recorded.
+    on_status: Callable[[int], None] = lambda polls: None
+
+    def __call__(self, url: str) -> dict:
+        self.urls.append(url)
+        if url == f"{DETECTOR_URL}/ready":
+            if not self.ready:
+                raise FetchError(f"GET {url}: connection refused")
+            return {"status": "ready", "broker": "ok"}
+        assert url == f"{DETECTOR_URL}/status", url
+        polls = sum(u.endswith("/status") for u in self.urls)
+        self.on_status(polls)
+        if polls <= self.stale_polls:
+            return self._status("previous-run", True, dict.fromkeys(SIGNALS, 1))
+        messages = [decode(value)[1] for value in self.producer.sent]
+        run = messages[0]["replay_run_id"] if messages else None
+        counts = dict.fromkeys(SIGNALS, 0)
+        for message in messages:
+            if message["kind"] in counts:
+                counts[message["kind"]] += 1
+        done = bool(messages) and messages[-1]["kind"] == "replay_end"
+        return self._status(run, done, counts)
+
+    def _status(self, run: str | None, done: bool, counts: dict) -> dict:
+        body = {
+            "build_version": VERSION,
+            "replay_run_id": run,
+            "done": done,
+            "counts": counts,
+            "counts_match": True if done else None,
+            "decode_errors": 0,
+            "ignored": 0,
+        }
+        return body | self.changes
+
+
 @pytest.fixture
 def mlflow(monkeypatch) -> FakeMlflow:
     fake = FakeMlflow()
@@ -101,9 +168,10 @@ def mlflow(monkeypatch) -> FakeMlflow:
 
 @pytest.fixture(autouse=True)
 def instant_clocks(monkeypatch):
-    """The reset's retries and the pacer never wait for real, whatever a mutant does."""
+    """The reset's retries, the pacer and the wait never wait for real, whatever a mutant does."""
     monkeypatch.setattr(broker, "time", InstantClock())
     monkeypatch.setattr(publish, "time", InstantClock())
+    monkeypatch.setattr(wait, "time", InstantClock())
 
 
 @pytest.fixture(autouse=True)
@@ -118,17 +186,27 @@ def lock_dir(tmp_path, monkeypatch):
 def stack(tmp_path) -> Stack:
     timeline: list[str] = []
     registry = SimpleNamespace(register_schema=lambda subject, schema: SCHEMA_ID)
+    producer = FakeProducer(timeline=timeline)
     return Stack(
         s3=write_window(S3Client.for_directory(tmp_path / "lake")),
-        admin=FakeAdmin(exists=True, timeline=timeline),
+        admin=FakeAdmin(exists=True, low=0, high=TOPIC_HIGH, timeline=timeline),
         registry=registry,
-        producer=FakeProducer(timeline=timeline),
+        producer=producer,
         db=FakeConnection(),
+        detector=Service(DETECTOR, DETECTOR_URL, fetch=FakeDetector(producer)),
     )
 
 
-def replay_request(speed: float | None = None) -> ReplayRequest:
-    return ReplayRequest(experiment=EXPERIMENT, window=fixture_window(), speed=speed)
+def fake_detector(stack: Stack) -> FakeDetector:
+    fetch = stack.detector.fetch
+    assert isinstance(fetch, FakeDetector)
+    return fetch
+
+
+def replay_request(
+    speed: float | None = None, experiment: Experiment = EXPERIMENT, wait_timeout_s: float = 60.0
+) -> ReplayRequest:
+    return ReplayRequest(experiment, fixture_window(), speed, wait_timeout_s)
 
 
 def decoded(stack: Stack) -> list[dict]:
@@ -164,12 +242,25 @@ def test_run_replay_publishes_in_non_decreasing_available_time(stack, mlflow):
     assert (times[0], times[-1]) == (fixture_window().start_ms, fixture_window().end_ms)
 
 
-def test_run_replay_resets_the_topic_before_publishing(stack, mlflow):
+def test_run_replay_empties_the_topic_before_publishing_and_keeps_it(stack, mlflow):
     run_replay(replay_request(), stack)
 
     timeline = stack.producer.timeline
-    assert timeline[:4] == ["admin.delete", "admin.create", "admin.offsets", "send.replay_start"]
-    assert stack.admin.created[0].topic == TOPIC
+    assert timeline[:5] == [
+        "admin.latest",
+        "admin.delete_records",
+        "admin.earliest",
+        "admin.latest",
+        "send.replay_start",
+    ]
+    assert stack.admin.deleted_before == [TOPIC_HIGH]
+    assert stack.admin.created == []
+
+
+def test_run_replay_logs_the_offset_its_start_message_has(stack, mlflow):
+    run_replay(replay_request(), stack)
+
+    assert mlflow.params["topic_start_offset"] == TOPIC_HIGH
 
 
 def test_run_replay_confirms_every_row_delivered_before_sending_the_end(stack, mlflow):
@@ -183,15 +274,20 @@ def test_run_replay_confirms_every_row_delivered_before_sending_the_end(stack, m
 def test_run_replay_writes_the_experiment_then_the_run_then_its_status(stack, mlflow):
     run_replay(replay_request(), stack)
 
-    statements = [sql.split()[0:3] for sql, _ in stack.db.executed]
+    statements = [sql.split()[0:4] for sql, _ in stack.db.executed]
     assert statements == [
-        ["SELECT", "name,", "config"],
-        ["INSERT", "INTO", "experiment"],
-        ["INSERT", "INTO", "replay_run"],
-        ["UPDATE", "replay_run", "SET"],
+        ["SELECT", "name,", "config", "FROM"],
+        ["INSERT", "INTO", "experiment", "(experiment_id,"],
+        ["INSERT", "INTO", "replay_run", "(replay_run_id,"],
+        ["UPDATE", "replay_run", "SET", "status"],
+        ["UPDATE", "replay_run", "SET", "service_versions"],
+        ["UPDATE", "replay_run", "SET", "status"],
     ]
     assert stack.db.executed[2][1][0] == RUN_ID
     assert stack.db.executed[3][1] == ("published", False, RUN_ID)
+    assert stack.db.executed[4][1][0].obj == {DETECTOR: VERSION}
+    assert stack.db.executed[4][1][1] == RUN_ID
+    assert stack.db.executed[5][1] == ("done", True, RUN_ID)
 
 
 def test_run_replay_logs_the_run_to_mlflow(stack, mlflow):
@@ -254,7 +350,7 @@ def test_run_replay_logs_the_bronze_counts_and_the_published_run(stack, mlflow, 
     assert records == [
         f"Replay of 2021-03-04 15:58:00+00:00 to 2021-03-04 16:01:00+00:00: {WINDOW_COUNTS} "
         "rows in bronze",
-        f"Replay run {RUN_ID} published: {WINDOW_COUNTS} in "
+        f"Replay run {RUN_ID} done: {WINDOW_COUNTS} published in "
         f"{mlflow.metrics['publish_seconds']:.1f} s",
     ]
 
@@ -377,3 +473,112 @@ def test_signals_of_the_end_counts_are_every_signal(stack, mlflow):
     run_replay(replay_request(), stack)
 
     assert set(decoded(stack)[-1]["fields"]["counts"]) == set(SIGNALS)
+
+
+def test_run_replay_of_an_experiment_with_a_detector_ends_done_with_its_version(stack, mlflow):
+    result = run_replay(replay_request(), stack)
+
+    assert result.status is RunStatus.DONE
+    assert result.service_versions == {DETECTOR: VERSION}
+    assert mlflow.params[f"{DETECTOR}.build_version"] == VERSION
+    for name, count in WINDOW_COUNTS.items():
+        assert mlflow.metrics[f"{DETECTOR}.messages_{name}"] == count
+    assert mlflow.ended == "FINISHED"
+
+
+def test_run_replay_asks_the_detector_ready_before_the_reset_and_polls_after_the_close(
+    stack, mlflow
+):
+    asked_at: list[list[str]] = []
+    detector = fake_detector(stack)
+    detector.on_status = lambda polls: asked_at.append(list(stack.producer.timeline))
+
+    run_replay(replay_request(), stack)
+
+    assert detector.urls[0] == f"{DETECTOR_URL}/ready"
+    assert set(detector.urls[1:]) == {f"{DETECTOR_URL}/status"}
+    assert asked_at[0][-2:] == ["send.replay_end", "flush"]
+
+
+def test_run_replay_waits_while_the_detector_still_shows_the_previous_run(stack, mlflow):
+    fake_detector(stack).stale_polls = 3
+
+    result = run_replay(replay_request(), stack)
+
+    assert result.status is RunStatus.DONE
+    assert fake_detector(stack).urls.count(f"{DETECTOR_URL}/status") == 4
+
+
+def test_run_replay_of_an_experiment_without_a_detector_ends_published(stack, mlflow):
+    result = run_replay(replay_request(experiment=PUBLISH_ONLY), stack)
+
+    assert result.status is RunStatus.PUBLISHED
+    assert result.service_versions == {}
+    assert fake_detector(stack).urls == []
+    assert stack.db.executed[-1][1] == ("published", False, RUN_ID)
+    assert not any("service_versions" in sql for sql, _ in stack.db.executed)
+    assert not any(name.startswith(DETECTOR) for name in mlflow.params | mlflow.metrics)
+
+
+def test_run_replay_with_the_detector_not_ready_touches_nothing(stack, mlflow):
+    fake_detector(stack).ready = False
+
+    with pytest.raises(ServiceNotReadyError, match=f"{DETECTOR} is under test but not ready"):
+        run_replay(replay_request(), stack)
+
+    assert stack.admin.calls == []
+    assert stack.db.executed == []
+    assert stack.producer.sent == []
+    assert mlflow.experiment is None
+
+
+def test_run_replay_with_the_detector_never_done_fails_at_the_requested_timeout(stack, mlflow):
+    fake_detector(stack).stale_polls = 10**9
+
+    with pytest.raises(ServiceWaitTimeout, match=r"within 7\.5 s\. Its status last showed: "):
+        run_replay(replay_request(wait_timeout_s=7.5), stack)
+
+    assert stack.db.executed[-1][1] == ("failed", True, RUN_ID)
+    assert mlflow.ended == "FAILED"
+
+
+def test_run_replay_with_the_detector_done_badly_marks_the_run_failed(stack, mlflow):
+    fake_detector(stack).changes = {"decode_errors": 4}
+
+    with pytest.raises(ServiceRunError, match="decode_errors is 4"):
+        run_replay(replay_request(), stack)
+
+    assert stack.db.executed[-1][1] == ("failed", True, RUN_ID)
+    assert not any("service_versions" in sql for sql, _ in stack.db.executed)
+
+
+def test_run_replay_holds_the_topic_lock_through_the_wait(stack, mlflow):
+    held = []
+
+    def try_lock(polls: int) -> None:
+        try:
+            with step_lock(replay.LOCK_STEP, TOPIC):
+                held.append(False)
+        except LockHeldError:
+            held.append(True)
+
+    fake_detector(stack).stale_polls = 2
+    fake_detector(stack).on_status = try_lock
+    run_replay(replay_request(), stack)
+
+    assert held == [True, True, True]
+
+
+def test_run_replay_on_sigterm_during_the_wait_marks_the_run_failed(stack, mlflow):
+    def terminate_at_the_second_poll(polls: int) -> None:
+        if polls == 2:
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)  # type: ignore[operator]
+
+    fake_detector(stack).stale_polls = 5
+    fake_detector(stack).on_status = terminate_at_the_second_poll
+
+    with pytest.raises(replay.ReplayTerminated):
+        run_replay(replay_request(), stack)
+
+    assert stack.db.executed[-1][1] == ("failed", True, RUN_ID)
+    assert mlflow.ended == "FAILED"

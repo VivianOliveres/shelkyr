@@ -1,8 +1,13 @@
 """The replay topic on the broker: its reset, its schema, and a producer that loses nothing.
 
-Reset: the topic is deleted and created again with one partition, then checked empty. The
-replayer is the one sanctioned exception to "deleting a topic is a hand-back", for its own
-topic only (`contract.TOPIC`); the endpoints are checked first (`isolation`).
+Reset: the records of the topic are deleted up to its high watermark, then the topic is
+checked empty (low watermark == high watermark) with one partition; a missing topic is
+created first. The topic itself is never deleted: a long-lived librdkafka consumer stalls
+silently on a topic deleted and created again (`.claude/decisions/architecture.md`,
+2026-11-28). So the topic keeps its id and its offsets keep growing across replays: a replay
+starts at the offset the reset returns, never at 0. Emptying its own topic
+(`contract.TOPIC`) is the replayer's sanctioned exception to "deleting is a hand-back"; the
+endpoints are checked first (`isolation`).
 
 Delivery: the producer is idempotent (acks from every in-sync replica, at most five
 requests in flight, sequence numbers), so a retry never reorders or duplicates a message
@@ -80,35 +85,43 @@ def reset_topic(
     timeout_s: float = RESET_TIMEOUT_S,
     monotonic: Callable[[], float] | None = None,
     sleep: Callable[[float], None] | None = None,
-) -> None:
-    """Delete the replay topic if it exists, create it with one partition, check it is empty."""
+) -> int:
+    """Create the replay topic if missing, delete its records, check it empty with one
+    partition. Returns its high watermark: the offset of the next message published."""
     # The clock is looked up at the call, not at the definition: a test can replace it.
     monotonic = monotonic or time.monotonic
     deadline = _Deadline(monotonic() + timeout_s, monotonic, sleep or time.sleep)
-    if TOPIC in admin.list_topics(timeout=ADMIN_TIMEOUT_S).topics:
-        admin.delete_topics([TOPIC], operation_timeout=ADMIN_TIMEOUT_S)[TOPIC].result()
-        logger.info(
-            "Reset: topic %s deleted",  # pragma: no mutate - log wording
-            TOPIC,
-        )
-    new = NewTopic(TOPIC, num_partitions=1, config=TOPIC_SETTINGS)
-    # A deletion completes in the background: until then the name is still taken.
-    while not _created(admin, new):
-        deadline.wait_or_raise(
-            f"Topic {TOPIC} still exists after {timeout_s}s of deletion. "
-            "Expected the broker to finish deleting it"  # pragma: no mutate - error wording
-        )
+    if TOPIC not in admin.list_topics(timeout=ADMIN_TIMEOUT_S).topics:
+        _create(admin)
     # The metadata of a new topic reaches the client a little after its creation.
     while (metadata := admin.list_topics(timeout=ADMIN_TIMEOUT_S).topics.get(TOPIC)) is None:
         deadline.wait_or_raise(
-            f"Topic {TOPIC} is not in the cluster metadata {timeout_s}s after its reset. "
+            f"Topic {TOPIC} is not in the cluster metadata {timeout_s}s after its creation. "
             "Expected it once created"  # pragma: no mutate - error wording
         )
-    _require_one_empty_partition(admin, metadata)
-    logger.info(
-        "Reset: topic %s created, one empty partition",  # pragma: no mutate - log wording
-        TOPIC,
+    _require_one_partition(metadata)
+    partition = TopicPartition(TOPIC, 0)
+    high = _offset(admin, partition, OffsetSpec.latest())
+    deleted = admin.delete_records(
+        [TopicPartition(TOPIC, 0, high)],
+        request_timeout=ADMIN_TIMEOUT_S,
+        operation_timeout=ADMIN_TIMEOUT_S,
     )
+    for future in deleted.values():
+        future.result()
+    low = _offset(admin, partition, OffsetSpec.earliest())
+    high = _offset(admin, partition, OffsetSpec.latest())
+    if low != high:
+        raise TopicResetError(
+            f"Topic {TOPIC} holds {high - low} message(s), offsets {low} to {high}, after its "
+            "reset. Expected none"  # pragma: no mutate - error wording
+        )
+    logger.info(
+        "Reset: topic %s emptied, one partition, next offset %d",  # pragma: no mutate - log wording
+        TOPIC,
+        high,
+    )
+    return high
 
 
 @dataclass(frozen=True)
@@ -124,26 +137,35 @@ class _Deadline:
         self.sleep(_RETRY_EVERY_S)
 
 
-def _created(admin: Any, new: NewTopic) -> bool:
+def _create(admin: Any) -> None:
+    new = NewTopic(TOPIC, num_partitions=1, config=TOPIC_SETTINGS)
     try:
         admin.create_topics([new], operation_timeout=ADMIN_TIMEOUT_S)[TOPIC].result()
     except KafkaException as error:
-        if error.args[0].code() == KafkaError.TOPIC_ALREADY_EXISTS:
-            return False
-        raise
-    return True
+        # Created by another client since the listing: it is checked like an existing one.
+        if error.args[0].code() != KafkaError.TOPIC_ALREADY_EXISTS:
+            raise
+        return
+    logger.info(
+        "Reset: topic %s created",  # pragma: no mutate - log wording
+        TOPIC,
+    )
 
 
-def _require_one_empty_partition(admin: Any, metadata: Any) -> None:
+def _require_one_partition(metadata: Any) -> None:
+    """Checked before any deletion. The replayer never deletes the topic: one with another
+    partition count is deleted by hand, by the owner."""
     if len(metadata.partitions) != 1:
         raise TopicResetError(
-            f"Topic {TOPIC} has {len(metadata.partitions)} partitions after its creation. "
+            f"Topic {TOPIC} has {len(metadata.partitions)} partitions, nothing was deleted. "
             "Expected 1: the stream's order is one partition's"  # pragma: no mutate - error wording
         )
-    partition = TopicPartition(TOPIC, 0)
-    latest = admin.list_offsets({partition: OffsetSpec.latest()})[partition].result().offset
-    if latest:
-        raise TopicResetError(f"Topic {TOPIC} holds {latest} message(s) after its reset")
+
+
+def _offset(admin: Any, partition: TopicPartition, spec: Any) -> int:
+    """`spec`: `OffsetSpec.earliest()` or `OffsetSpec.latest()`."""
+    answer = admin.list_offsets({partition: spec}, request_timeout=ADMIN_TIMEOUT_S)
+    return answer[partition].result().offset
 
 
 class ReplayProducer:

@@ -22,12 +22,14 @@ _INSERT_REPLAY_RUN = """
     INSERT INTO replay_run (replay_run_id, experiment_id, window_start, window_end, status)
     VALUES (%s, %s, %s, %s, %s)
 """
-# `finished_at` marks the end of the whole replay run: a failure ends it; `published` does
-# not, since the wait and the score steps come after it once the services exist.
+# `finished_at` marks the end of the whole replay run: `done` or a failure ends it;
+# `published` does not, since the wait and the score steps come after it.
 _UPDATE_STATUS = """
     UPDATE replay_run SET status = %s, finished_at = CASE WHEN %s THEN now() END
     WHERE replay_run_id = %s
 """
+_UPDATE_SERVICE_VERSIONS = "UPDATE replay_run SET service_versions = %s WHERE replay_run_id = %s"
+_FINAL = frozenset({"done", "failed"})
 
 
 class ExperimentConflictError(RuntimeError):
@@ -35,10 +37,13 @@ class ExperimentConflictError(RuntimeError):
 
 
 class RunStatus(StrEnum):
-    """The statuses this replayer writes; `done` comes with the wait step."""
+    """The statuses of a replay run. `done`: every service under test reported the run done
+    (and, once the score step exists, it is scored); a run that waits for no service stays
+    `published`."""
 
     STARTED = "started"
     PUBLISHED = "published"
+    DONE = "done"
     FAILED = "failed"
 
 
@@ -72,7 +77,13 @@ def insert_replay_run(
     db.execute(_INSERT_REPLAY_RUN, params)
 
 
+def set_service_versions(db: Any, replay_run_id: str, versions: dict[str, str]) -> None:
+    """The build version each service under test reported: {"<service>": "<version>"}."""
+    if db.execute(_UPDATE_SERVICE_VERSIONS, (Jsonb(versions), replay_run_id)).rowcount != 1:
+        raise LookupError(f"No replay_run row {replay_run_id} to record {versions} on")
+
+
 def set_status(db: Any, replay_run_id: str, status: RunStatus) -> None:
-    params = (status.value, status is RunStatus.FAILED, replay_run_id)
+    params = (status.value, status.value in _FINAL, replay_run_id)
     if db.execute(_UPDATE_STATUS, params).rowcount != 1:
         raise LookupError(f"No replay_run row {replay_run_id} to set to {status.value}")

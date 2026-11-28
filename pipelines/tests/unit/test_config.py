@@ -1,6 +1,8 @@
 import dataclasses
+import re
 
 import pytest
+from replayer_bronze import REPO
 
 from config import load_config
 
@@ -68,3 +70,19 @@ def test_config_assignment_after_load_is_refused():
 
     with pytest.raises(dataclasses.FrozenInstanceError):
         config.s3_bucket = "other"  # type: ignore[misc]
+
+
+def test_load_config_detector_port_defaults_to_the_value_of_the_env_example():
+    example = (REPO / "infra-local" / ".env.example").read_text(encoding="utf-8")
+
+    match = re.search(r"^SHELKYR_ANOMALY_DETECTOR_PORT=(\d+)$", example, re.MULTILINE)
+
+    assert match, "infra-local/.env.example no longer sets SHELKYR_ANOMALY_DETECTOR_PORT"
+    assert load_config({}).anomaly_detector_port == match[1]
+
+
+def test_anomaly_detector_url_is_on_loopback_at_the_configured_port():
+    config = load_config({"SHELKYR_ANOMALY_DETECTOR_PORT": "28091"})
+
+    assert config.anomaly_detector_port == "28091"
+    assert config.anomaly_detector_url == "http://127.0.0.1:28091"

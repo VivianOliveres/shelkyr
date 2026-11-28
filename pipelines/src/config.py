@@ -45,8 +45,15 @@ class Config:
     # Holds the password, hence no default and repr=False; None when unset, and the code that
     # opens the database names the missing variable.
     database_url: str | None = field(repr=False)
+    # As written in the environment: the isolation check names a value that is not a port.
+    anomaly_detector_port: str
     # The names of the REDIRECTING_VARIABLES set in the environment; never their values.
     redirecting_variables: tuple[str, ...] = ()
+
+    @property
+    def anomaly_detector_url(self) -> str:
+        """The detector's HTTP API: it binds 127.0.0.1 only (`service-anomaly-detector`)."""
+        return f"http://127.0.0.1:{self.anomaly_detector_port}"
 
 
 def load_config(env: Mapping[str, str]) -> Config:
@@ -64,6 +71,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         kafka_bootstrap_servers=env.get("SHELKYR_KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:29092"),
         schema_registry_url=env.get("SHELKYR_SCHEMA_REGISTRY_URL", "http://127.0.0.1:28081"),
         database_url=env.get("SHELKYR_DATABASE_URL"),
+        anomaly_detector_port=env.get("SHELKYR_ANOMALY_DETECTOR_PORT", "28090"),
         redirecting_variables=tuple(name for name in REDIRECTING_VARIABLES if env.get(name)),
     )
 

@@ -3,7 +3,8 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import pytest
-from confluent_kafka import KafkaError, KafkaException, TopicPartition
+from confluent_kafka import OFFSET_END, KafkaError, KafkaException, TopicPartition
+from confluent_kafka.admin import OffsetSpec
 from replayer_bronze import RealClockForbidden, capture
 
 from replayer import broker
@@ -50,15 +51,21 @@ def topic_metadata(partitions: int, leader: int = 1) -> SimpleNamespace:
 
 @dataclass
 class FakeAdmin:
-    """Shaped like confluent_kafka.admin.AdminClient for the calls the reset makes."""
+    """Shaped like confluent_kafka.admin.AdminClient for the calls the reset makes.
+
+    The partition holds the offsets [low, high): a reset deletes records, never the topic,
+    so offsets keep growing across replays.
+    """
 
     exists: bool = True
-    # Create calls answered "already exists" (a deletion still in progress) before one succeeds.
-    pending_deletes: int = 0
     partitions: int = 1
-    latest_offset: int = 0
+    low: int = 0
+    high: int = 0
+    # Records the broker keeps whatever the request: a deletion that did not take effect.
+    undeletable: int = 0
     calls: list[str] = field(default_factory=list)
     created: list = field(default_factory=list)
+    deleted_before: list[int] = field(default_factory=list)
     # The topic is missing from the metadata for this many listings after its creation.
     unlisted_after_create: int = 0
     # Shared with other fakes, so a test can check the order of calls across clients.
@@ -67,6 +74,10 @@ class FakeAdmin:
     def _call(self, name: str) -> None:
         self.calls.append(name)
         self.timeline.append(f"admin.{name}")
+
+    def append(self, count: int) -> None:
+        """Messages published since the last reset."""
+        self.high += count
 
     def list_topics(self, topic: str | None = None, timeout: float = -1) -> SimpleNamespace:
         bounded(timeout)
@@ -78,26 +89,40 @@ class FakeAdmin:
         brokers = {1: SimpleNamespace(host="localhost", port=29092)}
         return SimpleNamespace(topics=topics, brokers=brokers)
 
-    def delete_topics(self, topics: list[str], operation_timeout: float) -> dict:
-        bounded(operation_timeout)
-        self._call("delete")
-        self.exists = False
-        return {name: done() for name in topics}
+    def delete_topics(self, topics: list[str], operation_timeout: float = -1) -> dict:
+        raise AssertionError("the reset deleted the topic: a long-lived consumer would stall")
 
     def create_topics(self, topics: list, operation_timeout: float) -> dict:
         bounded(operation_timeout)
         self._call("create")
-        if self.pending_deletes:
-            self.pending_deletes -= 1
+        if self.exists:
             return {t.topic: failed(KafkaError.TOPIC_ALREADY_EXISTS) for t in topics}
         self.created.extend(topics)
         self.exists = True
         return {t.topic: done() for t in topics}
 
-    def list_offsets(self, requests: dict) -> dict:
-        assert list(requests) == [TopicPartition(TOPIC, 0)]
-        self._call("offsets")
-        return {tp: done(SimpleNamespace(offset=self.latest_offset)) for tp in requests}
+    def delete_records(
+        self, partitions: list, request_timeout: float, operation_timeout: float
+    ) -> dict:
+        bounded(request_timeout)
+        bounded(operation_timeout)
+        self._call("delete_records")
+        (partition,) = partitions
+        assert (partition.topic, partition.partition) == (TOPIC, 0)
+        before = self.high if partition.offset == OFFSET_END else partition.offset
+        self.deleted_before.append(before)
+        self.low = max(self.low, min(before, self.high - self.undeletable))
+        return {partition: done(SimpleNamespace(low_watermark=self.low))}
+
+    def list_offsets(self, requests: dict, request_timeout: float) -> dict:
+        bounded(request_timeout)
+        ((partition, spec),) = requests.items()
+        assert partition == TopicPartition(TOPIC, 0)
+        earliest = isinstance(spec, type(OffsetSpec.earliest()))
+        assert earliest or isinstance(spec, type(OffsetSpec.latest())), spec
+        self._call("earliest" if earliest else "latest")
+        offset = self.low if earliest else self.high
+        return {partition: done(SimpleNamespace(offset=offset))}
 
 
 class FakeClock:
@@ -111,20 +136,35 @@ class FakeClock:
         self.now += seconds
 
 
-def reset(admin: FakeAdmin, timeout_s: float = 10.0) -> None:
+def reset(admin: FakeAdmin, timeout_s: float = 10.0) -> int:
     clock = FakeClock()
-    reset_topic(admin, timeout_s=timeout_s, monotonic=clock.monotonic, sleep=clock.sleep)
+    return reset_topic(admin, timeout_s=timeout_s, monotonic=clock.monotonic, sleep=clock.sleep)
 
 
-def test_reset_topic_with_existing_topic_deletes_then_creates_one_partition():
-    admin = FakeAdmin(exists=True)
+def test_reset_topic_with_messages_deletes_the_records_up_to_the_high_watermark():
+    admin = FakeAdmin(exists=True, low=120, high=1_181_023)
 
     reset(admin)
 
-    assert admin.calls == ["delete", "create", "offsets"]
-    (created,) = admin.created
-    assert (created.topic, created.num_partitions) == (TOPIC, 1)
-    assert created.config == TOPIC_SETTINGS
+    assert admin.calls == ["latest", "delete_records", "earliest", "latest"]
+    assert admin.deleted_before == [1_181_023]
+    assert (admin.low, admin.high) == (1_181_023, 1_181_023)
+    assert admin.created == []
+
+
+def test_reset_topic_returns_the_offset_the_next_replay_starts_at():
+    assert reset(FakeAdmin(exists=True, low=0, high=74_247)) == 74_247
+
+
+def test_reset_topic_twice_keeps_the_offsets_growing():
+    admin = FakeAdmin(exists=True, low=0, high=10)
+    first = reset(admin)
+    admin.append(25)
+
+    second = reset(admin)
+
+    assert (first, second) == (10, 35)
+    assert admin.deleted_before == [10, 35]
 
 
 def test_topic_settings_keep_every_message_whatever_its_age():
@@ -132,62 +172,72 @@ def test_topic_settings_keep_every_message_whatever_its_age():
     assert TOPIC_SETTINGS["retention.bytes"] == "-1"
 
 
-def test_reset_topic_without_topic_only_creates_it():
+def test_reset_topic_without_topic_creates_it_with_one_partition_and_the_settings():
     admin = FakeAdmin(exists=False)
 
-    reset(admin)
+    assert reset(admin) == 0
 
-    assert admin.calls == ["create", "offsets"]
-
-
-def test_reset_topic_while_deletion_is_pending_retries_the_creation():
-    admin = FakeAdmin(exists=True, pending_deletes=2)
-
-    reset(admin)
-
-    assert admin.calls == ["delete", "create", "create", "create", "offsets"]
+    assert admin.calls == ["create", "latest", "delete_records", "earliest", "latest"]
+    (created,) = admin.created
+    assert (created.topic, created.num_partitions) == (TOPIC, 1)
+    assert created.config == TOPIC_SETTINGS
 
 
-def test_reset_topic_with_deletion_never_ending_fails_at_the_deadline():
-    admin = FakeAdmin(exists=True, pending_deletes=10_000)
+def test_reset_topic_created_by_another_client_since_the_listing_uses_it():
+    admin = FakeAdmin(exists=True, high=4)
+    listed = admin.list_topics
+    admin.list_topics = lambda timeout: (  # type: ignore[method-assign]
+        SimpleNamespace(topics={}, brokers={}) if not admin.calls else listed(timeout=timeout)
+    )
 
-    with pytest.raises(TopicResetError, match=r"still exists after 10"):
-        reset(admin)
+    assert reset(admin) == 4
 
-
-def test_reset_topic_with_no_time_left_tries_the_creation_once():
-    admin = FakeAdmin(exists=True, pending_deletes=10_000)
-
-    with pytest.raises(TopicResetError):
-        reset(admin, timeout_s=0)
-
-    assert admin.calls == ["delete", "create"]
+    assert admin.calls == ["create", "latest", "delete_records", "earliest", "latest"]
 
 
-def test_reset_topic_logs_the_deletion_and_the_creation(monkeypatch):
+def test_reset_topic_logs_the_offset_the_topic_is_emptied_to(monkeypatch):
     records = capture(monkeypatch, broker.logger)
 
-    reset(FakeAdmin(exists=True))
+    reset(FakeAdmin(exists=True, low=3, high=40))
+
+    assert records == [f"Reset: topic {TOPIC} emptied, one partition, next offset 40"]
+
+
+def test_reset_topic_logs_the_creation_of_a_missing_topic(monkeypatch):
+    records = capture(monkeypatch, broker.logger)
+
+    reset(FakeAdmin(exists=False))
 
     assert records == [
-        f"Reset: topic {TOPIC} deleted",
-        f"Reset: topic {TOPIC} created, one empty partition",
+        f"Reset: topic {TOPIC} created",
+        f"Reset: topic {TOPIC} emptied, one partition, next offset 0",
     ]
 
 
 def test_reset_topic_with_the_new_topic_not_yet_in_the_metadata_waits_for_it():
-    admin = FakeAdmin(exists=True, unlisted_after_create=3)
+    admin = FakeAdmin(exists=False, unlisted_after_create=3)
 
     reset(admin)
 
-    assert admin.calls == ["delete", "create", "offsets"]
+    assert admin.calls == ["create", "latest", "delete_records", "earliest", "latest"]
 
 
 def test_reset_topic_with_the_new_topic_never_in_the_metadata_fails_at_the_deadline():
-    admin = FakeAdmin(exists=True, unlisted_after_create=10_000)
+    admin = FakeAdmin(exists=False, unlisted_after_create=10_000)
 
-    with pytest.raises(TopicResetError, match="not in the cluster metadata"):
+    with pytest.raises(TopicResetError, match="not in the cluster metadata 10.0s"):
         reset(admin)
+
+    assert "delete_records" not in admin.calls
+
+
+def test_reset_topic_with_no_time_left_lists_the_metadata_once():
+    admin = FakeAdmin(exists=False, unlisted_after_create=10_000)
+
+    with pytest.raises(TopicResetError):
+        reset(admin, timeout_s=0)
+
+    assert admin.unlisted_after_create == 10_000 - 1
 
 
 def test_reset_topic_with_another_creation_error_fails_at_once():
@@ -200,18 +250,31 @@ def test_reset_topic_with_another_creation_error_fails_at_once():
         reset(admin)
 
 
-def test_reset_topic_with_messages_left_fails():
-    admin = FakeAdmin(exists=True, latest_offset=3)
+def test_reset_topic_with_a_failed_deletion_raises():
+    admin = FakeAdmin(exists=True, high=9)
+    admin.delete_records = lambda partitions, request_timeout, operation_timeout: {  # type: ignore[method-assign]
+        partitions[0]: failed(KafkaError.POLICY_VIOLATION)
+    }
 
-    with pytest.raises(TopicResetError, match="3 message"):
+    with pytest.raises(KafkaException):
         reset(admin)
 
 
-def test_reset_topic_with_several_partitions_fails():
-    admin = FakeAdmin(exists=True, partitions=3)
+def test_reset_topic_with_records_left_after_the_deletion_fails_naming_the_offsets():
+    admin = FakeAdmin(exists=True, low=0, high=12, undeletable=3)
+
+    with pytest.raises(TopicResetError, match=r"holds 3 message\(s\), offsets 9 to 12,"):
+        reset(admin)
+
+
+def test_reset_topic_with_several_partitions_fails_before_deleting_anything():
+    admin = FakeAdmin(exists=True, partitions=3, high=50)
 
     with pytest.raises(TopicResetError, match="3 partitions"):
         reset(admin)
+
+    assert "delete_records" not in admin.calls
+    assert admin.low == 0
 
 
 def test_advertised_brokers_lists_host_and_port_of_each():

@@ -1,14 +1,18 @@
-"""One replay run, end to end: reset, start, publish, close (the `replay` skill, steps 1-4).
+"""One replay run, end to end: reset, start, publish, close, wait (the `replay` skill,
+steps 1-5).
 
 What can fail without a side effect runs first: the partitions of the window are listed (a
-missing one raises) and counted, the brokers the cluster advertises are checked, and the
-experiment id is checked against the `experiment` table. Then, holding the topic's lock
-(a second replay would delete the topic under this one), the topic is reset, the schema
-registered, the experiment row written, the MLflow run opened (its id is the replay run
-id) and the `replay_run` row written as `started`. Every message carries both ids. The
-rows are flushed before the end marker is sent, then the marker is flushed and the row
-becomes `published`. Any error on the way, Ctrl-C and SIGTERM included, makes it `failed`
-and ends the MLflow run FAILED. Rows of earlier runs are kept.
+missing one raises) and counted, the brokers the cluster advertises are checked, each
+service under test must answer `/ready` (`wait`), and the experiment id is checked against
+the `experiment` table. Then, holding the topic's lock (a second replay would empty the
+topic under this one), the topic is reset, the schema registered, the experiment row
+written, the MLflow run opened (its id is the replay run id) and the `replay_run` row
+written as `started`. Every message carries both ids. The rows are flushed before the end
+marker is sent, then the marker is flushed and the row becomes `published`. Still under the
+lock, each service under test is waited for until it reports this run done; its build
+version is recorded and the row becomes `done`. A replay with no service under test ends
+`published`. Any error on the way, Ctrl-C and SIGTERM included, makes it `failed` and ends
+the MLflow run FAILED. Rows of earlier runs are kept.
 
 The labels never enter this module or anything it imports: a unit test holds it on the
 import graph of the package.
@@ -41,8 +45,18 @@ from replayer.run_registry import (
     RunStatus,
     check_experiment,
     insert_replay_run,
+    set_service_versions,
     set_status,
     write_experiment,
+)
+from replayer.wait import (
+    WAIT_TIMEOUT_S,
+    Published,
+    Service,
+    ServiceDone,
+    require_ready,
+    services_under_test,
+    wait_until_done,
 )
 from replayer.window import ReplayWindow
 from storage.frames import check_control_total
@@ -70,6 +84,7 @@ class ReplayRequest:
     experiment: Experiment
     window: ReplayWindow
     speed: float | None  # None: as fast as the broker accepts
+    wait_timeout_s: float = WAIT_TIMEOUT_S  # per service under test, after the close
 
 
 @dataclass(frozen=True)
@@ -77,6 +92,8 @@ class ReplayResult:
     replay_run_id: str
     counts: dict[str, int]
     publish_seconds: float
+    status: RunStatus
+    service_versions: dict[str, str]  # {"<service>": "<build version>"}, empty without one
 
 
 @dataclass
@@ -88,6 +105,7 @@ class Stack:
     registry: Any  # confluent_kafka.schema_registry.SchemaRegistryClient
     producer: Any  # replayer.broker.ReplayProducer
     db: Any  # psycopg.Connection, in autocommit
+    detector: Service  # waited for only when the experiment has a [detector] section
 
 
 def run_replay(request: ReplayRequest, stack: Stack) -> ReplayResult:
@@ -101,18 +119,22 @@ def run_replay(request: ReplayRequest, stack: Stack) -> ReplayResult:
         expected,
     )
     require_shelkyr_brokers(advertised_brokers(stack.admin))
+    waited = services_under_test(request.experiment, stack.detector)
+    for service in waited:
+        require_ready(service)
     check_experiment(stack.db, request.experiment)
-    # From the reset to the close the topic is this run's: a second replay would delete it.
+    # From the reset to the end of the wait the topic is this run's: a second replay would
+    # empty it under a service still reading.
     with step_lock(LOCK_STEP, TOPIC), _sigterm_unwinds():
-        reset_topic(stack.admin)
+        start_offset = reset_topic(stack.admin)
         schema_id = register_schema(stack.registry)
         write_experiment(stack.db, request.experiment)
-        result = _run(request, stack, _Prepared(schema_id, plan, expected))
-        # Delivery C adds here, under the lock, the wait for the services (replay skill,
-        # step 5), then the score (step 6): both start from a run in status `published`.
+        prepared = _Prepared(schema_id, start_offset, plan, expected, waited)
+        result = _run(request, stack, prepared)
     logger.info(
-        "Replay run %s published: %s in %.1f s",  # pragma: no mutate - log wording
+        "Replay run %s %s: %s published in %.1f s",  # pragma: no mutate - log wording
         result.replay_run_id,
+        result.status.value,
         result.counts,
         result.publish_seconds,
     )
@@ -126,17 +148,36 @@ def _run(request: ReplayRequest, stack: Stack, prepared: "_Prepared") -> ReplayR
         replay_run_id = run.info.run_id
         insert_replay_run(stack.db, replay_run_id, request.experiment, request.window)
         try:
-            _log_params(request, prepared.schema_id)
+            _log_params(request, prepared)
             ids = (request.experiment.experiment_id, replay_run_id)
             started = time.monotonic()
             counts = _publish(request, stack, ids, prepared)
             seconds = time.monotonic() - started
             set_status(stack.db, replay_run_id, RunStatus.PUBLISHED)
             _log_metrics(counts, seconds)
+            status, versions = _wait(
+                request, stack, prepared.waited, Published(replay_run_id, counts)
+            )
         except BaseException:  # Ctrl-C and SIGTERM included
             set_status(stack.db, replay_run_id, RunStatus.FAILED)
             raise
-    return ReplayResult(replay_run_id, counts, seconds)
+    return ReplayResult(replay_run_id, counts, seconds, status, versions)
+
+
+def _wait(
+    request: ReplayRequest, stack: Stack, waited: list[Service], published: Published
+) -> tuple[RunStatus, dict[str, str]]:
+    """Step 5: every service under test reports the run done. Returns the final status."""
+    if not waited:
+        return RunStatus.PUBLISHED, {}
+    finished = [wait_until_done(s, published, request.wait_timeout_s) for s in waited]
+    versions = {done.name: done.build_version for done in finished}
+    set_service_versions(stack.db, published.replay_run_id, versions)
+    _log_services(finished)
+    # Step 6, the score, goes here once the scoring module exists: it reads what the
+    # services wrote for this run, and the run becomes `done` only once it is scored.
+    set_status(stack.db, published.replay_run_id, RunStatus.DONE)
+    return RunStatus.DONE, versions
 
 
 @contextmanager
@@ -158,12 +199,14 @@ def _sigterm_unwinds() -> Generator[None]:
 
 @dataclass(frozen=True)
 class _Prepared:
-    """What a run publishes with, known before its MLflow run: its schema, its files, the
-    bronze counts."""
+    """What a run publishes with, known before its MLflow run: its schema, the offset of its
+    start message, its files, the bronze counts, the services it waits for."""
 
     schema_id: int
+    start_offset: int
     plan: Plan
     expected: dict[str, int]
+    waited: list[Service]
 
 
 def _publish(
@@ -196,7 +239,7 @@ def _tags(experiment: Experiment) -> dict[str, str]:
     return {"experiment_id": experiment.experiment_id, "experiment_name": experiment.name}
 
 
-def _log_params(request: ReplayRequest, schema_id: int) -> None:
+def _log_params(request: ReplayRequest, prepared: _Prepared) -> None:
     experiment = request.experiment
     mlflow.log_params(
         {
@@ -206,7 +249,8 @@ def _log_params(request: ReplayRequest, schema_id: int) -> None:
             "window_end": request.window.end.isoformat(),
             "speed": "max" if request.speed is None else str(request.speed),
             "topic": TOPIC,
-            "schema_id": schema_id,
+            "schema_id": prepared.schema_id,
+            "topic_start_offset": prepared.start_offset,
             "slice_seconds": SLICE_WIDTH.total_seconds(),
         }
     )
@@ -224,3 +268,11 @@ def _log_metrics(counts: dict[str, int], seconds: float) -> None:
             "messages_per_second": total / seconds if seconds else 0.0,
         }
     )
+
+
+def _log_services(finished: list[ServiceDone]) -> None:
+    for done in finished:
+        mlflow.log_params({f"{done.name}.build_version": done.build_version})
+        mlflow.log_metrics(
+            {f"{done.name}.messages_{signal}": count for signal, count in done.counts.items()}
+        )

@@ -2,7 +2,7 @@
 
 Shelkyr's stack publishes loopback ports in its own range only ("Isolation by design",
 `.claude/rules/core/agent-conduct.md`): a standard port or a remote host is another
-stack's, and the reset deletes a topic, so it must never reach one.
+stack's, and the reset deletes the records of a topic, so it must never reach one.
 """
 
 from collections.abc import Iterable
@@ -98,6 +98,13 @@ def _database_problem(url: str | None) -> str | None:
     )
 
 
+def _port_problem(port: str, url: str) -> str | None:
+    """`url` is built from `port`: anything but digits could change its host or its path."""
+    if not port.isdigit():
+        return f"'{port}' is not a port number"
+    return _url_problem(url)
+
+
 def endpoint_problems(config: Config) -> list[str]:
     """One line per endpoint that is not Shelkyr's, named by its variable."""
     redirecting = {
@@ -110,6 +117,9 @@ def endpoint_problems(config: Config) -> list[str]:
         "SHELKYR_DATABASE_URL": _database_problem(config.database_url),
         "SHELKYR_MLFLOW_TRACKING_URI": _url_problem(config.mlflow_tracking_uri),
         "SHELKYR_S3_ENDPOINT_URL": _url_problem(config.s3_endpoint_url),
+        "SHELKYR_ANOMALY_DETECTOR_PORT": _port_problem(
+            config.anomaly_detector_port, config.anomaly_detector_url
+        ),
     }
     return [f"{name}: {problem}" for name, problem in found.items() if problem]
 

@@ -35,7 +35,7 @@ future**, and a simple method measured honestly beats a clever one measured loos
 |---|---|---|
 | pipelines (Python): the normalisation of `raw/Bank/` to `bronze/` (step `normalize_bank`, done), training, the replayer (reset, publish, wait, score) | `pipelines/` | `uv run python -m steps.<step> --start-date <d> --end-date <d>` |
 | local stack: Postgres, MinIO, MLflow, Redpanda | `infra-local/` | `just up`, `just ps` |
-| services (none exists yet): `service-anomaly-detector` (Rust), `service-explainer` (language open), each with its own HTTP API | `service-<name>/` | `cargo run --release` |
+| services: `service-anomaly-detector` (Rust, a skeleton that follows the replay and detects nothing yet), `service-explainer` (not started, language open), each with its own HTTP API | `service-<name>/` | `just detector`; `cargo run --release` |
 
 Commands: `just --list`. Local endpoints and ports: `infra-local/docker-compose.yml`.
 Python trains and benchmarks; Rust serves. Why, and the build order:

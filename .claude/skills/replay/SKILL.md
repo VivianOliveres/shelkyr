@@ -5,13 +5,16 @@ description: How a replay runs - the replayer resets the environment, publishes 
 
 # Replay
 
-**Status: steps 1 to 4 are built** (delivery A, `.claude/decisions/architecture.md`,
-2026-11-27): the replayer resets, starts, publishes and closes, then leaves the run in
-status `published`. Steps 5 and 6 are still specification: no service exists yet.
+**Status: steps 1 to 5 are built** (deliveries A and C, `.claude/decisions/architecture.md`,
+2026-11-27): the replayer resets, starts, publishes, closes and waits for the services
+under test, then leaves the run `done` (or `published` when no service is under test).
+Step 6 is still specification: the scoring module does not exist yet.
 
 ```
+just detector    # in another terminal, when the experiment has a [detector] section
 just replay experiments/skeleton.toml \
-    --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00 [--speed 60]
+    --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00 \
+    [--speed 60] [--wait-timeout 600]
 ```
 
 The window is `[start, end)` on available time; both bounds need a UTC offset (a naive
@@ -51,9 +54,16 @@ A result is compared across experiments and aggregated over the replay runs of o
    Shelkyr's range, the database URL as libpq reads it (every host, hostaddr and port; no
    service), the brokers the cluster advertises, and no variable that redirects a
    connection (`config.REDIRECTING_VARIABLES`: libpq's `PG*`, the HTTP proxies). A message
-   names a variable, never a value of the database URL. Then delete the replay
-   topic, create it again with one partition and no retention limit, and check it empty.
-   Postgres is not emptied: run-state rows are keyed by replay run id, so earlier runs stay
+   names a variable, never a value of the database URL. Then empty the replay topic by
+   deleting its records up to its high watermark (DeleteRecords), and check it empty (low
+   watermark equal to high watermark) with one partition. A missing topic is created first,
+   with one partition and no retention limit. The topic is never deleted: a long-lived
+   librdkafka consumer stalls silently on a topic deleted and created again
+   (`.claude/decisions/architecture.md`, 2026-11-28). So the topic id is stable and offsets
+   grow across replays: a replay starts at the offset the reset returns (MLflow param
+   `topic_start_offset`), never at 0, and a reader starts at the low watermark. A topic
+   with another partition count stops the replay with nothing deleted: deleting it is a
+   hand-back. Postgres is not emptied: run-state rows are keyed by replay run id, so earlier runs stay
    readable, and the normal-state tables are reference data. Removing old run state is an
    explicit cleanup. Before the reset, the partitions of the window are listed (a missing
    one stops the replay with nothing touched) and counted, and the experiment id is checked
@@ -72,10 +82,22 @@ A result is compared across experiments and aggregated over the replay runs of o
    before the marker exists), publish the end-of-replay marker with both ids and the count
    per signal, flush it, set the run to `published` and log the counts to MLflow. On any
    error, Ctrl-C and SIGTERM included, the run becomes `failed` (exit code 143 on SIGTERM).
-5. **Wait.** Poll the status endpoint of each service until it reports the run as done. A
-   service is done when it has processed the marker and everything before it, not when it
-   has merely read the last event. The wait has a timeout, and a timeout fails the replay.
-   Log the build version each service reports.
+5. **Wait** (`replayer/wait.py`). The services under test come from the experiment file: a
+   `[detector]` section puts `service-anomaly-detector` under test (`just detector`, its
+   API on `127.0.0.1:$SHELKYR_ANOMALY_DETECTOR_PORT`); an experiment without one waits for
+   no service. Before the reset, each service under test must answer `GET /ready`, or the
+   replay stops with nothing touched. After the close, still under the lock, `GET /status`
+   is polled until it reports THIS run done: **compare `replay_run_id` with the run's id,
+   never `done` alone**, since right after a new replay starts a service can still show the
+   previous run done. A service is done when it has processed the marker and everything
+   before it, not when it has merely read the last event. The run then fails unless the
+   status has `counts_match` true, `decode_errors` and `ignored` at 0, and `counts` equal
+   to what the replayer published. The wait has a timeout per service (`--wait-timeout`,
+   default `wait.WAIT_TIMEOUT_S`), and a timeout fails the replay with the status it last
+   showed. The build version each service reports goes to `replay_run.service_versions`
+   and to MLflow (param `<service>.build_version`, metrics `<service>.messages_<signal>`);
+   the run becomes `done` with its `finished_at`. The status contract is the service's
+   source (`service-anomaly-detector/src/tracker.rs`, `Status`).
 6. **Score.** Read what the services produced for this replay run id, score it against
    `record.csv` with the ONE scoring module, and log the MLflow run (`rca-evaluation`, rule 14).
 
@@ -141,5 +163,6 @@ in `.claude/decisions/architecture.md`. The rules that shape it:
 
 1. Which experiment, which window, which speed? Is it a new replay run of an existing
    experiment, or a new experiment?
-2. Is the stack up (`just ps`), and is the GPU free if the explainer runs?
+2. Is the stack up (`just ps`), is each service under test running (`just detector`), and
+   is the GPU free if the explainer runs?
 3. Is this a scored run on eval days? That is the owner's decision each time.
