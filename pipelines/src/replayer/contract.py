@@ -11,6 +11,7 @@ Times are epoch milliseconds, UTC. A signal row carries its bronze `event_time` 
 window end as both, so `available_time` never decreases along the stream.
 """
 
+import hashlib
 import io
 import json
 import struct
@@ -71,6 +72,13 @@ def schema_text() -> str:
     return SCHEMA_PATH.read_text(
         encoding="utf-8",  # pragma: no mutate - equal to the default here
     )
+
+
+def schema_sha256() -> str:
+    """Lowercase hex SHA-256 of the schema file's raw bytes, as a service reports the schema
+    compiled into it (`schema_sha256` of its status): equal hashes, one schema. The bytes,
+    not the text: reading text would translate line endings."""
+    return hashlib.sha256(SCHEMA_PATH.read_bytes()).hexdigest()
 
 
 @cache

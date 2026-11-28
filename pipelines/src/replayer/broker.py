@@ -54,6 +54,9 @@ PRODUCER_SETTINGS: dict[str, Any] = {
     # and the flush before the end marker catches that one.
     "enable.gapless.guarantee": True,
 }
+# What a topic created a moment ago can still answer: its metadata has not reached every
+# broker, or it has no leader yet.
+_NOT_YET_PROPAGATED = frozenset({KafkaError.UNKNOWN_TOPIC_OR_PART, KafkaError.LEADER_NOT_AVAILABLE})
 ADMIN_TIMEOUT_S = 10.0
 RESET_TIMEOUT_S = 30.0
 _RETRY_EVERY_S = 0.2
@@ -100,14 +103,8 @@ def reset_topic(
     deadline = _Deadline(monotonic() + timeout_s, monotonic, sleep or time.sleep)
     if TOPIC not in admin.list_topics(timeout=ADMIN_TIMEOUT_S).topics:
         _create(admin)
-    # The metadata of a new topic reaches the client a little after its creation.
-    while (metadata := admin.list_topics(timeout=ADMIN_TIMEOUT_S).topics.get(TOPIC)) is None:
-        deadline.wait_or_raise(
-            f"Topic {TOPIC} is not in the cluster metadata {timeout_s}s after its creation. "
-            "Expected it once created"  # pragma: no mutate - error wording
-        )
-    _require_one_partition(metadata)
-    _require_settings(admin)
+    _require_one_partition(_metadata(admin, deadline, timeout_s))
+    _require_settings(_settings(admin, deadline, timeout_s))
     partition = TopicPartition(TOPIC, 0)
     high = _offset(admin, partition, OffsetSpec.latest())
     deleted = admin.delete_records(
@@ -160,6 +157,48 @@ def _create(admin: Any) -> None:
     )
 
 
+def _transient(error: KafkaError) -> bool:
+    return error.code() in _NOT_YET_PROPAGATED or error.retriable()
+
+
+def _metadata(admin: Any, deadline: _Deadline, timeout_s: float) -> Any:
+    """The topic's metadata, once listed without an error. A new topic reaches the client's
+    metadata a little after its creation, and may first be listed without a leader; any
+    other error is not waited for. A topic listed with an error has no partitions to count."""
+    while True:
+        metadata = admin.list_topics(timeout=ADMIN_TIMEOUT_S).topics.get(TOPIC)
+        if metadata is not None and metadata.error is None:
+            return metadata
+        if metadata is not None and not _transient(metadata.error):
+            raise TopicResetError(
+                f"Topic {TOPIC} is listed with the error {metadata.error}, nothing was deleted"
+            )
+        state = (
+            "not in the cluster metadata" if metadata is None else f"listed with {metadata.error}"
+        )
+        deadline.wait_or_raise(
+            f"Topic {TOPIC} is still {state} after {timeout_s}s, nothing was deleted. "
+            "Expected it listed without an error"  # pragma: no mutate - error wording
+        )
+
+
+def _settings(admin: Any, deadline: _Deadline, timeout_s: float) -> dict[str, str | None]:
+    """The topic's settings as the broker reports them. Right after its creation a broker
+    can still answer that it does not know the topic: that answer is retried."""
+    resource = ConfigResource(ResourceType.TOPIC, TOPIC)
+    while True:
+        (described,) = admin.describe_configs([resource], request_timeout=ADMIN_TIMEOUT_S).values()
+        try:
+            return {name: entry.value for name, entry in described.result().items()}
+        except KafkaException as error:
+            if not _transient(error.args[0]):
+                raise
+            deadline.wait_or_raise(
+                f"Topic {TOPIC}: its settings are still unreadable after {timeout_s}s "
+                f"({error.args[0]}), nothing was deleted"
+            )
+
+
 def _require_one_partition(metadata: Any) -> None:
     """Checked before any deletion. The replayer never deletes the topic: one with another
     partition count is deleted by hand, by the owner."""
@@ -170,13 +209,10 @@ def _require_one_partition(metadata: Any) -> None:
         )
 
 
-def _require_settings(admin: Any) -> None:
+def _require_settings(found: dict[str, str | None]) -> None:
     """Checked before any deletion, on a topic the reset just created too (another client may
     have created it first). Only the keys of TOPIC_SETTINGS are compared: the broker reports
     every other setting as well, Redpanda's own included."""
-    resource = ConfigResource(ResourceType.TOPIC, TOPIC)
-    (described,) = admin.describe_configs([resource], request_timeout=ADMIN_TIMEOUT_S).values()
-    found = {name: entry.value for name, entry in described.result().items()}
     differing = [
         f"{name}={found.get(name, '(not reported)')} (expected {expected})"
         for name, expected in TOPIC_SETTINGS.items()

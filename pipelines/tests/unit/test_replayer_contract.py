@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import struct
@@ -17,6 +18,7 @@ from replayer.contract import (
     encode,
     end_message,
     parsed_schema,
+    schema_sha256,
     signal_columns,
     signal_message,
     start_message,
@@ -191,3 +193,21 @@ def test_decode_with_a_wrong_magic_byte_shows_it():
 def test_signal_message_with_a_value_missing_raises():
     with pytest.raises(ValueError, match="zip"):
         signal_message(("e", "r"), (T0, T0, "trace_span", tuple(_span().values())[:-1]))
+
+
+def test_schema_sha256_is_the_lowercase_hex_hash_of_the_file_bytes_as_the_service_reports():
+    expected = hashlib.sha256(SCHEMA_PATH.read_bytes()).hexdigest()
+
+    assert schema_sha256() == expected
+    assert len(expected) == 64 and expected == expected.lower()
+
+
+def test_schema_sha256_hashes_the_raw_bytes_not_the_text(tmp_path, monkeypatch):
+    # Read as text, CRLF would become LF and hash like another file: the Rust build hashes
+    # the bytes it compiles in.
+    crlf = tmp_path / "replay_message.avsc"
+    crlf.write_bytes(b'{"type": "record",\r\n "name": "X"}')
+    monkeypatch.setattr("replayer.contract.SCHEMA_PATH", crlf)
+
+    assert schema_sha256() == hashlib.sha256(b'{"type": "record",\r\n "name": "X"}').hexdigest()
+    assert schema_sha256() != hashlib.sha256(b'{"type": "record",\n "name": "X"}').hexdigest()

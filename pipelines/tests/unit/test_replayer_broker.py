@@ -88,6 +88,10 @@ class FakeAdmin:
     timeline: list[str] = field(default_factory=list)
     # The topic's settings as describe_configs reports them.
     settings: dict[str, str] = field(default_factory=lambda: dict(REPLAY_TOPIC_REPORTED))
+    # The topic is listed with these errors, and no partition, one listing each, first.
+    listing_errors: list[int] = field(default_factory=list)
+    # describe_configs fails with these error codes, one call each, before it answers.
+    describe_errors: list[int] = field(default_factory=list)
 
     def _call(self, name: str) -> None:
         self.calls.append(name)
@@ -104,6 +108,10 @@ class FakeAdmin:
             self.unlisted_after_create -= 1
             listed = False
         topics = {TOPIC: topic_metadata(self.partitions)} if listed else {}
+        if listed and self.listing_errors:
+            # As librdkafka lists a topic with an error: the error, and no partition.
+            error = KafkaError(self.listing_errors.pop(0))
+            topics = {TOPIC: SimpleNamespace(error=error, partitions={})}
         brokers = {1: SimpleNamespace(host="localhost", port=29092)}
         return SimpleNamespace(topics=topics, brokers=brokers)
 
@@ -126,6 +134,8 @@ class FakeAdmin:
         self._call("describe")
         (resource,) = resources
         assert (resource.restype, resource.name) == (ResourceType.TOPIC, TOPIC)
+        if self.describe_errors:
+            return {resource: failed(self.describe_errors.pop(0))}
         entries = {
             name: ConfigEntry(name, value, source=ConfigSource.DYNAMIC_TOPIC_CONFIG)
             for name, value in self.settings.items()
@@ -262,7 +272,9 @@ def test_reset_topic_with_the_new_topic_not_yet_in_the_metadata_waits_for_it():
 def test_reset_topic_with_the_new_topic_never_in_the_metadata_fails_at_the_deadline():
     admin = FakeAdmin(exists=False, unlisted_after_create=10_000)
 
-    with pytest.raises(TopicResetError, match="not in the cluster metadata 10.0s"):
+    with pytest.raises(
+        TopicResetError, match="still not in the cluster metadata after 10.0s, nothing was deleted"
+    ):
         reset(admin)
 
     assert "delete_records" not in admin.calls
@@ -368,18 +380,6 @@ def test_reset_topic_with_a_setting_the_broker_does_not_report_fails_naming_it()
     assert "delete_records" not in admin.calls
 
 
-def test_reset_topic_with_a_failed_settings_description_raises_before_deleting_anything():
-    admin = FakeAdmin(exists=True, high=5)
-    admin.describe_configs = lambda resources, request_timeout: {  # type: ignore[method-assign]
-        resources[0]: failed(KafkaError.UNKNOWN_TOPIC_OR_PART)
-    }
-
-    with pytest.raises(KafkaException):
-        reset(admin)
-
-    assert "delete_records" not in admin.calls
-
-
 def test_reset_topic_created_without_the_settings_fails():
     # The check runs on a topic the reset created too: the broker, or another client between
     # the listing and the creation, may have left other settings.
@@ -392,6 +392,80 @@ def test_reset_topic_created_without_the_settings_fails():
 
     with pytest.raises(TopicResetError, match=r"retention\.ms=604800000 \(expected -1\)"):
         reset(admin)
+
+
+@pytest.mark.parametrize(
+    "code", [KafkaError.LEADER_NOT_AVAILABLE, KafkaError.UNKNOWN_TOPIC_OR_PART]
+)
+def test_reset_topic_listed_with_a_transient_error_waits_for_it_to_clear(code):
+    # A topic listed with an error has no partitions: counted, it would read as 0 of them.
+    admin = FakeAdmin(exists=True, high=4, listing_errors=[code] * 3)
+
+    assert reset(admin) == 4
+
+    assert admin.calls == ["describe", "latest", "delete_records", "earliest", "latest"]
+
+
+def test_reset_topic_listed_with_a_transient_error_until_the_deadline_fails_naming_it():
+    admin = FakeAdmin(exists=True, high=4, listing_errors=[KafkaError.LEADER_NOT_AVAILABLE] * 10**4)
+
+    with pytest.raises(
+        TopicResetError,
+        match=r"still listed with .*LEADER_NOT_AVAILABLE.* after 10\.0s, nothing was deleted",
+    ):
+        reset(admin)
+
+    assert admin.calls == []
+
+
+def test_reset_topic_listed_with_another_error_fails_at_once_naming_it():
+    admin = FakeAdmin(
+        exists=True, high=4, listing_errors=[KafkaError.TOPIC_AUTHORIZATION_FAILED] * 2
+    )
+    clock = FakeClock()
+
+    with pytest.raises(
+        TopicResetError,
+        match=r"is listed with the error .*TOPIC_AUTHORIZATION_FAILED.*, nothing was deleted$",
+    ):
+        reset_topic(admin, timeout_s=10.0, monotonic=clock.monotonic, sleep=clock.sleep)
+
+    assert clock.now == 0.0
+    assert admin.calls == []
+
+
+def test_reset_topic_just_created_with_its_settings_not_yet_readable_retries_them():
+    admin = FakeAdmin(exists=False, describe_errors=[KafkaError.UNKNOWN_TOPIC_OR_PART] * 3)
+
+    assert reset(admin) == 0
+
+    describes = ["describe"] * 4
+    assert admin.calls == ["create", *describes, "latest", "delete_records", "earliest", "latest"]
+
+
+def test_reset_topic_with_its_settings_unreadable_until_the_deadline_fails_naming_why():
+    admin = FakeAdmin(
+        exists=True, high=4, describe_errors=[KafkaError.UNKNOWN_TOPIC_OR_PART] * 10**4
+    )
+
+    with pytest.raises(
+        TopicResetError,
+        match=r"settings are still unreadable after 10\.0s \(.*UNKNOWN_TOPIC_OR_PART.*\), nothing",
+    ):
+        reset(admin)
+
+    assert "delete_records" not in admin.calls
+
+
+def test_reset_topic_with_its_settings_refused_otherwise_raises_at_once():
+    admin = FakeAdmin(exists=True, high=4, describe_errors=[KafkaError.TOPIC_AUTHORIZATION_FAILED])
+    clock = FakeClock()
+
+    with pytest.raises(KafkaException):
+        reset_topic(admin, timeout_s=10.0, monotonic=clock.monotonic, sleep=clock.sleep)
+
+    assert clock.now == 0.0
+    assert admin.calls == ["describe"]
 
 
 def test_advertised_brokers_lists_host_and_port_of_each():

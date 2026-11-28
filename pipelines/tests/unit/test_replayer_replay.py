@@ -11,7 +11,7 @@ from test_replayer_run_registry import EXPERIMENT, FakeConnection
 from config import get_config
 from replayer import broker, publish, replay, wait
 from replayer.broker import DeliveryError
-from replayer.contract import SIGNALS, TOPIC, decode
+from replayer.contract import SIGNALS, TOPIC, decode, schema_sha256
 from replayer.experiment import Experiment
 from replayer.replay import MLFLOW_EXPERIMENT, ReplayRequest, Stack, run_replay
 from replayer.run_registry import ExperimentConflictError, RunStatus
@@ -43,6 +43,7 @@ class FakeRun:
         return self
 
     def __exit__(self, kind: type | None, *_: object) -> None:
+        self.mlflow.on_end()
         # mlflow.ActiveRun ends the run FAILED when the body raised.
         self.mlflow.ended = "FAILED" if kind else "FINISHED"
 
@@ -58,6 +59,8 @@ class FakeMlflow:
     metrics: dict = field(default_factory=dict)
     texts: dict = field(default_factory=dict)
     ended: str | None = None
+    # Called as the run ends, before its status is set.
+    on_end: Callable[[], None] = lambda: None
 
     def set_experiment(self, name: str) -> None:
         self.experiment = name
@@ -74,6 +77,9 @@ class FakeMlflow:
 
     def log_text(self, text: str, path: str) -> None:
         self.texts[path] = text
+
+    def set_tag(self, key: str, value: str) -> None:
+        self.tags[key] = value
 
     def log_provenance(self, dataset_version: str) -> dict:
         """Stands for ml.reproducibility.log_run_provenance, which logs through mlflow."""
@@ -114,10 +120,12 @@ PUBLISH_ONLY = Experiment(
 class FakeDetector:
     """Answers `/ready` and `/status` like service-anomaly-detector, from what the producer sent.
 
-    `stale_polls`: how many status polls still show the previous run done.
+    `stale_polls`: how many status polls still show the previous run done. Its start message
+    is at the offset the reset returns, as on the broker.
     """
 
     producer: FakeProducer
+    start_offset: int = TOPIC_HIGH
     ready: bool = True
     stale_polls: int = 0
     changes: dict = field(default_factory=dict)
@@ -125,14 +133,16 @@ class FakeDetector:
     # Called on each status poll, after it is recorded.
     on_status: Callable[[int], None] = lambda polls: None
 
-    def __call__(self, url: str) -> dict:
+    def __call__(self, url: str, timeout_s: float | None = None) -> dict:
         self.urls.append(url)
         if url == f"{DETECTOR_URL}/ready":
             if not self.ready:
                 raise FetchError(f"GET {url}: connection refused")
             return {"status": "ready", "broker": "ok"}
         assert url == f"{DETECTOR_URL}/status", url
-        polls = sum(u.endswith("/status") for u in self.urls)
+        if not self.producer.sent:  # the status of the ready check: no run yet
+            return self._status(None, False, dict.fromkeys(SIGNALS, 0)) | {"start_offset": None}
+        polls = sum(u.endswith("/status") for u in self.urls) - 1
         self.on_status(polls)
         if polls <= self.stale_polls:
             return self._status("previous-run", True, dict.fromkeys(SIGNALS, 1))
@@ -154,6 +164,8 @@ class FakeDetector:
             "counts_match": True if done else None,
             "decode_errors": 0,
             "ignored": 0,
+            "start_offset": self.start_offset,
+            "schema_sha256": schema_sha256(),
         }
         return body | self.changes
 
@@ -295,7 +307,11 @@ def test_run_replay_logs_the_run_to_mlflow(stack, mlflow):
     run_replay(replay_request(), stack)
 
     assert mlflow.experiment == MLFLOW_EXPERIMENT
-    assert mlflow.tags == {"experiment_id": EXPERIMENT.experiment_id, "experiment_name": "skeleton"}
+    assert mlflow.tags == {
+        "experiment_id": EXPERIMENT.experiment_id,
+        "experiment_name": "skeleton",
+        f"{DETECTOR}.build_committed": "true",
+    }
     assert mlflow.run_name == "skeleton 2021-03-04T15:58:00Z"
     assert mlflow.params["window_start"] == "2021-03-04T15:58:00+00:00"
     assert mlflow.params["window_end"] == "2021-03-04T16:01:00+00:00"
@@ -507,7 +523,8 @@ def test_run_replay_waits_while_the_detector_still_shows_the_previous_run(stack,
     result = run_replay(replay_request(), stack)
 
     assert result.status is RunStatus.DONE
-    assert fake_detector(stack).urls.count(f"{DETECTOR_URL}/status") == 4
+    # One status for the ready check, then three stale ones and this run's.
+    assert fake_detector(stack).urls.count(f"{DETECTOR_URL}/status") == 1 + 4
 
 
 def test_run_replay_of_an_experiment_without_a_detector_ends_published(stack, mlflow):
@@ -583,3 +600,190 @@ def test_run_replay_on_sigterm_during_the_wait_marks_the_run_failed(stack, mlflo
 
     assert stack.db.executed[-1][1] == ("failed", True, RUN_ID)
     assert mlflow.ended == "FAILED"
+
+
+def test_run_replay_with_a_detector_built_on_another_schema_touches_nothing(stack, mlflow):
+    fake_detector(stack).changes = {"schema_sha256": "0" * 64}
+
+    with pytest.raises(ServiceNotReadyError, match="decodes with schema '0000"):
+        run_replay(replay_request(), stack)
+
+    assert fake_detector(stack).urls == [f"{DETECTOR_URL}/ready", f"{DETECTOR_URL}/status"]
+    assert stack.admin.calls == []
+    assert stack.db.executed == []
+    assert mlflow.experiment is None
+
+
+def test_run_replay_accepts_the_detector_only_at_the_offset_the_reset_returned(stack, mlflow):
+    # The detector read a start message, but not the one this run's reset placed.
+    fake_detector(stack).start_offset = TOPIC_HIGH - 1
+
+    with pytest.raises(ServiceRunError, match=f"start_offset is {TOPIC_HIGH - 1}, the run's start"):
+        run_replay(replay_request(), stack)
+
+    assert stack.db.executed[-1][1] == ("failed", True, RUN_ID)
+
+
+def test_run_replay_with_a_dirty_detector_build_tags_the_run_and_warns(stack, mlflow, monkeypatch):
+    records = capture(monkeypatch, replay.logger)
+    fake_detector(stack).changes = {"build_version": f"{VERSION}.dirty"}
+
+    result = run_replay(replay_request(), stack)
+
+    assert result.status is RunStatus.DONE
+    assert mlflow.tags[f"{DETECTOR}.build_committed"] == "false"
+    assert (
+        f"{DETECTOR} {VERSION}.dirty is not a commit's build (uncommitted changes, or built "
+        "without git): this run is not reproducible from a commit"
+    ) in records
+
+
+def test_run_replay_with_a_committed_detector_build_does_not_warn(stack, mlflow, monkeypatch):
+    records = capture(monkeypatch, replay.logger)
+
+    run_replay(replay_request(), stack)
+
+    assert not any("not a commit's build" in record for record in records)
+
+
+def sigterm() -> None:
+    """What the installed handler does when SIGTERM arrives now."""
+    handler = signal.getsignal(signal.SIGTERM)
+    assert callable(handler), "no SIGTERM handler installed during the replay"
+    handler(signal.SIGTERM, None)
+
+
+@dataclass
+class SignallingConnection(FakeConnection):
+    """A SIGTERM arrives at the first statement starting with `starting`: right after it
+    has executed, or just before (`before`), when it is not yet written."""
+
+    starting: tuple[str, ...] = ()
+    before: bool = False
+    times: int = 1
+
+    def execute(self, sql: str, params: tuple):  # noqa: ANN201 - FakeCursor
+        due = self.times and " ".join(sql.split()).startswith(self.starting)
+        if due and self.before:
+            self.times -= 1
+            sigterm()
+        cursor = super().execute(sql, params)
+        if due and not self.before:
+            self.times -= 1
+            sigterm()
+        return cursor
+
+
+def test_run_replay_on_sigterm_right_after_the_run_row_is_inserted_marks_it_failed(stack, mlflow):
+    stack.db = SignallingConnection(starting=("INSERT INTO replay_run",))
+
+    with pytest.raises(replay.ReplayTerminated):
+        run_replay(replay_request(), stack)
+
+    statements = [sql.split()[:3] for sql, _ in stack.db.executed]
+    assert statements[-2:] == [["INSERT", "INTO", "replay_run"], ["UPDATE", "replay_run", "SET"]]
+    assert stack.db.executed[-1][1] == ("failed", True, RUN_ID)
+    assert stack.producer.sent == []
+    assert mlflow.ended == "FAILED"
+
+
+def test_run_replay_on_a_second_sigterm_while_failing_still_marks_the_run_failed(stack, mlflow):
+    # The first SIGTERM stops the publication; the second arrives as the failure is about
+    # to be written.
+    stack.db = SignallingConnection(starting=("UPDATE replay_run SET status",), before=True)
+    stack.producer.on_send = lambda sent: sigterm() if sent == 3 else None
+
+    with pytest.raises(replay.ReplayTerminated):
+        run_replay(replay_request(), stack)
+
+    assert stack.db.executed[-1][1] == ("failed", True, RUN_ID)
+    assert stack.db.times == 0  # the second SIGTERM did arrive
+
+
+def test_run_replay_on_sigterm_during_the_reset_stops_before_any_run_row(stack, mlflow):
+    stack.admin.delete_records = _signalling(stack.admin.delete_records)  # type: ignore[method-assign]
+
+    with pytest.raises(replay.ReplayTerminated):
+        run_replay(replay_request(), stack)
+
+    assert not any("replay_run" in sql for sql, _ in stack.db.executed)
+    assert mlflow.experiment is None
+
+
+def _signalling(call: Callable) -> Callable:
+    def signalled(*args: object, **kwargs: object) -> object:
+        answer = call(*args, **kwargs)
+        sigterm()
+        return answer
+
+    return signalled
+
+
+def test_run_replay_on_sigterm_after_its_last_step_keeps_the_run_done_and_warns(
+    stack, mlflow, monkeypatch
+):
+    records = capture(monkeypatch, replay.logger)
+    mlflow.on_end = sigterm
+
+    result = run_replay(replay_request(), stack)
+
+    assert result.status is RunStatus.DONE
+    assert stack.db.executed[-1][1] == ("done", True, RUN_ID)
+    assert mlflow.ended == "FINISHED"
+    assert (
+        f"Signal {signal.SIGTERM.value} arrived after the last step it could stop: the run keeps "
+        "its status"
+    ) in records
+
+
+def test_run_replay_restores_the_sigterm_handler_after_a_run(stack, mlflow):
+    previous = signal.getsignal(signal.SIGTERM)
+
+    run_replay(replay_request(), stack)
+
+    assert signal.getsignal(signal.SIGTERM) is previous
+
+
+def test_termination_outside_any_interruptible_block_only_records_the_signal():
+    termination = replay._Termination()
+
+    termination.handle(signal.SIGTERM, None)
+
+    assert (termination.pending, termination.raised) == (signal.SIGTERM, False)
+
+
+def test_termination_inside_a_block_raises_naming_the_signal():
+    termination = replay._Termination()
+
+    with (
+        pytest.raises(replay.ReplayTerminated, match=r"^Signal 15 received: the replay stops$"),
+        termination.interruptible(),
+    ):
+        termination.handle(signal.SIGTERM, None)
+
+    assert termination.raised
+    assert not termination.interruptible_now
+
+
+def test_termination_pending_raises_at_the_start_of_the_next_block():
+    termination = replay._Termination()
+    termination.handle(signal.SIGTERM, None)
+    entered = []
+
+    with pytest.raises(replay.ReplayTerminated), termination.interruptible():
+        entered.append(True)
+
+    assert entered == []
+
+
+def test_termination_raises_once_however_many_signals_follow():
+    termination = replay._Termination()
+    with pytest.raises(replay.ReplayTerminated), termination.interruptible():
+        termination.handle(signal.SIGTERM, None)
+
+    # A later block, and a SIGTERM inside it: the replay already stops, nothing raises.
+    with termination.interruptible():
+        termination.handle(signal.SIGTERM, None)
+        termination.handle(signal.SIGTERM, None)
+
+    assert termination.raised

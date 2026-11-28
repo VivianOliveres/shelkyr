@@ -3,28 +3,35 @@
 Which services a replay waits for comes from its experiment: a `[detector]` section puts
 `service-anomaly-detector` under test; an experiment without one waits for no service.
 
-Before the reset, each service under test must answer `GET /ready`, or the replay stops
-with nothing touched. After the close, its `GET /status` is polled until it reports THIS
-replay run as done: right after a new replay starts, a service can still show the previous
-run as done, so the run id is compared, never `done` alone. A run is accepted only when the
-service also reports every count matched, no message undecodable or ignored, and the counts
-the replayer published. The contract is the Rust source: `Status` in
+Before the reset, each service under test must answer `GET /ready` and report, in its
+`GET /status`, the schema this replayer encodes with (`contract.schema_sha256`), or the
+replay stops with nothing touched. After the close, its `/status` is polled until it
+reports THIS replay run as done: right after a new replay starts, a service can still show
+the previous run as done, so the run id is compared, never `done` alone. A run is accepted
+only when the service also reports every count matched, no message undecodable or
+ignored, the counts the replayer published, the start offset the reset returned (it read
+the run from its first message) and the same schema. Every check is on exact JSON types: a
+count is an integer, never `1.0` or `true`. The contract is the Rust source: `Status` in
 `service-anomaly-detector/src/tracker.rs`, the routes in `src/api.rs`.
 
-The HTTP client and the clock are arguments, so the unit tests need neither network nor
-real time. The service binds loopback only and its URL is checked to be Shelkyr's own
-(`isolation`); the client ignores the proxy variables, which `isolation` refuses anyway.
+The HTTP client speaks plain HTTP to a loopback port of Shelkyr's range and nothing else:
+no proxy, no redirect followed, no other scheme, and the whole exchange of one request is
+bounded in time, however slowly the peer answers. The fetch and the clock are arguments, so
+the unit tests of the wait need neither network nor real time.
 """
 
+import http.client
 import json
+import socket
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, cast
-from urllib.error import HTTPError, URLError
-from urllib.request import ProxyHandler, build_opener
+from urllib.parse import urlsplit
 
+from replayer.contract import schema_sha256
 from replayer.experiment import Experiment
+from replayer.isolation import host_port_problem
 from utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -36,9 +43,16 @@ DETECTOR_SECTION = "detector"
 # replayer publishes.
 WAIT_TIMEOUT_S = 600.0
 POLL_EVERY_S = 0.5
+# The whole of one request, connection included: a peer cannot stretch it.
 HTTP_TIMEOUT_S = 5.0
 # A status body is a few hundred bytes; the bound keeps a wrong endpoint from filling memory.
 MAX_BODY_BYTES = 65536
+# The suffix and the marker of a build that no commit reproduces (`build.rs` of the crate).
+_DIRTY_SUFFIX = ".dirty"
+_NO_COMMIT = "unknown"
+_REBUILD = "rebuild and restart the service (`just detector`)"
+# The socket's own clock, never the wait's: the unit tests replace the wait's.
+_socket_clock = time.monotonic
 
 
 class FetchError(RuntimeError):
@@ -65,20 +79,92 @@ class Clock(Protocol):
     def sleep(self, seconds: float) -> None: ...
 
 
-def fetch_json(url: str) -> dict[str, Any]:
-    """GET `url` and return its JSON object; any other outcome raises FetchError."""
-    # No proxy whatever the environment: the service is on loopback.
-    opener = build_opener(ProxyHandler({}))
+class _DeadlineSocket(socket.socket):
+    """A socket whose every read and write ends by one deadline: a peer that sends a byte
+    now and then cannot hold a request past it, as a per-operation timeout would allow."""
+
+    deadline: float = 0.0
+
+    def _bound(self) -> None:
+        remaining = self.deadline - _socket_clock()
+        if remaining <= 0:
+            raise TimeoutError("timed out")  # pragma: no mutate - error wording
+        self.settimeout(remaining)
+
+    def recv_into(self, buffer: Any, nbytes: int = 0, flags: int = 0) -> int:
+        self._bound()
+        return super().recv_into(buffer, nbytes, flags)
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        self._bound()
+        super().sendall(data, flags)  # pragma: no mutate - http.client passes no flags
+
+
+def deadline_socket(plain: socket.socket, deadline: float) -> _DeadlineSocket:
+    """`plain`, now bounded by `deadline` (a value of the socket clock); `plain` is consumed."""
+    # From a descriptor, Python reads the family, the type and the protocol of the socket.
+    bounded = _DeadlineSocket(fileno=plain.detach())
+    bounded.deadline = deadline
+    return bounded
+
+
+class _Connection(http.client.HTTPConnection):
+    """Plain HTTP over a deadline socket. http.client follows no redirect and reads no proxy
+    variable; the subclass only replaces the socket."""
+
+    def __init__(self, host: str, port: int, deadline: float) -> None:
+        super().__init__(host, port)
+        self._deadline = deadline
+
+    def connect(self) -> None:
+        remaining = max(self._deadline - _socket_clock(), 0.0)
+        plain = socket.create_connection((self.host, self.port), timeout=remaining)
+        self.sock = deadline_socket(plain, self._deadline)
+
+
+def _target(url: str) -> tuple[str, int, str]:
+    """Host, port and path of `url`, which must be plain HTTP to a loopback port of
+    Shelkyr's range: the only place a service under test can be."""
+    parts = urlsplit(url)
     try:
-        with opener.open(url, timeout=HTTP_TIMEOUT_S) as response:
-            body = response.read(MAX_BODY_BYTES)
-    except HTTPError as error:
-        detail = error.read(MAX_BODY_BYTES).decode(errors="replace")
-        raise FetchError(f"GET {url}: HTTP {error.code} {detail}") from error
-    except URLError as error:
-        raise FetchError(f"GET {url}: {error.reason}") from error
-    except OSError as error:  # a timeout on the read, a reset connection
-        raise FetchError(f"GET {url}: {error}") from error
+        port = parts.port
+    except ValueError:
+        port = None
+    problem = host_port_problem(parts.hostname, port)
+    if parts.scheme != "http" or problem:
+        raise FetchError(
+            f"GET {url}: refused, expected plain http:// to a loopback port of Shelkyr's range"
+            + (f" ({problem})" if problem else "")
+        )
+    # Unreachable, a missing host or port is a `problem` above: this narrows the types.
+    if parts.hostname is None or port is None:  # pragma: no mutate - unreachable
+        raise FetchError(f"GET {url}: refused")  # pragma: no mutate - unreachable
+    path = parts.path or "/"
+    return parts.hostname, port, f"{path}?{parts.query}" if parts.query else path
+
+
+def fetch_json(url: str, timeout_s: float = HTTP_TIMEOUT_S) -> dict[str, Any]:
+    """GET `url` and return its JSON object, within `timeout_s` for the whole exchange; any
+    other outcome raises FetchError. A redirect is refused, never followed."""
+    host, port, path = _target(url)
+    connection = _Connection(host, port, _socket_clock() + timeout_s)
+    try:
+        connection.request("GET", path)
+        response = connection.getresponse()
+        body = response.read(MAX_BODY_BYTES)
+    except (OSError, http.client.HTTPException) as error:  # a timeout, a reset, a bad answer
+        raise FetchError(f"GET {url}: {type(error).__name__}: {error}") from error
+    finally:
+        connection.close()
+    if 300 <= response.status < 400:
+        location = response.getheader("Location")  # pragma: no mutate - case-insensitive name
+        raise FetchError(
+            f"GET {url}: HTTP {response.status} redirect to {location!r} "
+            "refused: a service under test answers itself"  # pragma: no mutate - error wording
+        )
+    if response.status != 200:
+        detail = body.decode(errors="replace")
+        raise FetchError(f"GET {url}: HTTP {response.status} {detail}")
     try:
         parsed = json.loads(body)
     except ValueError:
@@ -90,11 +176,12 @@ def fetch_json(url: str) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class Service:
-    """A service's HTTP API as the wait step reaches it; `fetch` is replaced in tests."""
+    """A service's HTTP API as the wait step reaches it; `fetch(url, timeout_s)` is replaced
+    in tests."""
 
     name: str
     url: str
-    fetch: Callable[[str], dict[str, Any]] = fetch_json
+    fetch: Callable[[str, float], dict[str, Any]] = fetch_json
 
 
 @dataclass(frozen=True)
@@ -103,6 +190,8 @@ class Published:
 
     replay_run_id: str
     counts: dict[str, int]
+    # The offset of the run's start message: the one the reset returned.
+    start_offset: int
 
 
 @dataclass(frozen=True)
@@ -112,20 +201,51 @@ class ServiceDone:
     counts: dict[str, int]
     wait_seconds: float
 
+    @property
+    def build_committed(self) -> bool:
+        """Whether the build is a commit's: neither built with uncommitted changes nor
+        without git. A development run is dirty by nature: it is recorded, not refused."""
+        return not self.build_version.endswith(_DIRTY_SUFFIX) and (
+            _NO_COMMIT not in self.build_version
+        )
+
 
 def services_under_test(experiment: Experiment, detector: Service) -> list[Service]:
     return [detector] if DETECTOR_SECTION in experiment.config else []
 
 
-def require_ready(service: Service) -> None:
-    url = f"{service.url}/ready"
+def _is_count(value: object) -> bool:
+    """A JSON integer: `true` and `1.0` compare equal to 1 in Python, and are refused."""
+    return type(value) is int
+
+
+def _schema_problem(status: dict[str, Any]) -> str | None:
+    found = status.get("schema_sha256")
+    if found == schema_sha256():
+        return None
+    if found is None:
+        return f"reports no schema_sha256: it predates the check, {_REBUILD}"
+    return (
+        f"decodes with schema {found!r}, the replayer encodes with {schema_sha256()!r}: " + _REBUILD
+    )
+
+
+def _answer(service: Service, route: str) -> dict[str, Any]:
+    url = f"{service.url}/{route}"
     try:
-        service.fetch(url)
+        return service.fetch(url, HTTP_TIMEOUT_S)
     except FetchError as error:
         raise ServiceNotReadyError(
             f"{service.name} is under test but not ready at {url}: {error}. "
             "Start it first (the replay skill, step 5)"  # pragma: no mutate - error wording
         ) from error
+
+
+def require_ready(service: Service) -> None:
+    """`/ready` answers, and `/status` names the schema the replayer encodes with."""
+    _answer(service, "ready")
+    if problem := _schema_problem(_answer(service, "status")):
+        raise ServiceNotReadyError(f"{service.name} is under test but {problem}")
 
 
 def wait_until_done(
@@ -134,16 +254,20 @@ def wait_until_done(
     timeout_s: float = WAIT_TIMEOUT_S,
     clock: Clock | None = None,
 ) -> ServiceDone:
-    """Poll `/status` until it shows this run done, then check it. Polls at least once."""
+    """Poll `/status` until it shows this run done, then check it. Polls at least once; a
+    poll never outlasts the timeout by more than a poll period."""
     # Looked up at the call, not at the definition: a test can replace the module's clock.
     # pyrefly does not take a module for a protocol; `time` has both functions.
     ticks = clock or cast(Clock, time)  # pragma: no mutate - cast does nothing at run time
     started = ticks.monotonic()
     run = published.replay_run_id
     while True:
+        remaining = timeout_s - (ticks.monotonic() - started)
         try:
-            status = service.fetch(f"{service.url}/status")
-        except FetchError as error:  # a restart, a slow answer: the deadline decides
+            status = service.fetch(
+                f"{service.url}/status", min(HTTP_TIMEOUT_S, max(remaining, POLL_EVERY_S))
+            )
+        except FetchError as error:  # a restart, a slow or malformed answer: the deadline decides
             last = f"no answer ({error})"
         else:
             if status.get("replay_run_id") == run and status.get("done") is True:
@@ -157,32 +281,48 @@ def wait_until_done(
         ticks.sleep(POLL_EVERY_S)
 
 
+def _problems(published: Published, status: dict[str, Any]) -> list[str]:
+    """What keeps a status showing the run done from being accepted, one line each."""
+    problems = []
+    if status.get("counts_match") is not True:
+        problems.append(f"counts_match is {status.get('counts_match')!r}")
+    for key in ("decode_errors", "ignored"):
+        if not _is_count(status.get(key)) or status.get(key) != 0:
+            problems.append(f"{key} is {status.get(key)!r}")
+    counts = status.get("counts")
+    exact = isinstance(counts, dict) and all(_is_count(count) for count in counts.values())
+    if not exact or counts != published.counts:
+        problems.append(f"counts {counts} differ from the {published.counts} published")
+    offset = status.get("start_offset")
+    if not _is_count(offset) or offset != published.start_offset:
+        problems.append(
+            f"start_offset is {offset!r}, the run's start message is at "
+            f"{published.start_offset}: it did not read this run from its start"
+        )
+    if problem := _schema_problem(status):
+        problems.append(problem)
+    version = status.get("build_version")
+    if not isinstance(version, str) or not version:
+        problems.append(f"build_version is {version!r}")
+    return problems
+
+
 def _accepted(
     service: Service, published: Published, status: dict[str, Any], seconds: float
 ) -> ServiceDone:
-    counts = status.get("counts")
-    version = status.get("build_version")
-    problems = [
-        f"{key} is {status.get(key)!r}"
-        for key, accepted in (("counts_match", True), ("decode_errors", 0), ("ignored", 0))
-        if status.get(key) != accepted
-    ]
-    if counts != published.counts:
-        problems.append(f"counts {counts} differ from the {published.counts} published")
-    if not isinstance(version, str) or not version:
-        problems.append(f"build_version is {version!r}")
-    if problems:
+    if problems := _problems(published, status):
         raise ServiceRunError(
             f"{service.name} finished replay run {published.replay_run_id} with: "
             + "; ".join(problems)
         )
+    version = str(status["build_version"])
     logger.info(
         "%s %s reports replay run %s done after %.1f s of wait: %s",  # pragma: no mutate - wording
         service.name,
         version,
         published.replay_run_id,
         seconds,
-        counts,
+        status["counts"],
     )
     # The counts the service reported: checked equal to the published ones above.
-    return ServiceDone(service.name, str(version), dict(published.counts), seconds)
+    return ServiceDone(service.name, version, dict(published.counts), seconds)

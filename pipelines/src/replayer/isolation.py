@@ -24,7 +24,8 @@ class ForeignEndpointError(RuntimeError):
     """An endpoint of the configuration is not one of Shelkyr's stack."""
 
 
-def _host_port_problem(host: str | None, port: int | None) -> str | None:
+def host_port_problem(host: str | None, port: int | None) -> str | None:
+    """None for a loopback host with a port of Shelkyr's range, else what is wrong."""
     if host in LOOPBACK_HOSTS and port in SHELKYR_PORTS:
         return None
     return (
@@ -42,7 +43,7 @@ def _url_problem(url: str) -> str | None:
         port = parts.port
     except ValueError:
         return f"{parts.hostname}: the port is not a number"
-    return _host_port_problem(parts.hostname, port)
+    return host_port_problem(parts.hostname, port)
 
 
 def _servers_problem(servers: str) -> str:
@@ -141,7 +142,7 @@ def require_shelkyr_brokers(brokers: Iterable[tuple[str, int]]) -> None:
         raise ForeignEndpointError(
             "The cluster advertises no broker: is Redpanda up?"  # pragma: no mutate - error wording
         )
-    problems = [problem for host, port in advertised if (problem := _host_port_problem(host, port))]
+    problems = [problem for host, port in advertised if (problem := host_port_problem(host, port))]
     if problems:
         raise ForeignEndpointError(
             "Refusing to replay, foreign broker: "  # pragma: no mutate - error wording

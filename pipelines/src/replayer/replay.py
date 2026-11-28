@@ -12,7 +12,9 @@ marker is sent, then the marker is flushed and the row becomes `published`. Stil
 lock, each service under test is waited for until it reports this run done; its build
 version is recorded and the row becomes `done`. A replay with no service under test ends
 `published`. Any error on the way, Ctrl-C and SIGTERM included, makes it `failed` and ends
-the MLflow run FAILED. Rows of earlier runs are kept.
+the MLflow run FAILED. A SIGTERM takes effect inside the reset, the publication and the
+wait only: one arriving while the row is written waits, and a second one is ignored.
+Rows of earlier runs are kept.
 
 The labels never enter this module or anything it imports: a unit test holds it on the
 import graph of the package.
@@ -125,12 +127,13 @@ def run_replay(request: ReplayRequest, stack: Stack) -> ReplayResult:
     check_experiment(stack.db, request.experiment)
     # From the reset to the end of the wait the topic is this run's: a second replay would
     # empty it under a service still reading.
-    with step_lock(LOCK_STEP, TOPIC), _sigterm_unwinds():
-        start_offset = reset_topic(stack.admin)
-        schema_id = register_schema(stack.registry)
-        write_experiment(stack.db, request.experiment)
+    with step_lock(LOCK_STEP, TOPIC), _sigterm_unwinds() as termination:
+        with termination.interruptible():
+            start_offset = reset_topic(stack.admin)
+            schema_id = register_schema(stack.registry)
+            write_experiment(stack.db, request.experiment)
         prepared = _Prepared(schema_id, start_offset, plan, expected, waited)
-        result = _run(request, stack, prepared)
+        result = _run(request, stack, prepared, termination)
     logger.info(
         "Replay run %s %s: %s published in %.1f s",  # pragma: no mutate - log wording
         result.replay_run_id,
@@ -141,26 +144,40 @@ def run_replay(request: ReplayRequest, stack: Stack) -> ReplayResult:
     return result
 
 
-def _run(request: ReplayRequest, stack: Stack, prepared: "_Prepared") -> ReplayResult:
-    """The MLflow run and the `replay_run` row around the publication: `failed` on any error."""
+def _run(
+    request: ReplayRequest, stack: Stack, prepared: "_Prepared", termination: "_Termination"
+) -> ReplayResult:
+    """The MLflow run and the `replay_run` row around the publication: `failed` on any error.
+
+    The row is written outside any interruptible block: a SIGTERM during its insert, or
+    during the failure handler, waits, so the row never stays `started` or `published`.
+    """
     mlflow.set_experiment(MLFLOW_EXPERIMENT)
     with mlflow.start_run(run_name=_run_name(request), tags=_tags(request.experiment)) as run:
         replay_run_id = run.info.run_id
         insert_replay_run(stack.db, replay_run_id, request.experiment, request.window)
         try:
-            _log_params(request, prepared)
-            ids = (request.experiment.experiment_id, replay_run_id)
-            started = time.monotonic()
-            counts = _publish(request, stack, ids, prepared)
-            seconds = time.monotonic() - started
-            set_status(stack.db, replay_run_id, RunStatus.PUBLISHED)
-            _log_metrics(counts, seconds)
-            status, versions = _wait(
-                request, stack, prepared.waited, Published(replay_run_id, counts)
-            )
+            with termination.interruptible():
+                result = _steps(request, stack, prepared, replay_run_id)
         except BaseException:  # Ctrl-C and SIGTERM included
             set_status(stack.db, replay_run_id, RunStatus.FAILED)
             raise
+    return result
+
+
+def _steps(
+    request: ReplayRequest, stack: Stack, prepared: "_Prepared", replay_run_id: str
+) -> ReplayResult:
+    """Publish, close and wait, for the run whose row exists."""
+    _log_params(request, prepared)
+    ids = (request.experiment.experiment_id, replay_run_id)
+    started = time.monotonic()
+    counts = _publish(request, stack, ids, prepared)
+    seconds = time.monotonic() - started
+    set_status(stack.db, replay_run_id, RunStatus.PUBLISHED)
+    _log_metrics(counts, seconds)
+    published = Published(replay_run_id, counts, prepared.start_offset)
+    status, versions = _wait(request, stack, prepared.waited, published)
     return ReplayResult(replay_run_id, counts, seconds, status, versions)
 
 
@@ -180,21 +197,57 @@ def _wait(
     return RunStatus.DONE, versions
 
 
+@dataclass
+class _Termination:
+    """SIGTERM as a replay takes it: ReplayTerminated, raised inside `interruptible()` blocks
+    only, and once. A SIGTERM outside them waits for the next one; a SIGTERM while the replay
+    already stops is ignored, so the failure handler always ends."""
+
+    pending: int | None = None  # the signal received and not yet raised, or raised
+    raised: bool = False
+    interruptible_now: bool = False
+
+    def handle(self, signum: int, _frame: object) -> None:
+        if self.raised:
+            return
+        self.pending = signum
+        if self.interruptible_now:
+            self._raise()
+
+    def _raise(self) -> None:
+        self.raised = True
+        raise ReplayTerminated(f"Signal {self.pending} received: the replay stops")
+
+    @contextmanager
+    def interruptible(self) -> Generator[None]:
+        """A stop raises inside the block, a pending one at its start."""
+        self.interruptible_now = True
+        try:
+            if self.pending is not None and not self.raised:
+                self._raise()
+            yield
+        finally:
+            self.interruptible_now = False
+
+
 @contextmanager
-def _sigterm_unwinds() -> Generator[None]:
+def _sigterm_unwinds() -> Generator[_Termination]:
     """SIGTERM raises ReplayTerminated, so a stop unwinds like Ctrl-C: the run ends `failed`.
 
     The previous handler comes back on exit. Only the main thread can install a handler.
     """
-
-    def terminate(signum: int, _frame: object) -> None:
-        raise ReplayTerminated(f"Signal {signum} received: the replay stops")
-
-    previous = signal.signal(signal.SIGTERM, terminate)
+    termination = _Termination()
+    previous = signal.signal(signal.SIGTERM, termination.handle)
     try:
-        yield
+        yield termination
     finally:
         signal.signal(signal.SIGTERM, previous)
+        if termination.pending is not None and not termination.raised:
+            logger.warning(
+                "Signal %d arrived after the last step it could "  # pragma: no mutate - wording
+                "stop: the run keeps its status",  # pragma: no mutate - log wording
+                termination.pending,
+            )
 
 
 @dataclass(frozen=True)
@@ -271,8 +324,19 @@ def _log_metrics(counts: dict[str, int], seconds: float) -> None:
 
 
 def _log_services(finished: list[ServiceDone]) -> None:
+    """A build that is not a commit's is recorded, not refused: development runs are dirty by
+    nature, and a scored run on one stays findable (tag `<service>.build_committed`)."""
     for done in finished:
         mlflow.log_params({f"{done.name}.build_version": done.build_version})
+        mlflow.set_tag(f"{done.name}.build_committed", str(done.build_committed).lower())
+        if not done.build_committed:
+            logger.warning(
+                "%s %s is not a commit's build (uncommitted "  # pragma: no mutate - wording
+                "changes, or built without git): this run is "  # pragma: no mutate - wording
+                "not reproducible from a commit",  # pragma: no mutate - log wording
+                done.name,
+                done.build_version,
+            )
         mlflow.log_metrics(
             {f"{done.name}.messages_{signal}": count for signal, count in done.counts.items()}
         )

@@ -87,21 +87,36 @@ A result is compared across experiments and aggregated over the replay runs of o
    before the marker exists), publish the end-of-replay marker with both ids and the count
    per signal, flush it, set the run to `published` and log the counts to MLflow. On any
    error, Ctrl-C and SIGTERM included, the run becomes `failed` (exit code 143 on SIGTERM).
+   A SIGTERM stops the replay only inside the steps it can interrupt (the reset, the
+   publication, the wait): one that arrives while the run's row is written (its insert, the
+   failure handler) waits for the next such step, and a second SIGTERM is ignored, so the
+   row never stays `started` or `published` without `finished_at`.
 5. **Wait** (`replayer/wait.py`). The services under test come from the experiment file: a
    `[detector]` section puts `service-anomaly-detector` under test (`just detector`, its
    API on `127.0.0.1:$SHELKYR_ANOMALY_DETECTOR_PORT`); an experiment without one waits for
-   no service. Before the reset, each service under test must answer `GET /ready`, or the
-   replay stops with nothing touched. After the close, still under the lock, `GET /status`
+   no service. Before the reset, each service under test must answer `GET /ready`, and its
+   `GET /status` must show `schema_sha256` equal to the SHA-256 of the schema file's raw
+   bytes (`contract.schema_sha256`), or the replay stops with nothing touched: a service
+   built on another schema, or before the field existed, is rebuilt first. The replayer
+   speaks plain HTTP to the service's loopback port only, follows no redirect and bounds
+   each request in total time. After the close, still under the lock, `GET /status`
    is polled until it reports THIS run done: **compare `replay_run_id` with the run's id,
    never `done` alone**, since right after a new replay starts a service can still show the
    previous run done. A service is done when it has processed the marker and everything
    before it, not when it has merely read the last event. The run then fails unless the
-   status has `counts_match` true, `decode_errors` and `ignored` at 0, and `counts` equal
-   to what the replayer published. The wait has a timeout per service (`--wait-timeout`,
-   default `wait.WAIT_TIMEOUT_S`), and a timeout fails the replay with the status it last
-   showed. The build version each service reports goes to `replay_run.service_versions`
-   and to MLflow (param `<service>.build_version`, metrics `<service>.messages_<signal>`);
-   the run becomes `done` with its `finished_at`. The status contract is the service's
+   status has `counts_match` true, `decode_errors` and `ignored` at 0, `counts` equal to
+   what the replayer published, `start_offset` equal to the offset the reset returned (MLflow
+   param `topic_start_offset`: the service read this run from its first message) and the
+   same `schema_sha256`. Every value is compared with its JSON type: `true` is not `1`,
+   `0.0` is not `0`. A malformed or slow answer is retried like a missing one. The wait has
+   a timeout per service (`--wait-timeout`, default `wait.WAIT_TIMEOUT_S`), which no single
+   request outlasts by more than a poll period, and a timeout fails the replay with the
+   status it last showed. The build version each service reports goes to
+   `replay_run.service_versions` and to MLflow (param `<service>.build_version`, metrics
+   `<service>.messages_<signal>`, tag `<service>.build_committed`: `false` for a build with
+   uncommitted changes (`.dirty`) or without git (`unknown`), which also logs a warning; it
+   is recorded, not refused, since development runs are dirty by nature); the run becomes
+   `done` with its `finished_at`. The status contract is the service's
    source (`service-anomaly-detector/src/tracker.rs`, `Status`).
 6. **Score.** Read what the services produced for this replay run id, score it against
    `record.csv` with the ONE scoring module, and log the MLflow run (`rca-evaluation`, rule 14).
@@ -131,7 +146,13 @@ registered under the topic's value subject (`contract.SUBJECT`). The key is empt
 - It writes the experiment id and the replay run id as columns of every row it stores for
   a run, and in every message it publishes.
 - It exposes a status endpoint: both ids, its build version, latest available time processed,
-  done or not.
+  done or not, `start_offset` (the offset on the replay topic of the current run's start
+  message, null before the first start) and `schema_sha256` (lowercase hex SHA-256 of the
+  raw bytes of `replay_message.avsc` as compiled in, always present).
+- A service that is behind when the next reset deletes the records it was reading resets
+  to the topic's earliest offset, the next run's start message, and reports that run done:
+  the previous run is superseded, never reported done
+  (`tests/integration/test_replayer_lagging_service.py`).
 - `service-explainer` handles one detection at a time, in the order of the detection topic.
   Open question (`.claude/decisions/architecture.md`): how what it reads besides the
   detection message is kept from showing it events later than the detection, since the
