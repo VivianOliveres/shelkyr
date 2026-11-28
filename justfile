@@ -25,6 +25,10 @@ test:
 step name *args:
     cd pipelines/src && uv run python -m steps.{{name}} {{args}}
 
+# Replay a window to the replay topic: `just replay experiments/skeleton.toml --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00 [--speed 60]`
+replay experiment *args:
+    experiment="$(realpath -- {{quote(experiment)}})" && cd pipelines/src && uv run python -m replayer "$experiment" {{args}}
+
 # Python integration tests: need `just up` first
 test-integration:
     cd pipelines && uv run pytest tests/integration -q

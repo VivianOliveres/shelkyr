@@ -49,7 +49,7 @@ Python trains and benchmarks; Rust serves. Why, and the build order:
 | environment variables | `infra-local/.env` (gitignored); names in `infra-local/.env.example` |
 | toolchain and dependency versions | `pyproject.toml` / `uv.lock`, `Cargo.toml` / `Cargo.lock` |
 | database schema | `infra-local/migrations/` |
-| message schemas | the Avro files next to the producing crate |
+| message schemas | the Avro files next to the producing code (the replay topic: `pipelines/src/replayer/`) |
 | object-store paths, partition timezone | `pipelines/src/storage/paths.py` |
 | datasets, schemas, natural keys | `pipelines/src/storage/datasets.py` |
 | raw dataset: files, columns, units, traps | `docs/bank-dataset.md` (a dated profile; the files themselves win) |

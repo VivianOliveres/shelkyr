@@ -7,6 +7,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from config import load_config
+from storage import s3_client
 from storage.datasets import DATASETS, SCHEMAS, DatasetContractError, build_frame
 from storage.paths import backup_key, success_marker
 from storage.s3_client import MissingPartitionError, S3Client
@@ -254,7 +255,7 @@ def test_read_days_with_every_partition_present_reads_the_window(s3):
 def test_read_days_with_missing_partition_refuses(s3):
     write_day(s3, date(2026, 3, 1), "1")
 
-    with pytest.raises(MissingPartitionError, match="2026-03-02"):
+    with pytest.raises(MissingPartitionError, match=f"{DATASET}: .*2026-03-02"):
         s3.read_days(DATASET, [date(2026, 3, 1), date(2026, 3, 2)])
 
 
@@ -267,6 +268,18 @@ def test_read_days_with_missing_partition_allowed_reports_it(s3):
     assert missing == [date(2026, 3, 2)]
 
 
+def test_read_days_with_missing_partition_allowed_logs_a_warning_naming_it(s3, monkeypatch):
+    records: list[str] = []
+    handler = logging.Handler()
+    handler.emit = lambda record: records.append(record.getMessage())  # type: ignore[method-assign]
+    monkeypatch.setattr(s3_client.logger, "handlers", [handler])
+    write_day(s3, date(2026, 3, 1), "1")
+
+    s3.read_days(DATASET, [date(2026, 3, 1), date(2026, 3, 2)], allow_missing=True)
+
+    assert records == [f"{DATASET}: reading without 1 missing partition(s)"]
+
+
 def test_read_days_with_complete_but_empty_partition_is_not_missing(s3):
     write_day(s3, date(2026, 3, 1), "1")
     write_day(s3, date(2026, 3, 2))  # marker only
@@ -275,6 +288,27 @@ def test_read_days_with_complete_but_empty_partition_is_not_missing(s3):
 
     assert df["id"].to_list() == ["1"]
     assert missing == []
+
+
+def test_partition_keys_with_full_and_empty_partitions_lists_the_files_of_each_day(s3):
+    write_day(s3, date(2026, 3, 1), "1")
+    write_day(s3, date(2026, 3, 2))  # marker only
+
+    keys = s3.partition_keys(DATASET, [date(2026, 3, 1), date(2026, 3, 2)])
+
+    assert keys == {
+        date(2026, 3, 1): [f"{SPEC.prefix(date(2026, 3, 1))}/part.parquet"],
+        date(2026, 3, 2): [],
+    }
+
+
+def test_partition_keys_with_missing_partition_refuses_naming_every_missing_day(s3):
+    write_day(s3, date(2026, 3, 2), "1")
+
+    with pytest.raises(
+        MissingPartitionError, match=rf"{DATASET}: 2 partition\(s\).*2026-03-01.*2026-03-03"
+    ):
+        s3.partition_keys(DATASET, [date(2026, 3, 1), date(2026, 3, 2), date(2026, 3, 3)])
 
 
 def test_backup_and_rollback_when_body_succeeds_keeps_new_state_and_no_backup(s3):

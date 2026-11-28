@@ -1,0 +1,10 @@
+# The skeleton detector of delivery C (.claude/decisions/architecture.md, 2026-11-27): it
+# consumes the replay topic, follows the start and end messages and logs what it
+# receives. It detects nothing yet.
+#
+# An experiment is this file: its name is the file name and its id a hash of its content
+# (pipelines/src/replayer/experiment.py). A changed value is a new experiment; add a new
+# file rather than editing one that has replay runs.
+
+[detector]
+algorithm = "skeleton"

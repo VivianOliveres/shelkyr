@@ -8,6 +8,7 @@ environment lookup named like a credential) reaching an output sink:
   argparse-default-echo  `default=<secret>` on an argument whose help says `%(default)s`
   log                    interpolated into, or passed as an argument to, a logger call / print
   raise                  interpolated into, or passed to, an exception message
+  assert                 read by an `assert` (pytest prints every value of a failed one)
   suppression            a `# secret-hygiene: allow` comment that gives no reason
 
 Deliberately NOT flagged: passing the value to a client constructor, a request header, a
@@ -31,7 +32,8 @@ from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1]
 REPO = SRC.parents[1]
-SKIPPED_DIRS = {".venv", ".git", "node_modules", "target", "__pycache__"}
+# `mutants` is mutmut's generated copy of the project.
+SKIPPED_DIRS = {".venv", ".git", "node_modules", "target", "__pycache__", "mutants"}
 
 # Identifiers are user-chosen: a bare `token` or `key` is usually innocent (a design token,
 # a partition key), so only compound, unambiguous names match.
@@ -39,7 +41,7 @@ SECRET_IDENT = re.compile(
     r"(?:^|_)(?:password|passwd|pwd|secret|secrets|secret_key|api_key|apikey|access_key|"
     r"access_key_id|private_key|client_secret|credential|credentials|auth_token|api_token|"
     r"access_token|refresh_token|session_token|bearer_token|signing_secret|webhook_secret|"
-    r"service_key|passphrase)$"
+    r"service_key|passphrase|database_url|dsn|conninfo|connection_string)$"
 )
 # Environment variable names are conventional: there, *_TOKEN and *_KEY are credentials.
 SECRET_ENV = re.compile(
@@ -183,6 +185,11 @@ def _node_leaks(node: ast.AST) -> Iterator[tuple[int, str, str]]:
     if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
         for symbol in _reaching(node.exc):
             yield node.exc.lineno, "raise", symbol
+    if isinstance(node, ast.Assert):
+        # The condition and the message, whole: pytest shows the value of each part.
+        parts = [part for part in (node.test, node.msg) if part is not None]
+        for symbol in [s for part in parts for sub in ast.walk(part) if (s := secret_symbol(sub))]:
+            yield node.lineno, "assert", symbol
 
 
 def _suppressions(source: str) -> dict[int, bool]:

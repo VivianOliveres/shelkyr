@@ -11,6 +11,22 @@ from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 
+# Variables that send a connection elsewhere than the configured endpoint: libpq reads the
+# PG* ones when the URL leaves a parameter out (PGHOSTADDR even when the host is set), and
+# the HTTP clients route loopback through a proxy unless NO_PROXY says otherwise.
+REDIRECTING_VARIABLES = (
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPORT",
+    "PGSERVICE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+
 
 @dataclass(frozen=True)
 class Config:
@@ -24,6 +40,13 @@ class Config:
     partition_timezone: str
     lock_dir: Path
     mlflow_tracking_uri: str
+    kafka_bootstrap_servers: str
+    schema_registry_url: str
+    # Holds the password, hence no default and repr=False; None when unset, and the code that
+    # opens the database names the missing variable.
+    database_url: str | None = field(repr=False)
+    # The names of the REDIRECTING_VARIABLES set in the environment; never their values.
+    redirecting_variables: tuple[str, ...] = ()
 
 
 def load_config(env: Mapping[str, str]) -> Config:
@@ -38,6 +61,10 @@ def load_config(env: Mapping[str, str]) -> Config:
             env.get("SHELKYR_PIPELINE_LOCK_DIR", "~/.local/state/shelkyr/locks")
         ).expanduser(),
         mlflow_tracking_uri=env.get("SHELKYR_MLFLOW_TRACKING_URI", "http://127.0.0.1:25000"),
+        kafka_bootstrap_servers=env.get("SHELKYR_KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:29092"),
+        schema_registry_url=env.get("SHELKYR_SCHEMA_REGISTRY_URL", "http://127.0.0.1:28081"),
+        database_url=env.get("SHELKYR_DATABASE_URL"),
+        redirecting_variables=tuple(name for name in REDIRECTING_VARIABLES if env.get(name)),
     )
 
 

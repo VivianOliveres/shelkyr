@@ -7,7 +7,7 @@ anomaly detection, root cause analysis and how to evaluate them.
 | part | what it does |
 |---|---|
 | dataset preparation (one shot, **done**) | the dataset is copied by hand to `raw/Bank/`; the step `normalize_bank` (Python) normalises it to `bronze/Bank/` |
-| replayer (Python, the orchestrator of a replay) | empties the topics, emits one time window of `bronze/Bank/` as a stream in available-time order, waits for the services to finish, scores them against the labels |
+| replayer (Python, the orchestrator of a replay) | empties the replay topic, emits one time window of `bronze/Bank/` as a stream in available-time order, waits for the services to finish, scores them against the labels |
 | `service-anomaly-detector` (Rust, models fitted in Python) | scores the stream and publishes detections |
 | `service-explainer` (not designed yet) | consumes detections one at a time and proposes ranked root causes (component, reason, time) with their evidence |
 | backtest (Python) | scores detections and root causes against the labelled incidents |
@@ -27,9 +27,10 @@ delay, and the false positives on normal periods.
 
 **Status.** The dataset preparation is done: the local stack runs, `raw/Bank/` holds the
 byte copy of the dataset and `bronze/Bank/` its normalised form, with the incidents under
-`bronze/labels/Bank/incident/` (`.claude/decisions/storage-layout.md`). The next part is the
-replayer. Nothing else in the table exists yet. The build order is in
-`.claude/decisions/architecture.md`.
+`bronze/labels/Bank/incident/` (`.claude/decisions/storage-layout.md`). The replayer
+resets, publishes a window and closes it (`just replay`, the `replay` skill); it does not
+wait for the services nor score them yet, as no service exists. Nothing else in the table
+exists yet. The build order is in `.claude/decisions/architecture.md`.
 
 To rebuild bronze from `raw/Bank/`: `just step normalize_bank --start-date <d> --end-date <d>`
 (the days of the dataset are listed in `docs/bank-dataset.md`).
@@ -105,7 +106,8 @@ so it cannot meet another stack on the same machine; keep it so.
 | train/eval overlap, invalid metrics, wrong positive rate | `ml/training_sanity.py` guards |
 | pinned images, healthchecks, loopback ports, log rotation, memory limits | compose lint |
 | tests that can fail | `just mutate` (mutation testing on the changed lines) |
-| no read past the replay clock, no label in the stream | **nothing yet**: the `rca-evaluation` skill states it; the replayer and the scoring module must hold it in code |
+| no label in the stream | `tests/unit/test_replayer_labels_guard.py` (the import graph of the replayer) and the replayer's own tests (the datasets it reads) |
+| no read past the replay clock | **nothing yet**: the `rca-evaluation` skill states it; the services and the scoring module must hold it in code |
 
 ### Python code (`pipelines/src/`)
 
@@ -114,6 +116,7 @@ so it cannot meet another stack on the same machine; keep it so.
 | `config.py` | the one typed configuration object |
 | `storage/` | path builder, dataset registry and `build_frame`, `S3Client` (the single IO door, backup-and-rollback), join/cast/control-total helpers, step lock |
 | `steps/` | the CLI helper, `normalize_bank` (raw to bronze), an example idempotent backfill and an example fail-open gate |
+| `replayer/` | the replayer: message contract (`replay_message.avsc`), experiment ids, endpoint isolation, topic reset, publishing, the `experiment` and `replay_run` rows |
 | `ml/` | training-sanity guards, evaluation (metrics, sweep, baselines, bootstrap interval, calibration), seeds and run provenance |
 | `llm/` | cost logging, sampling parameters |
 | `devtools/` | the three lints and the mutation wrapper |
@@ -133,7 +136,7 @@ Shipped as examples, to be replaced when the first real code arrives:
   scoring of the `rca-evaluation` skill has no code yet.
 - Each Rust crate: the `[lints.clippy]` block and `clippy.toml` of
   `.claude/rules/lang/rust.md`.
-- `infra-local/`: no topic yet, only the first two tables (`experiment`, `replay_run`), no
+- `infra-local/`: no topic (the replayer creates its own), only the first two tables (`experiment`, `replay_run`), no
   volume backup with a tested restore, and no vLLM service (the compose file holds a
   commented GPU example).
 
@@ -142,8 +145,9 @@ Shipped as examples, to be replaced when the first real code arrives:
 - The configuration has been used in sessions, but rule loading and the permission rules of
   `settings.json` (the `!` carve-outs that keep `.env.example` writable) were never checked
   one by one: the `ask` decisions of the hook are covered by its test bench only.
-- The Redpanda side of the stack is checked by `just smoke` only (one message produced and
-  consumed): no topic, schema or consumer of the project exists yet.
+- The Redpanda side of the stack is checked by `just smoke` (one message produced and
+  consumed) and by the replayer's integration test, which reads the replay topic back; no
+  service consumes it yet.
 - The object store image is `pgsty/silo`, a fork: the official MinIO images are no longer
   published. `rustfs/rustfs` is an alternative. Decide before relying on it.
 - The write path of `S3Client` ran against the live object store for the bronze build; its

@@ -151,6 +151,16 @@ class S3Client:
         self._track(key)
         self._fs.pipe_file(self._path(key), b"")
 
+    def partition_keys(self, dataset: str, days: Iterable[date]) -> dict[date, list[str]]:
+        """The parquet files of each day partition, for a lazy reader. A missing day raises.
+
+        A day with a success marker and no file is complete and empty: its list is empty.
+        """
+        keys, missing = self._day_keys(dataset, days)
+        if missing:
+            raise MissingPartitionError(_missing_message(dataset, missing))
+        return keys
+
     def read_days(
         self, dataset: str, days: Iterable[date], *, allow_missing: bool = False
     ) -> tuple[pl.DataFrame, list[date]]:
@@ -159,21 +169,31 @@ class S3Client:
         A day with no parquet file and no success marker is MISSING, not empty: it raises,
         or with `allow_missing` it is reported for the caller to act on.
         """
+        keys, missing = self._day_keys(dataset, days)
+        if missing and not allow_missing:
+            raise MissingPartitionError(_missing_message(dataset, missing))
+        if missing:
+            logger.warning(
+                "%s: reading without %d missing partition(s)",  # pragma: no mutate - log wording
+                dataset,
+                len(missing),
+            )
+        all_keys = [key for day_keys in keys.values() for key in day_keys]
+        return self.read_parquet(all_keys, dataset=dataset), missing
+
+    def _day_keys(
+        self, dataset: str, days: Iterable[date]
+    ) -> tuple[dict[date, list[str]], list[date]]:
         spec = get_spec(dataset)
-        keys: list[str] = []
+        keys: dict[date, list[str]] = {}
         missing: list[date] = []
         for day in days:
             day_keys = self.glob(spec.glob(day))
             if not day_keys and not self.exists(success_marker(spec.prefix(day))):
                 missing.append(day)
-            keys.extend(day_keys)
-        if missing and not allow_missing:
-            raise MissingPartitionError(
-                f"{dataset}: {len(missing)} partition(s) missing: {[str(d) for d in missing]}"
-            )
-        if missing:
-            logger.warning("%s: reading without %d missing partition(s)", dataset, len(missing))
-        return self.read_parquet(keys, dataset=dataset), missing
+            else:
+                keys[day] = day_keys
+        return keys, missing
 
     @contextmanager
     def backup_and_rollback(self, keys: Sequence[str]) -> Generator[None]:
@@ -207,6 +227,10 @@ class S3Client:
     def _track(self, key: str) -> None:
         if self._written is not None:
             self._written.append(key)
+
+
+def _missing_message(dataset: str, missing: list[date]) -> str:
+    return f"{dataset}: {len(missing)} partition(s) missing: {[str(d) for d in missing]}"
 
 
 def _require_parquet_keys(keys: Sequence[str]) -> None:

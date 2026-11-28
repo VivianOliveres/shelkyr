@@ -1,0 +1,114 @@
+{
+  "type": "record",
+  "name": "ReplayMessage",
+  "namespace": "shelkyr.replay",
+  "doc": "One message of the replay topic: a row of bronze/Bank/ or a control message of the replay run. Written by pipelines/src/replayer (contract.py); read by every service under replay. The stream is ordered by available_time, then by signal (metric_app, metric_container, log_service, trace_span), then by the natural key of the signal.",
+  "fields": [
+    {
+      "name": "experiment_id",
+      "type": "string",
+      "doc": "The configuration under test: a hash of the experiment file's content."
+    },
+    {
+      "name": "replay_run_id",
+      "type": "string",
+      "doc": "One execution of the experiment on one window: the MLflow run id of the replay."
+    },
+    {
+      "name": "event_time",
+      "type": {"type": "long", "logicalType": "timestamp-millis"},
+      "doc": "UTC. A signal row: when it happened (bronze event_time). ReplayStart: window_start. ReplayEnd: window_end."
+    },
+    {
+      "name": "available_time",
+      "type": {"type": "long", "logicalType": "timestamp-millis"},
+      "doc": "UTC, the replay clock. A signal row: the instant it could first be known (bronze available_time). ReplayStart: window_start, before every row. ReplayEnd: window_end, after every row."
+    },
+    {
+      "name": "payload",
+      "type": [
+        {
+          "type": "record",
+          "name": "MetricApp",
+          "doc": "A row of bronze_bank_metric_app: business KPIs of one service over one minute.",
+          "fields": [
+            {"name": "timestamp", "type": "long", "doc": "Source value, epoch seconds. Use the envelope times."},
+            {"name": "rr", "type": "double", "doc": "Response rate, percent."},
+            {"name": "sr", "type": "double", "doc": "Success rate, percent."},
+            {"name": "cnt", "type": "long", "doc": "Request count."},
+            {"name": "mrt", "type": "double", "doc": "Mean response time."},
+            {"name": "tc", "type": "string", "doc": "Service name."}
+          ]
+        },
+        {
+          "type": "record",
+          "name": "MetricContainer",
+          "doc": "A row of bronze_bank_metric_container: one KPI of one component at one instant.",
+          "fields": [
+            {"name": "timestamp", "type": "long", "doc": "Source value, epoch seconds. Use the envelope times."},
+            {"name": "cmdb_id", "type": "string", "doc": "Component."},
+            {"name": "kpi_name", "type": "string"},
+            {"name": "value", "type": "double"}
+          ]
+        },
+        {
+          "type": "record",
+          "name": "LogService",
+          "doc": "A row of bronze_bank_log_service: one raw log line.",
+          "fields": [
+            {"name": "log_id", "type": "string"},
+            {"name": "timestamp", "type": "long", "doc": "Source value, epoch seconds. Use the envelope times."},
+            {"name": "cmdb_id", "type": "string", "doc": "Component."},
+            {"name": "log_name", "type": "string"},
+            {"name": "value", "type": "string", "doc": "The raw line."}
+          ]
+        },
+        {
+          "type": "record",
+          "name": "TraceSpan",
+          "doc": "A row of bronze_bank_trace_span: one span, published when it ends.",
+          "fields": [
+            {"name": "timestamp", "type": "long", "doc": "Source value: epoch milliseconds on some days, seconds on others. Use the envelope times."},
+            {"name": "cmdb_id", "type": "string", "doc": "Component that emitted the span."},
+            {"name": "parent_id", "type": "string"},
+            {"name": "span_id", "type": "string"},
+            {"name": "trace_id", "type": "string"},
+            {"name": "duration", "type": "long", "doc": "Milliseconds."}
+          ]
+        },
+        {
+          "type": "record",
+          "name": "ReplayStart",
+          "doc": "First message of a replay run: a service configures itself from it and resets its state.",
+          "fields": [
+            {"name": "experiment_name", "type": "string"},
+            {"name": "experiment_config", "type": "string", "doc": "The experiment's configuration as canonical JSON (sorted keys, no spaces); its SHA-256 gives the experiment id."},
+            {"name": "window_start", "type": {"type": "long", "logicalType": "timestamp-millis"}, "doc": "Included, on available_time."},
+            {"name": "window_end", "type": {"type": "long", "logicalType": "timestamp-millis"}, "doc": "Excluded, on available_time."}
+          ]
+        },
+        {
+          "type": "record",
+          "name": "ReplayEnd",
+          "doc": "Last message of a replay run: every row of the window was published before it.",
+          "fields": [
+            {
+              "name": "counts",
+              "doc": "Messages published per signal in this replay run.",
+              "type": {
+                "type": "record",
+                "name": "SignalCounts",
+                "fields": [
+                  {"name": "metric_app", "type": "long"},
+                  {"name": "metric_container", "type": "long"},
+                  {"name": "log_service", "type": "long"},
+                  {"name": "trace_span", "type": "long"}
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -217,3 +217,29 @@ two choices open: the topic layout and the pace of a replay.
 **Open**: how a detector tells a missing business KPI minute from a late one now that no
 clock message exists (the next message of any signal moves the clock); the questions on
 the explainer of the 2026-11-26 entries.
+
+## 2026-11-28: The replayer's contract: experiment id, encoder, when a run is finished
+
+**Problem**: delivery A of the replayer fixed several things the earlier entries left to the
+implementation. Proposed by the implementing agent and by Claude, accepted by the owner.
+**Decided**:
+- **Experiment id**: a hash of the experiment file's values and of its file name
+  (`pipelines/src/replayer/experiment.py`). Comments and layout do not change it; a changed
+  value or a renamed file is a new experiment. A file that has replay runs is not edited: a
+  new file is added.
+- **Encoder**: `fastavro` is a direct dependency. The replayer writes the Confluent wire
+  format itself, and the integration test decodes it with the Confluent deserializer
+  through the registry, which is what proves another client can read it.
+- **`finished_at` of a replay run** is set when the run fails, and stays empty at
+  `published`: publishing is not the end of a run once the wait and score steps exist.
+- **The window columns of `replay_run` are in available time**; a migration corrects the
+  column comments, since an applied migration is not edited.
+- **A replay refuses to start** when an endpoint, as the client library would resolve it,
+  is not a loopback port of Shelkyr's range, or when a variable that redirects a connection
+  (`PG*`, an HTTP proxy) is set in the shell. One replay at a time holds the topic.
+**Rejected**:
+- Confluent's `AvroSerializer`: slower per message, and it cannot be unit-tested without a
+  registry.
+- An experiment id from the file's bytes: a comment would make a new experiment.
+- Honouring `NO_PROXY` as an exemption to the proxy refusal: one more rule to get wrong for
+  a variable this stack never needs.

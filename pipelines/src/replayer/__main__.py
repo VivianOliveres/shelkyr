@@ -1,0 +1,133 @@
+"""Replay one window of `bronze/Bank/` to the replay topic: reset, start, publish, close.
+
+    just replay experiments/skeleton.toml \\
+        --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00 [--speed 60]
+
+The window is `[start, end)` on available time. Both bounds are ISO 8601 instants WITH an
+offset: a naive one is refused, since the dataset's days are UTC+8 and its data UTC.
+`--speed` paces the replay against available time (60: one hour of data per minute); by
+default it goes as fast as the broker accepts. The speed never changes what is published.
+
+Every endpoint must be Shelkyr's own (loopback, Shelkyr's port range): checked before any
+client is opened.
+"""
+
+import argparse
+import math
+import signal
+from collections.abc import Generator
+from contextlib import contextmanager
+from pathlib import Path
+
+import mlflow
+import psycopg
+from confluent_kafka.admin import AdminClient
+from confluent_kafka.schema_registry import SchemaRegistryClient
+
+from config import Config, get_config
+from replayer.broker import ReplayProducer
+from replayer.experiment import load_experiment
+from replayer.isolation import require_shelkyr_endpoints
+from replayer.replay import ReplayRequest, ReplayResult, ReplayTerminated, Stack, run_replay
+from replayer.window import ReplayWindow, parse_instant
+from storage.s3_client import S3Client
+from utils.logging import get_logger
+
+logger = get_logger(__name__)
+# The shell's convention for a process ended by SIGTERM: the run is `failed` in Postgres.
+EXIT_TERMINATED = 128 + signal.SIGTERM
+
+
+def _speed(text: str) -> float:
+    try:
+        speed = float(text)
+    except ValueError:
+        speed = math.nan
+    if not (math.isfinite(speed) and speed > 0):
+        raise argparse.ArgumentTypeError(
+            f"Replay speed '{text}': expected a positive factor, e.g. 60 for an hour a minute"
+        )
+    return speed
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="replayer", description=__doc__, formatter_class=argparse.RawTextHelpFormatter
+    )
+    parser.add_argument(
+        "experiment",
+        type=Path,
+        help="The experiment file (experiments/*.toml)",  # pragma: no mutate - help wording
+    )
+    parser.add_argument(
+        "--start",
+        type=parse_instant,
+        required=True,
+        help="Window start, included",  # pragma: no mutate - help wording
+    )
+    parser.add_argument(
+        "--end",
+        type=parse_instant,
+        required=True,
+        help="Window end, excluded",  # pragma: no mutate - help wording
+    )
+    parser.add_argument(
+        "--speed",
+        type=_speed,
+        help="Pace factor on available time (default: max)",  # pragma: no mutate - help wording
+    )
+    return parser
+
+
+def parse_request(argv: list[str] | None = None) -> ReplayRequest:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        window = ReplayWindow(args.start, args.end)
+        experiment = load_experiment(args.experiment)
+    except ValueError as error:  # ExperimentFileError included
+        parser.error(str(error))
+    return ReplayRequest(experiment, window, args.speed)
+
+
+@contextmanager
+def open_stack(config: Config) -> Generator[Stack]:
+    """The clients of a replay, on endpoints checked to be Shelkyr's own."""
+    require_shelkyr_endpoints(config)
+    mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    admin = AdminClient({"bootstrap.servers": config.kafka_bootstrap_servers})
+    registry = SchemaRegistryClient({"url": config.schema_registry_url})
+    # Checked by require_shelkyr_endpoints: the URL is set.
+    with psycopg.connect(config.database_url or "", autocommit=True) as db:
+        yield Stack(
+            s3=S3Client.from_config(config),
+            admin=admin,
+            registry=registry,
+            producer=ReplayProducer(config.kafka_bootstrap_servers),
+            db=db,
+        )
+
+
+def replay(request: ReplayRequest, config: Config) -> ReplayResult:
+    with open_stack(config) as stack:
+        return run_replay(request, stack)
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        result = replay(parse_request(argv), get_config())
+    except ReplayTerminated as stop:
+        logger.error(
+            "%s. The replay run is marked failed",  # pragma: no mutate - log wording
+            stop,
+        )
+        return EXIT_TERMINATED
+    logger.info(
+        "Replay run id: %s",  # pragma: no mutate - log wording
+        result.replay_run_id,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

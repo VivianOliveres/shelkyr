@@ -7,6 +7,7 @@ from config import load_config
 SECRETS = {
     "SHELKYR_S3_ACCESS_KEY_ID": "invented-access-id",
     "SHELKYR_S3_SECRET_ACCESS_KEY": "invented-secret",
+    "SHELKYR_DATABASE_URL": "postgresql://u:invented-db-password@127.0.0.1:25432/db",
 }
 
 
@@ -16,7 +17,10 @@ def test_load_config_with_empty_environment_uses_defaults_and_no_credentials():
     assert config.partition_timezone == "Asia/Shanghai"
     assert config.s3_endpoint_url == "http://127.0.0.1:29000"
     assert config.mlflow_tracking_uri == "http://127.0.0.1:25000"
-    assert config.s3_secret_access_key is None
+    assert config.s3_secret_access_key is None  # secret-hygiene: allow - empty test environment
+    assert config.kafka_bootstrap_servers == "127.0.0.1:29092"
+    assert config.schema_registry_url == "http://127.0.0.1:28081"
+    assert config.database_url is None  # secret-hygiene: allow - empty test environment
 
 
 def test_load_config_with_environment_values_reads_them(tmp_path):
@@ -25,7 +29,29 @@ def test_load_config_with_environment_values_reads_them(tmp_path):
     config = load_config(env)
 
     assert (config.s3_bucket, config.lock_dir) == ("lake", tmp_path)
-    assert config.s3_secret_access_key == "invented-secret"
+    assert config.s3_secret_access_key == "invented-secret"  # secret-hygiene: allow - invented
+    invented = SECRETS["SHELKYR_DATABASE_URL"]
+    assert config.database_url == invented  # secret-hygiene: allow - invented
+
+
+def test_load_config_with_broker_values_reads_them():
+    env = {
+        "SHELKYR_KAFKA_BOOTSTRAP_SERVERS": "127.0.0.1:21092",
+        "SHELKYR_SCHEMA_REGISTRY_URL": "http://127.0.0.1:21081",
+    }
+
+    config = load_config(env)
+
+    assert (config.kafka_bootstrap_servers, config.schema_registry_url) == tuple(env.values())
+
+
+def test_load_config_records_the_names_of_redirecting_variables_never_their_values():
+    env = {"PGHOSTADDR": "10.9.9.9", "HTTPS_PROXY": "http://proxy.invalid", "PGPORT": ""}
+
+    config = load_config(env)
+
+    assert config.redirecting_variables == ("PGHOSTADDR", "HTTPS_PROXY")
+    assert "10.9.9.9" not in repr(config)
 
 
 def test_config_repr_with_credentials_set_never_shows_them():
@@ -33,6 +59,7 @@ def test_config_repr_with_credentials_set_never_shows_them():
 
     assert "invented-access-id" not in shown
     assert "invented-secret" not in shown
+    assert "invented-db-password" not in shown
     assert "s3_bucket" in shown
 
 

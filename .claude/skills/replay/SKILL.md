@@ -5,17 +5,26 @@ description: How a replay runs - the replayer resets the environment, publishes 
 
 # Replay
 
-**Status: specification.** The replayer is not built yet (`.claude/decisions/architecture.md`).
-When it exists, the command that starts a replay replaces this paragraph, and each step
-below names the module that implements it.
+**Status: steps 1 to 4 are built** (delivery A, `.claude/decisions/architecture.md`,
+2026-11-27): the replayer resets, starts, publishes and closes, then leaves the run in
+status `published`. Steps 5 and 6 are still specification: no service exists yet.
+
+```
+just replay experiments/skeleton.toml \
+    --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00 [--speed 60]
+```
+
+The window is `[start, end)` on available time; both bounds need a UTC offset (a naive
+value is refused). Without `--speed` the replay goes as fast as the broker accepts. The
+code is `pipelines/src/replayer/`; its entry point is `__main__.py`.
 
 The metric definitions and the integrity rules are in `rca-evaluation`; this skill is the
 procedure and the contract between the replayer and the services.
 
 ## What a replay is
 
-One run of the replayer (Python, under `pipelines/`), bound to one **time window** of event
-time (a day, or a window around an incident). It is the only way a detection or root-cause
+One run of the replayer (Python, under `pipelines/`), bound to one **time window** of
+available time (a day, or a window around an incident). It is the only way a detection or root-cause
 number is produced. The replayer defines two ids and sends both to the services:
 
 | id | names | relation |
@@ -25,31 +34,67 @@ number is produced. The replayer defines two ids and sends both to the services:
 
 A result is compared across experiments and aggregated over the replay runs of one.
 
-- An experiment is a configuration file in git; its id is derived from a hash of that file,
-  so one id is always one configuration.
-- The replay run id is the MLflow run id of the replay.
+- An experiment is a configuration file in git, `experiments/<name>.toml`; its name is the
+  file name, and its id a prefix of the SHA-256 of its canonical JSON (the parsed file plus
+  its name: `replayer/experiment.py`), so one id is always one configuration and a comment
+  does not change it.
+- The replay run id is the MLflow run id of the replay (MLflow experiment
+  `replay.MLFLOW_EXPERIMENT`; the experiment id and name are tags of the run).
 - Not in an experiment: the scoring parameters (detection window, merge gap), which are the
   same for every experiment compared, and the replay speed, which must not change a result.
   A result that moves with the speed is a bug to find.
 
 ## The steps, in order
 
-1. **Reset.** Empty the replay topics, after checking that every endpoint is Shelkyr's own
-   ("Isolation by design" in the working agreement). Postgres is not emptied: run-state
-   rows are keyed by replay run id, so earlier runs stay readable, and the normal-state
-   tables are reference data. Removing old run state is an explicit cleanup.
-2. **Start.** Open the MLflow run and publish the start-of-replay message: the two ids and
-   the experiment's configuration.
-3. **Publish.** Read the window from `bronze/Bank/` and publish it to Redpanda in
-   available-time order, at the requested speed. Every message carries the experiment id and
-   the replay run id.
-4. **Close.** Publish the end-of-replay marker, with both ids, on every topic.
+1. **Reset** (`replayer/isolation.py`, `replayer/broker.py`). Check that every endpoint is
+   Shelkyr's own ("Isolation by design" in the working agreement): loopback hosts, ports in
+   Shelkyr's range, the database URL as libpq reads it (every host, hostaddr and port; no
+   service), the brokers the cluster advertises, and no variable that redirects a
+   connection (`config.REDIRECTING_VARIABLES`: libpq's `PG*`, the HTTP proxies). A message
+   names a variable, never a value of the database URL. Then delete the replay
+   topic, create it again with one partition and no retention limit, and check it empty.
+   Postgres is not emptied: run-state rows are keyed by replay run id, so earlier runs stay
+   readable, and the normal-state tables are reference data. Removing old run state is an
+   explicit cleanup. Before the reset, the partitions of the window are listed (a missing
+   one stops the replay with nothing touched) and counted, and the experiment id is checked
+   against the `experiment` table. From the reset to the close the replayer holds a lock
+   on the topic (`storage.locks.step_lock`, this host only): a second replay is refused.
+2. **Start** (`replayer/replay.py`, `replayer/run_registry.py`). Register the schema, write
+   the `experiment` row (once per id), open the MLflow run, write the `replay_run` row as
+   `started`, and publish the start-of-replay message: the two ids, the experiment's name
+   and canonical configuration, the window.
+3. **Publish** (`replayer/publish.py`). Read the window from `bronze/Bank/` slice by slice
+   (`SLICE_WIDTH` of available time each) and publish one message per row in the order of
+   the stream: available time, then the signal (the order of `contract.SIGNALS`), then the
+   natural key. Every message carries the experiment
+   id and the replay run id. The count per signal must equal the bronze count of the window.
+4. **Close** (`replayer/replay.py`). Flush the rows (any delivery error fails the replay
+   before the marker exists), publish the end-of-replay marker with both ids and the count
+   per signal, flush it, set the run to `published` and log the counts to MLflow. On any
+   error, Ctrl-C and SIGTERM included, the run becomes `failed` (exit code 143 on SIGTERM).
 5. **Wait.** Poll the status endpoint of each service until it reports the run as done. A
    service is done when it has processed the marker and everything before it, not when it
    has merely read the last event. The wait has a timeout, and a timeout fails the replay.
    Log the build version each service reports.
 6. **Score.** Read what the services produced for this replay run id, score it against
    `record.csv` with the ONE scoring module, and log the MLflow run (`rca-evaluation`, rule 14).
+
+## The replay topic
+
+One topic (`contract.TOPIC` in `pipelines/src/replayer/contract.py`) with ONE partition:
+the broker's order is the order of the stream. Its values are Avro in the Confluent wire
+format (magic byte, schema id, body), schema `pipelines/src/replayer/replay_message.avsc`,
+registered under the topic's value subject (`contract.SUBJECT`). The key is empty.
+
+- Envelope: `experiment_id`, `replay_run_id`, `event_time`, `available_time` (UTC,
+  timestamp-millis) and a `payload` union: `MetricApp`, `MetricContainer`, `LogService`,
+  `TraceSpan` (the bronze source columns, names kept), `ReplayStart`, `ReplayEnd`.
+- A signal row carries its bronze times. `ReplayStart` carries the window start as both
+  times, `ReplayEnd` the window end: `available_time` never decreases along the stream.
+- The source `timestamp` is kept as the file had it, in seconds or milliseconds depending
+  on the signal and the day: a consumer reads the envelope's times.
+- Two replays of one window publish the same messages in the same order; only
+  `replay_run_id` differs.
 
 ## Contract of a service under replay
 

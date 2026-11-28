@@ -39,6 +39,27 @@ def test_scan_source_with_secret_in_argparse_help_reports_argparse_help(source):
     assert checks(source) == ["argparse-help"]
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        # pytest prints every value of a failed assertion: the URL when the key is missing.
+        'assert config.database_url and config.s3_secret_access_key, "load the env file"\n',
+        "assert os.environ.get('SHELKYR_DATABASE_URL')\n",
+        "assert settings.api_key.startswith('sk-')\n",
+        'assert ready, f"no access with {config.password}"\n',
+        "assert ready, config.password\n",
+    ],
+)
+def test_scan_source_with_secret_in_an_assert_reports_assert(source):
+    assert set(checks(source)) == {"assert"}
+
+
+def test_scan_source_with_an_assert_on_variable_names_only_reports_nothing():
+    source = "missing = [n for n in NAMES if not os.environ.get(n)]\nassert not missing, missing\n"
+
+    assert checks(source) == []
+
+
 def test_scan_source_with_secret_default_echoed_by_help_reports_default_echo():
     source = 'p.add_argument("--pw", default=config.password, help="Password (%(default)s)")\n'
 
@@ -117,3 +138,11 @@ def test_python_files_under_a_tree_skips_virtualenvs(tmp_path):
     (tmp_path / "kept.py").write_text("x = 1\n")
 
     assert lint.python_files(tmp_path) == [tmp_path / "kept.py"]
+
+
+def test_python_files_skip_the_mutation_copy(tmp_path):
+    (tmp_path / "mutants" / "src").mkdir(parents=True)
+    (tmp_path / "mutants" / "src" / "copy.py").write_text("print(config.password)\n")
+    (tmp_path / "real.py").write_text("x = 1\n")
+
+    assert lint.python_files(tmp_path) == [tmp_path / "real.py"]

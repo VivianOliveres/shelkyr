@@ -1,0 +1,206 @@
+"""The replay topic on the broker: its reset, its schema, and a producer that loses nothing.
+
+Reset: the topic is deleted and created again with one partition, then checked empty. The
+replayer is the one sanctioned exception to "deleting a topic is a hand-back", for its own
+topic only (`contract.TOPIC`); the endpoints are checked first (`isolation`).
+
+Delivery: the producer is idempotent (acks from every in-sync replica, at most five
+requests in flight, sequence numbers), so a retry never reorders or duplicates a message
+in the partition. Any delivery error, or a message still queued after the final flush,
+fails the replay.
+"""
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from confluent_kafka import KafkaError, KafkaException, Producer, TopicPartition
+from confluent_kafka.admin import NewTopic, OffsetSpec
+from confluent_kafka.schema_registry import Schema
+
+from replayer.contract import SUBJECT, TOPIC, schema_text
+from utils.logging import get_logger
+
+logger = get_logger(__name__)
+
+# A replay's messages carry 2021 available times but the broker stamps them at production;
+# retention is off anyway, so no message of a run disappears while a service reads it. The
+# next reset empties the topic.
+TOPIC_SETTINGS = {"retention.ms": "-1", "retention.bytes": "-1", "cleanup.policy": "delete"}
+PRODUCER_SETTINGS: dict[str, Any] = {
+    "enable.idempotence": True,
+    "acks": "all",
+    "max.in.flight.requests.per.connection": 5,
+    "compression.type": "lz4",
+    "linger.ms": 20,
+    "batch.size": 1_000_000,
+    # Only failures call back: a callback per delivered message would cost a Python call each.
+    "delivery.report.only.error": True,
+    # A batch failure that would leave a gap in the partition stops the producer (a fatal
+    # error) instead of letting later messages through: a consumer then never reads past a
+    # hole. librdkafka marks it experimental; a message.timeout.ms expiry is not covered,
+    # and the flush before the end marker catches that one.
+    "enable.gapless.guarantee": True,
+}
+ADMIN_TIMEOUT_S = 10.0
+RESET_TIMEOUT_S = 30.0
+_RETRY_EVERY_S = 0.2
+FLUSH_TIMEOUT_S = 120.0
+# The delivery reports are served by poll(): often enough to fail fast, rarely enough to be free.
+_POLL_EVERY = 1000
+_QUEUE_FULL_WAIT_S = 0.05
+
+
+class DeliveryError(RuntimeError):
+    """A message of the replay may not be on the topic: the replay is not complete."""
+
+
+class TopicResetError(RuntimeError):
+    """The replay topic could not be brought back to one empty partition."""
+
+
+def advertised_brokers(admin: Any) -> list[tuple[str, int]]:
+    brokers = admin.list_topics(timeout=ADMIN_TIMEOUT_S).brokers.values()
+    return [(broker.host, broker.port) for broker in brokers]
+
+
+def register_schema(registry: Any) -> int:
+    """Register the schema file under the topic's subject; the id of an unchanged schema is
+    the one it already has."""
+    return registry.register_schema(
+        SUBJECT,
+        Schema(schema_text(), "AVRO"),  # pragma: no mutate - AVRO is the default type
+    )
+
+
+def reset_topic(
+    admin: Any,
+    *,
+    timeout_s: float = RESET_TIMEOUT_S,
+    monotonic: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> None:
+    """Delete the replay topic if it exists, create it with one partition, check it is empty."""
+    # The clock is looked up at the call, not at the definition: a test can replace it.
+    monotonic = monotonic or time.monotonic
+    deadline = _Deadline(monotonic() + timeout_s, monotonic, sleep or time.sleep)
+    if TOPIC in admin.list_topics(timeout=ADMIN_TIMEOUT_S).topics:
+        admin.delete_topics([TOPIC], operation_timeout=ADMIN_TIMEOUT_S)[TOPIC].result()
+        logger.info(
+            "Reset: topic %s deleted",  # pragma: no mutate - log wording
+            TOPIC,
+        )
+    new = NewTopic(TOPIC, num_partitions=1, config=TOPIC_SETTINGS)
+    # A deletion completes in the background: until then the name is still taken.
+    while not _created(admin, new):
+        deadline.wait_or_raise(
+            f"Topic {TOPIC} still exists after {timeout_s}s of deletion. "
+            "Expected the broker to finish deleting it"  # pragma: no mutate - error wording
+        )
+    # The metadata of a new topic reaches the client a little after its creation.
+    while (metadata := admin.list_topics(timeout=ADMIN_TIMEOUT_S).topics.get(TOPIC)) is None:
+        deadline.wait_or_raise(
+            f"Topic {TOPIC} is not in the cluster metadata {timeout_s}s after its reset. "
+            "Expected it once created"  # pragma: no mutate - error wording
+        )
+    _require_one_empty_partition(admin, metadata)
+    logger.info(
+        "Reset: topic %s created, one empty partition",  # pragma: no mutate - log wording
+        TOPIC,
+    )
+
+
+@dataclass(frozen=True)
+class _Deadline:
+    at: float
+    monotonic: Callable[[], float]
+    sleep: Callable[[float], None]
+
+    def wait_or_raise(self, message: str) -> None:
+        """Sleep before the next try, or raise TopicResetError once the deadline is reached."""
+        if self.monotonic() >= self.at:
+            raise TopicResetError(message)
+        self.sleep(_RETRY_EVERY_S)
+
+
+def _created(admin: Any, new: NewTopic) -> bool:
+    try:
+        admin.create_topics([new], operation_timeout=ADMIN_TIMEOUT_S)[TOPIC].result()
+    except KafkaException as error:
+        if error.args[0].code() == KafkaError.TOPIC_ALREADY_EXISTS:
+            return False
+        raise
+    return True
+
+
+def _require_one_empty_partition(admin: Any, metadata: Any) -> None:
+    if len(metadata.partitions) != 1:
+        raise TopicResetError(
+            f"Topic {TOPIC} has {len(metadata.partitions)} partitions after its creation. "
+            "Expected 1: the stream's order is one partition's"  # pragma: no mutate - error wording
+        )
+    partition = TopicPartition(TOPIC, 0)
+    latest = admin.list_offsets({partition: OffsetSpec.latest()})[partition].result().offset
+    if latest:
+        raise TopicResetError(f"Topic {TOPIC} holds {latest} message(s) after its reset")
+
+
+class ReplayProducer:
+    """Sends values to the replay topic and fails on the first sign of a lost message."""
+
+    def __init__(self, bootstrap_servers: str, make: Callable[[dict], Any] = Producer) -> None:
+        self._errors: list[str] = []
+        self._unpolled = 0
+        self._producer = make(
+            {
+                "bootstrap.servers": bootstrap_servers,
+                **PRODUCER_SETTINGS,
+                "on_delivery": self._on_delivery,
+                "error_cb": self._on_error,
+            }
+        )
+
+    def _on_delivery(self, error: KafkaError | None, _message: object) -> None:
+        if error is not None:
+            self._errors.append(str(error))
+
+    def _on_error(self, error: KafkaError) -> None:
+        if error.fatal():
+            self._errors.append(str(error))
+        else:  # librdkafka retries a transient error itself, until message.timeout.ms
+            logger.warning(
+                "Broker client: %s",  # pragma: no mutate - log wording
+                error,
+            )
+
+    def _raise_if_failed(self) -> None:
+        if self._errors:
+            raise DeliveryError(
+                f"{len(self._errors)} delivery error(s), the first: {self._errors[0]}. "
+                "The replay is incomplete"  # pragma: no mutate - error wording
+            )
+
+    def send(self, value: bytes) -> None:
+        while True:
+            try:
+                self._producer.produce(TOPIC, value=value)
+                break
+            except BufferError:  # the local queue is full: let it drain, then retry
+                self._producer.poll(_QUEUE_FULL_WAIT_S)
+                self._raise_if_failed()
+        self._unpolled += 1
+        if self._unpolled >= _POLL_EVERY:
+            self._unpolled = 0
+            self._producer.poll(0)
+            self._raise_if_failed()
+
+    def flush(self, timeout_s: float = FLUSH_TIMEOUT_S) -> None:
+        """Wait for every queued message; raise unless all of them are on the topic."""
+        remaining = self._producer.flush(timeout_s)
+        self._raise_if_failed()
+        if remaining:
+            raise DeliveryError(
+                f"{remaining} message(s) still queued after {timeout_s}s of flush. "
+                "The replay is incomplete"  # pragma: no mutate - error wording
+            )

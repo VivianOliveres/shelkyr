@@ -1,0 +1,196 @@
+import contextlib
+import signal
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+import pytest
+from replayer_bronze import REPO, capture
+
+import replayer.__main__ as cli
+from config import load_config
+from replayer.__main__ import parse_request
+from replayer.isolation import ForeignEndpointError
+from replayer.replay import ReplayResult, ReplayTerminated, Stack
+
+SKELETON = str(REPO / "experiments" / "skeleton.toml")
+WINDOW = ["--start", "2021-03-04T10:00:00+08:00", "--end", "2021-03-04T11:00:00+08:00"]
+
+
+def test_parse_request_reads_the_experiment_and_the_window():
+    request = parse_request([SKELETON, *WINDOW])
+
+    assert request.experiment.name == "skeleton"
+    assert request.window.start == datetime(2021, 3, 4, 2, tzinfo=UTC)
+    assert request.window.end == datetime(2021, 3, 4, 3, tzinfo=UTC)
+    assert request.speed is None
+
+
+def test_parse_request_with_speed_reads_the_factor():
+    assert parse_request([SKELETON, *WINDOW, "--speed", "60"]).speed == 60.0
+
+
+@pytest.mark.parametrize("speed", ["0", "-2", "fast", "nan", "inf"])
+def test_parse_request_with_a_speed_not_positive_and_finite_exits_naming_it(speed, capsys):
+    with pytest.raises(SystemExit):
+        parse_request([SKELETON, *WINDOW, "--speed", speed])
+
+    assert f"Replay speed '{speed}'" in capsys.readouterr().err
+
+
+def test_parse_request_with_a_naive_start_exits_with_the_fix(capsys):
+    with pytest.raises(SystemExit):
+        parse_request([SKELETON, "--start", "2021-03-04T10:00:00", *WINDOW[2:]])
+
+    assert "no UTC offset" in capsys.readouterr().err
+
+
+def test_parse_request_with_a_speed_below_one_slows_the_replay_down():
+    assert parse_request([SKELETON, *WINDOW, "--speed", "0.5"]).speed == 0.5
+
+
+def test_parse_request_without_start_exits_naming_the_program(capsys):
+    with pytest.raises(SystemExit):
+        parse_request([SKELETON, *WINDOW[2:]])
+
+    err = capsys.readouterr().err
+    assert "the following arguments are required: --start" in err
+    assert err.startswith("usage: replayer ")
+
+
+def test_parse_request_help_shows_the_module_documentation_as_written(capsys):
+    with pytest.raises(SystemExit):
+        parse_request(["--help"])
+
+    shown = capsys.readouterr().out
+    assert "    just replay experiments/skeleton.toml \\\n" in shown
+    assert "--speed SPEED" in shown
+
+
+def test_parse_request_with_a_bound_below_the_millisecond_exits_naming_it(capsys):
+    with pytest.raises(SystemExit):
+        parse_request([SKELETON, "--start", "2021-03-04T10:00:00.0005+08:00", *WINDOW[2:]])
+
+    assert "finer than the millisecond" in capsys.readouterr().err
+
+
+def test_parse_request_without_end_exits(capsys):
+    with pytest.raises(SystemExit):
+        parse_request([SKELETON, *WINDOW[:2]])
+
+    assert "--end" in capsys.readouterr().err
+
+
+def test_parse_request_with_end_before_start_exits_naming_both(capsys):
+    with pytest.raises(SystemExit):
+        parse_request([SKELETON, "--start", WINDOW[3], "--end", WINDOW[1]])
+
+    assert "not after its start" in capsys.readouterr().err
+
+
+def test_parse_request_with_a_broken_experiment_file_exits_naming_it(tmp_path, capsys):
+    path = tmp_path / "broken.toml"
+    path.write_text("[detector\n")
+
+    with pytest.raises(SystemExit):
+        parse_request([str(path), *WINDOW])
+
+    assert "broken.toml" in capsys.readouterr().err
+
+
+OWN_URL = "postgresql://u:invented-pw@127.0.0.1:25432/shelkyr"
+OWN = {
+    "SHELKYR_DATABASE_URL": OWN_URL,
+    "SHELKYR_S3_ACCESS_KEY_ID": "invented-id",
+    "SHELKYR_S3_SECRET_ACCESS_KEY": "invented-secret",
+}
+
+
+@pytest.fixture
+def clients(monkeypatch) -> dict[str, list]:
+    """Every client `open_stack` creates, replaced by a recorder of its arguments."""
+    made: dict[str, list] = {name: [] for name in ("mlflow", "admin", "registry", "db", "s3")}
+    made["producer"] = []
+
+    def connect(url: str, **options: object) -> contextlib.AbstractContextManager[str]:
+        made["db"].append((url, options))
+        return contextlib.nullcontext("db")
+
+    monkeypatch.setattr(cli, "mlflow", SimpleNamespace(set_tracking_uri=made["mlflow"].append))
+    monkeypatch.setattr(cli, "AdminClient", lambda conf: made["admin"].append(conf) or "admin")
+    monkeypatch.setattr(
+        cli, "SchemaRegistryClient", lambda conf: made["registry"].append(conf) or "registry"
+    )
+    monkeypatch.setattr(cli, "psycopg", SimpleNamespace(connect=connect))
+    monkeypatch.setattr(
+        cli.S3Client, "from_config", lambda config: made["s3"].append(config) or "s3"
+    )
+    monkeypatch.setattr(
+        cli, "ReplayProducer", lambda servers: made["producer"].append(servers) or "producer"
+    )
+    return made
+
+
+def test_open_stack_with_a_foreign_endpoint_raises_before_any_client_exists(clients):
+    config = load_config(OWN | {"SHELKYR_KAFKA_BOOTSTRAP_SERVERS": "127.0.0.1:9092"})
+
+    with pytest.raises(ForeignEndpointError), cli.open_stack(config):
+        pass
+
+    assert clients == {name: [] for name in clients}
+
+
+def test_open_stack_opens_each_client_on_its_configured_endpoint(clients):
+    config = load_config(OWN)
+
+    with cli.open_stack(config) as stack:
+        assert stack == Stack(
+            s3="s3", admin="admin", registry="registry", producer="producer", db="db"
+        )
+
+    assert clients == {
+        "mlflow": ["http://127.0.0.1:25000"],
+        "admin": [{"bootstrap.servers": "127.0.0.1:29092"}],
+        "registry": [{"url": "http://127.0.0.1:28081"}],
+        "db": [(OWN_URL, {"autocommit": True})],
+        "s3": [config],
+        "producer": ["127.0.0.1:29092"],
+    }
+
+
+def test_replay_runs_the_request_on_the_opened_stack(clients, monkeypatch):
+    seen = []
+    result = ReplayResult("run-1", {}, 1.0)
+    monkeypatch.setattr(
+        cli, "run_replay", lambda request, stack: seen.append((request, stack)) or result
+    )
+    request = parse_request([SKELETON, *WINDOW])
+
+    assert cli.replay(request, load_config(OWN)) is result
+    assert seen == [(request, Stack("s3", "admin", "registry", "producer", "db"))]
+
+
+def test_main_replays_the_parsed_request_with_the_process_configuration(monkeypatch):
+    seen = []
+    config = load_config(OWN)
+    monkeypatch.setattr(cli, "get_config", lambda: config)
+    monkeypatch.setattr(
+        cli, "replay", lambda request, cfg: seen.append((request, cfg)) or ReplayResult("r", {}, 0)
+    )
+    records = capture(monkeypatch, cli.logger)
+
+    assert cli.main([SKELETON, *WINDOW]) == 0
+    ((request, used),) = seen
+    assert (request, used) == (parse_request([SKELETON, *WINDOW]), config)
+    assert records == ["Replay run id: r"]
+
+
+def test_main_on_sigterm_exits_with_the_conventional_code(monkeypatch):
+    def terminated(request: object, config: object) -> None:
+        raise ReplayTerminated("Signal 15 received: the replay stops")
+
+    monkeypatch.setattr(cli, "get_config", lambda: load_config(OWN))
+    monkeypatch.setattr(cli, "replay", terminated)
+    records = capture(monkeypatch, cli.logger)
+
+    assert cli.main([SKELETON, *WINDOW]) == 128 + signal.SIGTERM
+    assert records == ["Signal 15 received: the replay stops. The replay run is marked failed"]

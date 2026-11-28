@@ -32,9 +32,13 @@ def _filesystem(config: Config, secret: str | None) -> fsspec.AbstractFileSystem
 @pytest.fixture
 def config() -> Config:
     config = get_config()
-    assert config.s3_access_key_id and config.s3_secret_access_key, (
-        "SHELKYR_S3_ACCESS_KEY_ID / SHELKYR_S3_SECRET_ACCESS_KEY are not set: load infra-local/.env"
-    )
+    # Names only: pytest prints every value of a failed assertion.
+    present = {
+        "SHELKYR_S3_ACCESS_KEY_ID": bool(config.s3_access_key_id),
+        "SHELKYR_S3_SECRET_ACCESS_KEY": bool(config.s3_secret_access_key),
+    }
+    missing = [name for name, is_set in present.items() if not is_set]
+    assert not missing, f"{missing} not set: load infra-local/.env"
     return config
 
 
