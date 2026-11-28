@@ -1,0 +1,5 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+too-many-lines-threshold = 30
+too-many-arguments-threshold = 4
+excessive-nesting-threshold = 3

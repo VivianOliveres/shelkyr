@@ -153,5 +153,7 @@ Shipped as examples, to be replaced when the first real code arrives:
   published. `rustfs/rustfs` is an alternative. Decide before relying on it.
 - The write path of `S3Client` ran against the live object store for the bronze build; its
   backup-and-rollback path is tested on a local directory only.
-- The Rust side ships no code. The clippy configuration, `scripts/cargo-each.sh` and the
-  Rust half of `scripts/mutate-diff.sh` were run on toy crates only.
+- The Rust side is one skeleton crate, `service-anomaly-detector`: it follows a replay and
+  detects nothing. The mutation run leaves its broker wiring (`main.rs`, the I/O of
+  `consumer.rs`) not killed: a unit test uses no broker, so that code is covered by the
+  end-to-end test only.

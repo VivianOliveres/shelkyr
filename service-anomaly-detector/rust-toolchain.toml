@@ -1,0 +1,5 @@
+# The machine's default is 1.83, too old for the edition-2024 crates this one depends on.
+# 1.88 is installed already; the pin applies to this crate only.
+[toolchain]
+channel = "1.88"
+components = ["clippy", "rustfmt"]

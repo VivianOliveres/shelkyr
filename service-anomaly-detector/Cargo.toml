@@ -1,0 +1,30 @@
+[package]
+name = "service-anomaly-detector"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+anyhow = "1"
+apache-avro = "0.22"
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["std", "alloc"] }
+rdkafka = { version = "0.40", features = ["tokio", "tracing"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+sha2 = "0.10"
+tower = { version = "0.5", features = ["util"] }
+
+[lints.clippy]
+unwrap_used = "deny"            # a request or message path never panics
+expect_used = "deny"
+await_holding_lock = "deny"     # no lock guard held across an .await
+too_many_lines = "warn"

@@ -1,0 +1,124 @@
+{
+  "regenerate": "PYTHONPATH=pipelines/src uv run --project pipelines python service-anomaly-detector/tests/fixtures/generate_replay_messages.py",
+  "sources_sha256": {
+    "pipelines/src/replayer/replay_message.avsc": "1f71c94ec1ef6fe39a791ffcbf498ca6b9aaa55fa0a4a9251b9727523e0a1190",
+    "pipelines/src/replayer/contract.py": "b8e9b685d2e6efe377c88b9e0cfbbd1715104f05724f9671c726f26faec6deea"
+  },
+  "messages": [
+    {
+      "name": "replay_start",
+      "value_hex": "0000000007203837303465646239393161356566323440346639633261376531623364346335653866366137623863396430653166326180d4b4afff5d80d4b4afff5d080e666978747572656c7b226465746563746f72223a7b22616c676f726974686d223a22736b656c65746f6e227d2c226e616d65223a2266697874757265227d80d4b4afff5dc0a3d9afff5d",
+      "schema_id": 7,
+      "decoded": {
+        "experiment_id": "8704edb991a5ef24",
+        "replay_run_id": "4f9c2a7e1b3d4c5e8f6a7b8c9d0e1f2a",
+        "event_time": 1614823200000,
+        "available_time": 1614823200000,
+        "kind": "replay_start",
+        "fields": {
+          "experiment_name": "fixture",
+          "experiment_config": "{\"detector\":{\"algorithm\":\"skeleton\"},\"name\":\"fixture\"}",
+          "window_start": 1614823200000,
+          "window_end": 1614823500000
+        }
+      }
+    },
+    {
+      "name": "metric_app",
+      "value_hex": "0000000007203837303465646239393161356566323440346639633261376531623364346335653866366137623863396430653166326180d4b4afff5dc0fdbbafff5d00c0fc81840c0000000000e058400000000000005940b806000000000040374018536572766963655465737433",
+      "schema_id": 7,
+      "decoded": {
+        "experiment_id": "8704edb991a5ef24",
+        "replay_run_id": "4f9c2a7e1b3d4c5e8f6a7b8c9d0e1f2a",
+        "event_time": 1614823200000,
+        "available_time": 1614823260000,
+        "kind": "metric_app",
+        "fields": {
+          "timestamp": 1614823200,
+          "rr": 99.5,
+          "sr": 100.0,
+          "cnt": 412,
+          "mrt": 23.25,
+          "tc": "ServiceTest3"
+        }
+      }
+    },
+    {
+      "name": "metric_container",
+      "value_hex": "00000000072038373034656462393931613565663234403466396332613765316233643463356538663661376238633964306531663261d0e3b4afff5dd0e3b4afff5d02c2fc81840c10546f6d6361743031344f534c696e75782d4350555f4350555f4350554370755574696c0000000000c04240",
+      "schema_id": 7,
+      "decoded": {
+        "experiment_id": "8704edb991a5ef24",
+        "replay_run_id": "4f9c2a7e1b3d4c5e8f6a7b8c9d0e1f2a",
+        "event_time": 1614823201000,
+        "available_time": 1614823201000,
+        "kind": "metric_container",
+        "fields": {
+          "timestamp": 1614823201,
+          "cmdb_id": "Tomcat01",
+          "kpi_name": "OSLinux-CPU_CPU_CPUCpuUtil",
+          "value": 37.5
+        }
+      }
+    },
+    {
+      "name": "log_service",
+      "value_hex": "00000000072038373034656462393931613565663234403466396332613765316233643463356538663661376238633964306531663261a0f3b4afff5da0f3b4afff5d041438633766306161316432c4fc81840c10546f6d6361743032286c6f63616c686f73745f6163636573735f6c6f6784013137322e32302e312e31202d202d2022474554202f62616e6b2f7472616e7366657220485454502f312e312220323030203132393420e280932072c3a9706f6e7365",
+      "schema_id": 7,
+      "decoded": {
+        "experiment_id": "8704edb991a5ef24",
+        "replay_run_id": "4f9c2a7e1b3d4c5e8f6a7b8c9d0e1f2a",
+        "event_time": 1614823202000,
+        "available_time": 1614823202000,
+        "kind": "log_service",
+        "fields": {
+          "log_id": "8c7f0aa1d2",
+          "timestamp": 1614823202,
+          "cmdb_id": "Tomcat02",
+          "log_name": "localhost_access_log",
+          "value": "172.20.1.1 - - \"GET /bank/transfer HTTP/1.1\" 200 1294 – réponse"
+        }
+      }
+    },
+    {
+      "name": "trace_span",
+      "value_hex": "00000000072038373034656462393931613565663234403466396332613765316233643463356538663661376238633964306531663261f082b5afff5de486b5afff5d06f082b5afff5d0849473031206632633162306537613964383463336220316132623363346435653666373038312039653864376336623561343933383237f403",
+      "schema_id": 7,
+      "decoded": {
+        "experiment_id": "8704edb991a5ef24",
+        "replay_run_id": "4f9c2a7e1b3d4c5e8f6a7b8c9d0e1f2a",
+        "event_time": 1614823203000,
+        "available_time": 1614823203250,
+        "kind": "trace_span",
+        "fields": {
+          "timestamp": 1614823203000,
+          "cmdb_id": "IG01",
+          "parent_id": "f2c1b0e7a9d84c3b",
+          "span_id": "1a2b3c4d5e6f7081",
+          "trace_id": "9e8d7c6b5a493827",
+          "duration": 250
+        }
+      }
+    },
+    {
+      "name": "replay_end",
+      "value_hex": "00000000072038373034656462393931613565663234403466396332613765316233643463356538663661376238633964306531663261c0a3d9afff5dc0a3d9afff5d0a02020202",
+      "schema_id": 7,
+      "decoded": {
+        "experiment_id": "8704edb991a5ef24",
+        "replay_run_id": "4f9c2a7e1b3d4c5e8f6a7b8c9d0e1f2a",
+        "event_time": 1614823500000,
+        "available_time": 1614823500000,
+        "kind": "replay_end",
+        "fields": {
+          "counts": {
+            "metric_app": 1,
+            "metric_container": 1,
+            "log_service": 1,
+            "trace_span": 1
+          }
+        }
+      }
+    }
+  ]
+}

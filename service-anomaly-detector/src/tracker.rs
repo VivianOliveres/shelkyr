@@ -1,0 +1,566 @@
+//! The replay protocol (the `replay` skill): which run is current, what it has received,
+//! whether it is done.
+//!
+//! The tracker is a pure function of the messages it is given, in their order: no clock, no
+//! I/O. The service's clock is the latest `available_time` of the current run.
+//!
+//! The topic holds one replay run at a time: the replayer's reset deletes its records, and a
+//! run's start message is the first one after it (`pipelines/src/replayer/broker.py`). Only
+//! the messages of the run whose start message was processed last count. Any other message
+//! is ignored and counted: one of another run (its start message did not decode, or it was
+//! read before any start) and one of the current run after its end marker. Neither happens in
+//! a correct replay, so the replayer's wait step fails a run whose `ignored` is not 0.
+
+use serde::Serialize;
+
+use crate::message::{Payload, ReplayEnd, ReplayMessage, ReplayStart, Signal, SignalCounts};
+
+/// The current replay run: the last start message processed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run {
+    pub experiment_id: String,
+    pub experiment_name: String,
+    pub replay_run_id: String,
+    pub window_start_ms: i64,
+    pub window_end_ms: i64,
+    pub counts: SignalCounts,
+    pub latest_available_time_ms: i64,
+    /// The counts of the end marker, once it has been processed.
+    pub expected: Option<SignalCounts>,
+}
+
+impl Run {
+    fn new(message: &ReplayMessage, start: &ReplayStart) -> Self {
+        Self {
+            experiment_id: message.experiment_id.clone(),
+            experiment_name: start.experiment_name.clone(),
+            replay_run_id: message.replay_run_id.clone(),
+            window_start_ms: start.window_start_ms,
+            window_end_ms: start.window_end_ms,
+            counts: SignalCounts::default(),
+            latest_available_time_ms: message.available_time_ms,
+            expected: None,
+        }
+    }
+
+    pub fn done(&self) -> bool {
+        self.expected.is_some()
+    }
+
+    fn see(&mut self, message: &ReplayMessage) {
+        // The stream never goes back in available time; the clock does not either.
+        self.latest_available_time_ms =
+            self.latest_available_time_ms.max(message.available_time_ms);
+    }
+}
+
+/// A signal whose received count differs from the end marker's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mismatch {
+    pub signal: Signal,
+    pub received: u64,
+    pub expected: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IgnoreReason {
+    /// Of another run than the current one, or before any start message.
+    OtherRun,
+    /// Of the current run, after its end marker: the protocol publishes nothing there.
+    AfterEnd,
+}
+
+/// What a start message replaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Started {
+    /// The run that was current and had not received its end marker.
+    pub superseded: Option<String>,
+    /// Counted since the previous start (or the process start), then reset.
+    pub decode_errors_before: u64,
+    pub ignored_before: u64,
+}
+
+/// What processing one message did, for the caller to log and act on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    Started(Started),
+    Counted {
+        signal: Signal,
+        /// Rows of the current run so far, every signal.
+        total: u64,
+    },
+    Ended {
+        mismatches: Vec<Mismatch>,
+    },
+    Ignored(IgnoreReason),
+}
+
+/// The state of the service under replay, in memory only.
+#[derive(Debug, Default)]
+pub struct Tracker {
+    run: Option<Run>,
+    /// Since the current run started, or since the process started before any run.
+    decode_errors: u64,
+    ignored: u64,
+}
+
+impl Tracker {
+    pub fn apply(&mut self, message: &ReplayMessage) -> Outcome {
+        match &message.payload {
+            Payload::Start(start) => self.start(message, start),
+            Payload::Row(row) => self.on_current_run(message, |run| {
+                run.counts.increment(row.signal());
+                Outcome::Counted {
+                    signal: row.signal(),
+                    total: run.counts.total(),
+                }
+            }),
+            Payload::End(end) => self.on_current_run(message, |run| Outcome::Ended {
+                mismatches: close(run, end),
+            }),
+        }
+    }
+
+    /// An undecodable message. Returns the count since the current run started.
+    pub fn record_decode_error(&mut self) -> u64 {
+        self.decode_errors += 1;
+        self.decode_errors
+    }
+
+    pub fn run(&self) -> Option<&Run> {
+        self.run.as_ref()
+    }
+
+    pub fn ignored(&self) -> u64 {
+        self.ignored
+    }
+
+    pub fn decode_errors(&self) -> u64 {
+        self.decode_errors
+    }
+
+    pub fn status(&self, build_version: &'static str) -> Status {
+        let run = self.run.as_ref();
+        Status {
+            build_version,
+            experiment_id: run.map(|run| run.experiment_id.clone()),
+            replay_run_id: run.map(|run| run.replay_run_id.clone()),
+            done: run.is_some_and(Run::done),
+            latest_available_time_ms: run.map(|run| run.latest_available_time_ms),
+            counts: run.map(|run| run.counts).unwrap_or_default(),
+            expected_counts: run.and_then(|run| run.expected),
+            counts_match: run.and_then(|run| run.expected.map(|expected| expected == run.counts)),
+            decode_errors: self.decode_errors,
+            ignored: self.ignored,
+        }
+    }
+
+    fn start(&mut self, message: &ReplayMessage, start: &ReplayStart) -> Outcome {
+        let superseded = self
+            .run
+            .take()
+            .filter(|run| !run.done())
+            .map(|run| run.replay_run_id);
+        let outcome = Outcome::Started(Started {
+            superseded,
+            decode_errors_before: std::mem::take(&mut self.decode_errors),
+            ignored_before: std::mem::take(&mut self.ignored),
+        });
+        self.run = Some(Run::new(message, start));
+        outcome
+    }
+
+    fn on_current_run(
+        &mut self,
+        message: &ReplayMessage,
+        process: impl FnOnce(&mut Run) -> Outcome,
+    ) -> Outcome {
+        let current = self
+            .run
+            .as_mut()
+            .filter(|run| run.replay_run_id == message.replay_run_id);
+        let reason = match current {
+            Some(run) if !run.done() => {
+                run.see(message);
+                return process(run);
+            }
+            Some(_) => IgnoreReason::AfterEnd,
+            None => IgnoreReason::OtherRun,
+        };
+        self.ignored += 1;
+        Outcome::Ignored(reason)
+    }
+}
+
+fn close(run: &mut Run, end: &ReplayEnd) -> Vec<Mismatch> {
+    run.expected = Some(end.counts);
+    Signal::ALL
+        .into_iter()
+        .map(|signal| Mismatch {
+            signal,
+            received: run.counts.get(signal),
+            expected: end.counts.get(signal),
+        })
+        .filter(|mismatch| mismatch.received != mismatch.expected)
+        .collect()
+}
+
+/// The body of `GET /status`: what the replayer's wait step reads.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Status {
+    /// Crate version and git commit: `0.1.0+<commit>[.dirty]`.
+    pub build_version: &'static str,
+    /// Null until the first start message.
+    pub experiment_id: Option<String>,
+    pub replay_run_id: Option<String>,
+    /// True once the end marker of this run and every message before it are processed.
+    pub done: bool,
+    /// The service's clock: epoch milliseconds, UTC.
+    pub latest_available_time_ms: Option<i64>,
+    pub counts: SignalCounts,
+    /// The end marker's counts: null until it is processed.
+    pub expected_counts: Option<SignalCounts>,
+    /// Null until the end marker; false is an error of the run.
+    pub counts_match: Option<bool>,
+    pub decode_errors: u64,
+    pub ignored: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::{MetricContainer, Row, TraceSpan};
+
+    const WINDOW_START: i64 = 1_614_823_200_000;
+    const WINDOW_END: i64 = WINDOW_START + 300_000;
+
+    fn envelope(run: &str, available_ms: i64, payload: Payload) -> ReplayMessage {
+        ReplayMessage {
+            experiment_id: "8704edb991a5ef24".into(),
+            replay_run_id: run.into(),
+            event_time_ms: available_ms,
+            available_time_ms: available_ms,
+            payload,
+        }
+    }
+
+    fn start(run: &str) -> ReplayMessage {
+        let start = ReplayStart {
+            experiment_name: "skeleton".into(),
+            experiment_config: r#"{"detector":{"algorithm":"skeleton"},"name":"skeleton"}"#.into(),
+            window_start_ms: WINDOW_START,
+            window_end_ms: WINDOW_END,
+        };
+        envelope(run, WINDOW_START, Payload::Start(start))
+    }
+
+    fn metric(run: &str, available_ms: i64) -> ReplayMessage {
+        let row = MetricContainer {
+            timestamp: available_ms / 1000,
+            cmdb_id: "Tomcat01".into(),
+            kpi_name: "OSLinux-CPU_CPU_CPUCpuUtil".into(),
+            value: 37.5,
+        };
+        envelope(run, available_ms, Payload::Row(Row::MetricContainer(row)))
+    }
+
+    fn span(run: &str, available_ms: i64) -> ReplayMessage {
+        let row = TraceSpan {
+            timestamp: available_ms,
+            cmdb_id: "IG01".into(),
+            parent_id: "f2c1b0e7a9d84c3b".into(),
+            span_id: "1a2b3c4d5e6f7081".into(),
+            trace_id: "9e8d7c6b5a493827".into(),
+            duration: 250,
+        };
+        envelope(run, available_ms, Payload::Row(Row::TraceSpan(row)))
+    }
+
+    fn end(run: &str, metric_container: u64, trace_span: u64) -> ReplayMessage {
+        let counts = SignalCounts {
+            metric_container,
+            trace_span,
+            ..SignalCounts::default()
+        };
+        envelope(run, WINDOW_END, Payload::End(ReplayEnd { counts }))
+    }
+
+    fn started() -> Outcome {
+        Outcome::Started(Started {
+            superseded: None,
+            decode_errors_before: 0,
+            ignored_before: 0,
+        })
+    }
+
+    #[test]
+    fn status_before_any_start_has_no_run() {
+        let status = Tracker::default().status("0.1.0+test");
+        assert_eq!(
+            status,
+            Status {
+                build_version: "0.1.0+test",
+                experiment_id: None,
+                replay_run_id: None,
+                done: false,
+                latest_available_time_ms: None,
+                counts: SignalCounts::default(),
+                expected_counts: None,
+                counts_match: None,
+                decode_errors: 0,
+                ignored: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn start_sets_the_ids_and_the_clock() {
+        let mut tracker = Tracker::default();
+        assert_eq!(tracker.apply(&start("run-a")), started());
+        let status = tracker.status("v");
+        assert_eq!(status.experiment_id.as_deref(), Some("8704edb991a5ef24"));
+        assert_eq!(status.replay_run_id.as_deref(), Some("run-a"));
+        assert_eq!(status.latest_available_time_ms, Some(WINDOW_START));
+        assert!(!status.done);
+        let run = tracker.run().unwrap();
+        assert_eq!(run.experiment_name, "skeleton");
+        assert_eq!(
+            (run.window_start_ms, run.window_end_ms),
+            (WINDOW_START, WINDOW_END)
+        );
+    }
+
+    #[test]
+    fn rows_are_counted_per_signal_and_move_the_clock() {
+        let mut tracker = Tracker::default();
+        tracker.apply(&start("run-a"));
+        let first = tracker.apply(&metric("run-a", WINDOW_START + 1_000));
+        assert_eq!(
+            first,
+            Outcome::Counted {
+                signal: Signal::MetricContainer,
+                total: 1
+            }
+        );
+        tracker.apply(&span("run-a", WINDOW_START + 2_000));
+        let last = tracker.apply(&span("run-a", WINDOW_START + 3_000));
+        assert_eq!(
+            last,
+            Outcome::Counted {
+                signal: Signal::TraceSpan,
+                total: 3
+            }
+        );
+        let status = tracker.status("v");
+        assert_eq!(status.counts.metric_container, 1);
+        assert_eq!(status.counts.trace_span, 2);
+        assert_eq!(status.latest_available_time_ms, Some(WINDOW_START + 3_000));
+        assert!(!status.done);
+    }
+
+    #[test]
+    fn clock_never_goes_back() {
+        let mut tracker = Tracker::default();
+        tracker.apply(&start("run-a"));
+        tracker.apply(&metric("run-a", WINDOW_START + 5_000));
+        tracker.apply(&metric("run-a", WINDOW_START + 4_000));
+        let status = tracker.status("v");
+        assert_eq!(status.latest_available_time_ms, Some(WINDOW_START + 5_000));
+    }
+
+    #[test]
+    fn end_with_matching_counts_closes_the_run() {
+        let mut tracker = Tracker::default();
+        tracker.apply(&start("run-a"));
+        tracker.apply(&metric("run-a", WINDOW_START + 1_000));
+        tracker.apply(&span("run-a", WINDOW_START + 2_000));
+        let outcome = tracker.apply(&end("run-a", 1, 1));
+        assert_eq!(outcome, Outcome::Ended { mismatches: vec![] });
+        let status = tracker.status("v");
+        assert!(status.done);
+        assert_eq!(status.counts_match, Some(true));
+        assert_eq!(status.expected_counts, Some(status.counts));
+        assert_eq!(status.latest_available_time_ms, Some(WINDOW_END));
+    }
+
+    #[test]
+    fn end_with_a_count_mismatch_is_done_and_reports_it() {
+        let mut tracker = Tracker::default();
+        tracker.apply(&start("run-a"));
+        tracker.apply(&span("run-a", WINDOW_START + 2_000));
+        let outcome = tracker.apply(&end("run-a", 0, 3));
+        assert_eq!(
+            outcome,
+            Outcome::Ended {
+                mismatches: vec![Mismatch {
+                    signal: Signal::TraceSpan,
+                    received: 1,
+                    expected: 3
+                }]
+            }
+        );
+        let status = tracker.status("v");
+        assert!(status.done);
+        assert_eq!(status.counts_match, Some(false));
+        assert_eq!(status.expected_counts.unwrap().trace_span, 3);
+        assert_eq!(status.counts.trace_span, 1);
+    }
+
+    #[test]
+    fn message_after_the_end_is_ignored_and_counted() {
+        let mut tracker = Tracker::default();
+        tracker.apply(&start("run-a"));
+        tracker.apply(&end("run-a", 0, 0));
+        let outcome = tracker.apply(&span("run-a", WINDOW_END));
+        assert_eq!(outcome, Outcome::Ignored(IgnoreReason::AfterEnd));
+        let second_end = tracker.apply(&end("run-a", 0, 1));
+        assert_eq!(second_end, Outcome::Ignored(IgnoreReason::AfterEnd));
+        let status = tracker.status("v");
+        assert_eq!(status.ignored, 2);
+        assert_eq!(status.counts.trace_span, 0);
+        assert_eq!(status.counts_match, Some(true));
+    }
+
+    #[test]
+    fn message_of_another_run_is_ignored_and_counted() {
+        let mut tracker = Tracker::default();
+        tracker.apply(&start("run-a"));
+        tracker.apply(&span("run-a", WINDOW_START + 1));
+        assert_eq!(
+            tracker.apply(&span("run-b", WINDOW_START)),
+            Outcome::Ignored(IgnoreReason::OtherRun)
+        );
+        assert_eq!(
+            tracker.apply(&end("run-b", 0, 1)),
+            Outcome::Ignored(IgnoreReason::OtherRun)
+        );
+        let status = tracker.status("v");
+        assert_eq!(status.ignored, 2);
+        assert_eq!(status.replay_run_id.as_deref(), Some("run-a"));
+        assert_eq!(status.counts.trace_span, 1);
+        assert!(!status.done, "the end marker of another run closes nothing");
+    }
+
+    #[test]
+    fn message_before_any_start_is_ignored_and_counted() {
+        let mut tracker = Tracker::default();
+        assert_eq!(
+            tracker.apply(&metric("run-a", WINDOW_START)),
+            Outcome::Ignored(IgnoreReason::OtherRun)
+        );
+        let status = tracker.status("v");
+        assert_eq!(status.ignored, 1);
+        assert_eq!(status.replay_run_id, None);
+    }
+
+    #[test]
+    fn start_after_ignored_messages_switches_to_the_new_run() {
+        let mut tracker = Tracker::default();
+        tracker.apply(&start("run-a"));
+        tracker.apply(&end("run-a", 0, 0));
+        tracker.apply(&metric("run-b", WINDOW_START));
+        tracker.apply(&start("run-b"));
+        tracker.apply(&metric("run-b", WINDOW_START));
+        assert_eq!(
+            tracker.apply(&end("run-b", 1, 0)),
+            Outcome::Ended { mismatches: vec![] }
+        );
+        let status = tracker.status("v");
+        assert_eq!(status.replay_run_id.as_deref(), Some("run-b"));
+        assert_eq!(status.counts.metric_container, 1);
+        assert_eq!(status.ignored, 0, "a start resets the problem counts");
+        assert!(status.done);
+    }
+
+    #[test]
+    fn second_start_supersedes_an_open_run_and_resets_the_state() {
+        let mut tracker = Tracker::default();
+        tracker.apply(&start("run-a"));
+        tracker.apply(&span("run-a", WINDOW_START + 1_000));
+        tracker.record_decode_error();
+        let outcome = tracker.apply(&start("run-b"));
+        assert_eq!(
+            outcome,
+            Outcome::Started(Started {
+                superseded: Some("run-a".into()),
+                decode_errors_before: 1,
+                ignored_before: 0,
+            })
+        );
+        let status = tracker.status("v");
+        assert_eq!(status.replay_run_id.as_deref(), Some("run-b"));
+        assert_eq!(status.counts, SignalCounts::default());
+        assert_eq!(status.decode_errors, 0);
+        assert_eq!(status.latest_available_time_ms, Some(WINDOW_START));
+    }
+
+    #[test]
+    fn start_after_a_closed_run_supersedes_nothing() {
+        let mut tracker = Tracker::default();
+        tracker.apply(&start("run-a"));
+        tracker.apply(&end("run-a", 0, 0));
+        tracker.apply(&span("run-a", WINDOW_END));
+        let outcome = tracker.apply(&start("run-b"));
+        assert_eq!(
+            outcome,
+            Outcome::Started(Started {
+                superseded: None,
+                decode_errors_before: 0,
+                ignored_before: 1,
+            })
+        );
+        assert_eq!(tracker.status("v").ignored, 0);
+    }
+
+    #[test]
+    fn ignored_and_decode_errors_are_read_back() {
+        let mut tracker = Tracker::default();
+        tracker.apply(&start("run-a"));
+        tracker.apply(&end("run-a", 0, 0));
+        tracker.apply(&span("run-a", WINDOW_END));
+        tracker.apply(&span("run-a", WINDOW_END));
+        tracker.record_decode_error();
+        tracker.record_decode_error();
+        tracker.record_decode_error();
+        assert_eq!((tracker.ignored(), tracker.decode_errors()), (2, 3));
+    }
+
+    #[test]
+    fn decode_errors_are_counted_in_the_status() {
+        let mut tracker = Tracker::default();
+        tracker.apply(&start("run-a"));
+        assert_eq!(tracker.record_decode_error(), 1);
+        assert_eq!(tracker.record_decode_error(), 2);
+        tracker.apply(&span("run-a", WINDOW_START));
+        let status = tracker.status("v");
+        assert_eq!(status.decode_errors, 2);
+        assert_eq!(status.counts.trace_span, 1);
+    }
+
+    #[test]
+    fn status_serialises_to_the_documented_shape() {
+        let mut tracker = Tracker::default();
+        tracker.apply(&start("run-a"));
+        tracker.apply(&span("run-a", WINDOW_START + 1));
+        tracker.apply(&end("run-a", 0, 1));
+        let json = serde_json::to_value(tracker.status("0.1.0+abc")).unwrap();
+        let counts = serde_json::json!({
+            "metric_app": 0, "metric_container": 0, "log_service": 0, "trace_span": 1
+        });
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "build_version": "0.1.0+abc",
+                "experiment_id": "8704edb991a5ef24",
+                "replay_run_id": "run-a",
+                "done": true,
+                "latest_available_time_ms": WINDOW_END,
+                "counts": counts,
+                "expected_counts": counts,
+                "counts_match": true,
+                "decode_errors": 0,
+                "ignored": 0,
+            })
+        );
+    }
+}
