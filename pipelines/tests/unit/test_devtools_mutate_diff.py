@@ -1,5 +1,6 @@
 import subprocess
 import sys
+from pathlib import Path
 
 from devtools import mutate_diff
 
@@ -241,8 +242,13 @@ class FakeCommands:
         for name, status in statuses.items():
             self.outputs[("mutmut", "show", name)] = (0, _shown(name, status, "return a - b"))
 
+        # Whether mutmut's copy existed when `mutmut run` started, once per run.
+        self.copy_at_run: list[bool] = []
+
     def run(self, args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
         code, stdout = self.outputs[tuple(args)]  # an unexpected command fails the test here
+        if args[:2] == ["mutmut", "run"]:
+            self.copy_at_run.append(Path("mutants").exists())
         return subprocess.CompletedProcess(args, code, stdout=stdout)
 
 
@@ -309,3 +315,55 @@ def test_main_when_mutmut_fails_exits_2(tmp_path, monkeypatch):
     commands = FakeCommands({}, mutmut_run_code=1)
 
     assert _run_main(tmp_path, monkeypatch, commands, crashing=set()) == 2
+
+
+def _write_previous_copy(tmp_path) -> None:
+    """mutmut's copy as a previous run left it: its stats, a verdict, an orphaned test."""
+    (tmp_path / "mutants" / "src" / "pkg").mkdir(parents=True)
+    (tmp_path / "mutants" / "tests").mkdir()
+    # mutmut 3.8 re-collects these only for test names it has never seen.
+    (tmp_path / "mutants" / "mutmut-stats.json").write_text(
+        '{"tests_by_mangled_function_name": {"pkg.calc.x_add": ["tests/test_old.py::test_add"]}}'
+    )
+    (tmp_path / "mutants" / "src" / "pkg" / "calc.py.meta").write_text("{}")
+    (tmp_path / "mutants" / "tests" / "test_deleted_since.py").write_text("")
+
+
+def test_main_runs_mutmut_without_the_copy_a_previous_run_left(tmp_path, monkeypatch):
+    # A test that starts calling a function is never run against its mutants otherwise.
+    _write_previous_copy(tmp_path)
+    commands = FakeCommands({"pkg.calc.x_add__mutmut_1": "killed"})
+
+    assert _run_main(tmp_path, monkeypatch, commands, crashing=set()) == 0
+
+    assert commands.copy_at_run == [False]
+    assert (tmp_path / "src" / "pkg" / "calc.py").read_text() == SOURCE
+
+
+def test_main_without_a_previous_copy_runs_mutmut(tmp_path, monkeypatch):
+    commands = FakeCommands({"pkg.calc.x_add__mutmut_1": "killed"})
+
+    assert _run_main(tmp_path, monkeypatch, commands, crashing=set()) == 0
+
+    assert commands.copy_at_run == [False]
+
+
+def test_remove_mutants_copy_keeps_a_mutants_directory_without_mutmut_stats(tmp_path, monkeypatch):
+    # Not known to be mutmut's: never deleted. Its stats being absent, mutmut collects them anew.
+    (tmp_path / "mutants").mkdir()
+    (tmp_path / "mutants" / "notes.txt").write_text("someone else's")
+    monkeypatch.chdir(tmp_path)
+
+    mutate_diff.remove_mutants_copy()
+
+    assert (tmp_path / "mutants" / "notes.txt").read_text() == "someone else's"
+
+
+def test_remove_mutants_copy_with_mutmut_stats_removes_the_whole_copy(tmp_path, monkeypatch):
+    _write_previous_copy(tmp_path)
+    (tmp_path / "kept.txt").write_text("")
+    monkeypatch.chdir(tmp_path)
+
+    mutate_diff.remove_mutants_copy()
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["kept.txt"]

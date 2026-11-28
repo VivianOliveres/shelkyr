@@ -10,6 +10,8 @@ code 255, which mutmut's table names "timeout"). It is killed: no test of that m
 pass. This wrapper re-checks each "timeout" by importing the module with the mutant active
 and counts it as "killed at import" when that import raises; see `crashes_at_import`.
 
+Every run starts without the copy a previous run left; see `remove_mutants_copy`.
+
 Run from the Python project directory:  python -m devtools.mutate_diff [<base-ref>]
 Exit code: 0 no survivor on a changed line, 1 at least one, 2 the run itself failed.
 """
@@ -17,6 +19,7 @@ Exit code: 0 no survivor on a changed line, 1 at least one, 2 the run itself fai
 import ast
 import os
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -24,6 +27,7 @@ from pathlib import Path
 
 SOURCE_ROOT = "src"
 MUTANTS_DIR = "mutants"  # mutmut's copy of the project, where it runs the tests
+STATS_FILE = "mutmut-stats.json"  # in MUTANTS_DIR: which tests reach which function
 # One module imports in well under a second, polars included; a mutant looping at import
 # runs into this bound and stays a timeout.
 IMPORT_TIMEOUT_S = 10.0
@@ -143,6 +147,27 @@ def crashes_at_import(name: str, module: str, timeout_s: float = IMPORT_TIMEOUT_
     return original is True and _imports(module, name, timeout_s) is False
 
 
+def remove_mutants_copy() -> None:
+    """Delete mutmut's copy so that the run rebuilds it, its stats included.
+
+    mutmut 3.8 keeps which tests reach which function in its stats file and collects them
+    again only for test names it has never seen (`collect_or_load_stats`): an existing test
+    that starts calling a function is never run against that function's mutants, which then
+    survive. The copy also keeps every file deleted from the tree since it was made. mutmut
+    has no option to recollect; deleting the directory is its documented way to a full run,
+    and rebuilding the mutants takes about a second. A `mutants/` without the stats file is
+    not known to be mutmut's and is kept: mutmut then collects its stats anew anyway.
+    """
+    if (Path(MUTANTS_DIR) / STATS_FILE).is_file():
+        shutil.rmtree(MUTANTS_DIR)
+
+
+def run_mutmut(patterns: list[str]) -> int:
+    """`mutmut run` of the mutants matching `patterns`, on a fresh copy; its exit code."""
+    remove_mutants_copy()
+    return subprocess.run(["mutmut", "run", *patterns]).returncode
+
+
 def mutant_line(name: str, function: Function) -> tuple[int, str]:
     shown = subprocess.run(["mutmut", "show", name], capture_output=True, text=True).stdout
     return locate_mutation(shown, function.first_line)
@@ -170,8 +195,7 @@ def main() -> int:
         return 0
     patterns = [function.mutmut_prefix + "__mutmut_*" for function in functions]
     print(f"mutate-diff (python): {len(functions)} changed function(s) since {base}")
-    run = subprocess.run(["mutmut", "run", *patterns])
-    if run.returncode != 0:
+    if run_mutmut(patterns) != 0:
         print("mutate-diff (python): mutmut failed (are the tests green before mutation?)")
         return 2
     results = results_for(functions)
