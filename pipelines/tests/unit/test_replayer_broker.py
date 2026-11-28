@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from confluent_kafka import OFFSET_END, KafkaError, KafkaException, TopicPartition
-from confluent_kafka.admin import OffsetSpec
+from confluent_kafka.admin import ConfigEntry, ConfigSource, OffsetSpec, ResourceType
 from replayer_bronze import RealClockForbidden, capture
 
 from replayer import broker
@@ -43,6 +43,22 @@ def bounded(timeout: float | None) -> None:
     assert isinstance(timeout, int | float) and timeout > 0, f"unbounded timeout {timeout!r}"
 
 
+# What Redpanda's describe_configs reported on 2026-11-28, abridged: every value a string, and
+# entries the replayer never sets (Redpanda's own included). A topic created without settings
+# gets the broker's defaults, a retention of 7 days among them.
+BROKER_DEFAULTS = {
+    "cleanup.policy": "delete",
+    "retention.ms": "604800000",
+    "retention.bytes": "-1",
+    "segment.bytes": "134217728",
+    "message.timestamp.type": "CreateTime",
+    "redpanda.remote.read": "false",
+    "retention.local.target.ms": "86400000",
+}
+# The replay topic as the replayer created it, as reported on the same day.
+REPLAY_TOPIC_REPORTED = BROKER_DEFAULTS | {"retention.ms": "-1"}
+
+
 def topic_metadata(partitions: int, leader: int = 1) -> SimpleNamespace:
     return SimpleNamespace(
         error=None, partitions={p: SimpleNamespace(leader=leader) for p in range(partitions)}
@@ -70,6 +86,8 @@ class FakeAdmin:
     unlisted_after_create: int = 0
     # Shared with other fakes, so a test can check the order of calls across clients.
     timeline: list[str] = field(default_factory=list)
+    # The topic's settings as describe_configs reports them.
+    settings: dict[str, str] = field(default_factory=lambda: dict(REPLAY_TOPIC_REPORTED))
 
     def _call(self, name: str) -> None:
         self.calls.append(name)
@@ -99,7 +117,26 @@ class FakeAdmin:
             return {t.topic: failed(KafkaError.TOPIC_ALREADY_EXISTS) for t in topics}
         self.created.extend(topics)
         self.exists = True
+        (topic,) = topics
+        self.settings = BROKER_DEFAULTS | topic.config
         return {t.topic: done() for t in topics}
+
+    def describe_configs(self, resources: list, request_timeout: float) -> dict:
+        bounded(request_timeout)
+        self._call("describe")
+        (resource,) = resources
+        assert (resource.restype, resource.name) == (ResourceType.TOPIC, TOPIC)
+        entries = {
+            name: ConfigEntry(name, value, source=ConfigSource.DYNAMIC_TOPIC_CONFIG)
+            for name, value in self.settings.items()
+        }
+        return {resource: done(entries)}
+
+    def alter_configs(self, resources: list, **_: object) -> dict:
+        raise AssertionError("the reset altered the topic's settings: that is the owner's call")
+
+    def incremental_alter_configs(self, resources: list, **_: object) -> dict:
+        raise AssertionError("the reset altered the topic's settings: that is the owner's call")
 
     def delete_records(
         self, partitions: list, request_timeout: float, operation_timeout: float
@@ -146,7 +183,7 @@ def test_reset_topic_with_messages_deletes_the_records_up_to_the_high_watermark(
 
     reset(admin)
 
-    assert admin.calls == ["latest", "delete_records", "earliest", "latest"]
+    assert admin.calls == ["describe", "latest", "delete_records", "earliest", "latest"]
     assert admin.deleted_before == [1_181_023]
     assert (admin.low, admin.high) == (1_181_023, 1_181_023)
     assert admin.created == []
@@ -177,7 +214,7 @@ def test_reset_topic_without_topic_creates_it_with_one_partition_and_the_setting
 
     assert reset(admin) == 0
 
-    assert admin.calls == ["create", "latest", "delete_records", "earliest", "latest"]
+    assert admin.calls == ["create", "describe", "latest", "delete_records", "earliest", "latest"]
     (created,) = admin.created
     assert (created.topic, created.num_partitions) == (TOPIC, 1)
     assert created.config == TOPIC_SETTINGS
@@ -192,7 +229,7 @@ def test_reset_topic_created_by_another_client_since_the_listing_uses_it():
 
     assert reset(admin) == 4
 
-    assert admin.calls == ["create", "latest", "delete_records", "earliest", "latest"]
+    assert admin.calls == ["create", "describe", "latest", "delete_records", "earliest", "latest"]
 
 
 def test_reset_topic_logs_the_offset_the_topic_is_emptied_to(monkeypatch):
@@ -219,7 +256,7 @@ def test_reset_topic_with_the_new_topic_not_yet_in_the_metadata_waits_for_it():
 
     reset(admin)
 
-    assert admin.calls == ["create", "latest", "delete_records", "earliest", "latest"]
+    assert admin.calls == ["create", "describe", "latest", "delete_records", "earliest", "latest"]
 
 
 def test_reset_topic_with_the_new_topic_never_in_the_metadata_fails_at_the_deadline():
@@ -275,6 +312,86 @@ def test_reset_topic_with_several_partitions_fails_before_deleting_anything():
 
     assert "delete_records" not in admin.calls
     assert admin.low == 0
+
+
+def test_reset_topic_with_the_settings_it_is_created_with_and_broker_entries_succeeds():
+    # The broker reports many settings the replayer never sets: only its own are compared.
+    admin = FakeAdmin(exists=True, high=7)
+    assert set(admin.settings) > set(TOPIC_SETTINGS)
+
+    assert reset(admin) == 7
+
+
+def test_reset_topic_created_by_hand_with_the_default_retention_fails_before_deleting_anything():
+    admin = FakeAdmin(exists=True, high=50, settings=dict(BROKER_DEFAULTS))
+
+    with pytest.raises(
+        TopicResetError,
+        match=r"^Topic shelkyr\.replay has retention\.ms=604800000 \(expected -1\),",
+    ):
+        reset(admin)
+
+    assert admin.calls == ["describe"]
+    assert admin.low == 0
+
+
+def test_reset_topic_with_several_settings_changed_names_each_and_only_those():
+    settings = REPLAY_TOPIC_REPORTED | {
+        "retention.bytes": "1073741824",
+        "cleanup.policy": "compact",
+    }
+    admin = FakeAdmin(exists=True, high=50, settings=settings)
+
+    with pytest.raises(TopicResetError) as raised:
+        reset(admin)
+
+    message = str(raised.value)
+    # In the order of TOPIC_SETTINGS.
+    assert (
+        "has retention.bytes=1073741824 (expected -1), cleanup.policy=compact (expected delete),"
+        in (message)
+    )
+    assert "retention.ms" not in message
+    assert "nothing was deleted" in message
+    assert "delete_records" not in admin.calls
+
+
+def test_reset_topic_with_a_setting_the_broker_does_not_report_fails_naming_it():
+    settings = {k: v for k, v in REPLAY_TOPIC_REPORTED.items() if k != "cleanup.policy"}
+    admin = FakeAdmin(exists=True, high=5, settings=settings)
+
+    with pytest.raises(
+        TopicResetError, match=r"cleanup\.policy=\(not reported\) \(expected delete\)"
+    ):
+        reset(admin)
+
+    assert "delete_records" not in admin.calls
+
+
+def test_reset_topic_with_a_failed_settings_description_raises_before_deleting_anything():
+    admin = FakeAdmin(exists=True, high=5)
+    admin.describe_configs = lambda resources, request_timeout: {  # type: ignore[method-assign]
+        resources[0]: failed(KafkaError.UNKNOWN_TOPIC_OR_PART)
+    }
+
+    with pytest.raises(KafkaException):
+        reset(admin)
+
+    assert "delete_records" not in admin.calls
+
+
+def test_reset_topic_created_without_the_settings_fails():
+    # The check runs on a topic the reset created too: the broker, or another client between
+    # the listing and the creation, may have left other settings.
+    admin = FakeAdmin(exists=False)
+    admin.create_topics = lambda topics, operation_timeout: (  # type: ignore[method-assign]
+        setattr(admin, "exists", True),
+        setattr(admin, "settings", dict(BROKER_DEFAULTS)),
+        {t.topic: done() for t in topics},
+    )[-1]
+
+    with pytest.raises(TopicResetError, match=r"retention\.ms=604800000 \(expected -1\)"):
+        reset(admin)
 
 
 def test_advertised_brokers_lists_host_and_port_of_each():

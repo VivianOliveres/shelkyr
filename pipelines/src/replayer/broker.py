@@ -1,8 +1,12 @@
 """The replay topic on the broker: its reset, its schema, and a producer that loses nothing.
 
-Reset: the records of the topic are deleted up to its high watermark, then the topic is
-checked empty (low watermark == high watermark) with one partition; a missing topic is
-created first. The topic itself is never deleted: a long-lived librdkafka consumer stalls
+Reset: a missing topic is created first, with `TOPIC_SETTINGS`. Then, before any deletion,
+the topic must have one partition and those settings, as the broker reports them: the
+topic is never recreated, so a setting changed by hand would otherwise stay (a retention
+that expires a run's messages while a service reads them). The reset never alters a
+setting; a mismatch stops it for the owner to fix. Then the records of the topic are
+deleted up to its high watermark, and the topic is checked empty (low watermark == high
+watermark). The topic itself is never deleted: a long-lived librdkafka consumer stalls
 silently on a topic deleted and created again (`.claude/decisions/architecture.md`,
 2026-11-28). So the topic keeps its id and its offsets keep growing across replays: a replay
 starts at the offset the reset returns, never at 0. Emptying its own topic
@@ -21,7 +25,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from confluent_kafka import KafkaError, KafkaException, Producer, TopicPartition
-from confluent_kafka.admin import NewTopic, OffsetSpec
+from confluent_kafka.admin import ConfigResource, NewTopic, OffsetSpec, ResourceType
 from confluent_kafka.schema_registry import Schema
 
 from replayer.contract import SUBJECT, TOPIC, schema_text
@@ -31,7 +35,9 @@ logger = get_logger(__name__)
 
 # A replay's messages carry 2021 available times but the broker stamps them at production;
 # retention is off anyway, so no message of a run disappears while a service reads it. The
-# next reset empties the topic.
+# next reset empties the topic. Created with these, and checked against them by every reset:
+# the values are written as describe_configs returns them (strings), since they are compared
+# exactly.
 TOPIC_SETTINGS = {"retention.ms": "-1", "retention.bytes": "-1", "cleanup.policy": "delete"}
 PRODUCER_SETTINGS: dict[str, Any] = {
     "enable.idempotence": True,
@@ -86,8 +92,9 @@ def reset_topic(
     monotonic: Callable[[], float] | None = None,
     sleep: Callable[[float], None] | None = None,
 ) -> int:
-    """Create the replay topic if missing, delete its records, check it empty with one
-    partition. Returns its high watermark: the offset of the next message published."""
+    """Create the replay topic if missing, check its partition count and its settings, delete
+    its records, check it empty. Returns its high watermark: the offset of the next message
+    published."""
     # The clock is looked up at the call, not at the definition: a test can replace it.
     monotonic = monotonic or time.monotonic
     deadline = _Deadline(monotonic() + timeout_s, monotonic, sleep or time.sleep)
@@ -100,6 +107,7 @@ def reset_topic(
             "Expected it once created"  # pragma: no mutate - error wording
         )
     _require_one_partition(metadata)
+    _require_settings(admin)
     partition = TopicPartition(TOPIC, 0)
     high = _offset(admin, partition, OffsetSpec.latest())
     deleted = admin.delete_records(
@@ -159,6 +167,25 @@ def _require_one_partition(metadata: Any) -> None:
         raise TopicResetError(
             f"Topic {TOPIC} has {len(metadata.partitions)} partitions, nothing was deleted. "
             "Expected 1: the stream's order is one partition's"  # pragma: no mutate - error wording
+        )
+
+
+def _require_settings(admin: Any) -> None:
+    """Checked before any deletion, on a topic the reset just created too (another client may
+    have created it first). Only the keys of TOPIC_SETTINGS are compared: the broker reports
+    every other setting as well, Redpanda's own included."""
+    resource = ConfigResource(ResourceType.TOPIC, TOPIC)
+    (described,) = admin.describe_configs([resource], request_timeout=ADMIN_TIMEOUT_S).values()
+    found = {name: entry.value for name, entry in described.result().items()}
+    differing = [
+        f"{name}={found.get(name, '(not reported)')} (expected {expected})"
+        for name, expected in TOPIC_SETTINGS.items()
+        if found.get(name) != expected
+    ]
+    if differing:
+        raise TopicResetError(
+            f"Topic {TOPIC} has {', '.join(differing)}, nothing was deleted. "
+            "Fix the topic by hand: the reset never alters it"  # pragma: no mutate - error wording
         )
 
 

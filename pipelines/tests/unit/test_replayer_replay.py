@@ -246,7 +246,8 @@ def test_run_replay_empties_the_topic_before_publishing_and_keeps_it(stack, mlfl
     run_replay(replay_request(), stack)
 
     timeline = stack.producer.timeline
-    assert timeline[:5] == [
+    assert timeline[:6] == [
+        "admin.describe",
         "admin.latest",
         "admin.delete_records",
         "admin.earliest",

@@ -54,10 +54,15 @@ A result is compared across experiments and aggregated over the replay runs of o
    Shelkyr's range, the database URL as libpq reads it (every host, hostaddr and port; no
    service), the brokers the cluster advertises, and no variable that redirects a
    connection (`config.REDIRECTING_VARIABLES`: libpq's `PG*`, the HTTP proxies). A message
-   names a variable, never a value of the database URL. Then empty the replay topic by
-   deleting its records up to its high watermark (DeleteRecords), and check it empty (low
-   watermark equal to high watermark) with one partition. A missing topic is created first,
-   with one partition and no retention limit. The topic is never deleted: a long-lived
+   names a variable, never a value of the database URL. A missing topic is created first,
+   with one partition and `broker.TOPIC_SETTINGS` (no retention limit). Before any
+   deletion, the topic must have one partition and, as the broker reports them
+   (`describe_configs`), the values of `TOPIC_SETTINGS`: a setting changed by hand would
+   otherwise stay, since the topic is never recreated. The reset never alters a setting;
+   a mismatch stops the replay with nothing deleted, its error naming each setting, the
+   value found and the one expected, and fixing the topic is a hand-back. Then empty the
+   replay topic by deleting its records up to its high watermark (DeleteRecords), and check
+   it empty (low watermark equal to high watermark). The topic is never deleted: a long-lived
    librdkafka consumer stalls silently on a topic deleted and created again
    (`.claude/decisions/architecture.md`, 2026-11-28). So the topic id is stable and offsets
    grow across replays: a replay starts at the offset the reset returns (MLflow param
