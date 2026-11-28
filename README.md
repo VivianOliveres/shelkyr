@@ -154,6 +154,8 @@ Shipped as examples, to be replaced when the first real code arrives:
 - The write path of `S3Client` ran against the live object store for the bronze build; its
   backup-and-rollback path is tested on a local directory only.
 - The Rust side is one skeleton crate, `service-anomaly-detector`: it follows a replay and
-  detects nothing. The mutation run leaves its broker wiring (`main.rs`, the I/O of
-  `consumer.rs`) not killed: a unit test uses no broker, so that code is covered by the
-  end-to-end test only.
+  detects nothing. The mutation run leaves its broker wiring not killed (`run` and `serve`
+  in `main.rs`; the consumer thread's body `consume` and the `/ready` probe
+  `broker_answers` in `consumer.rs`): a unit test uses no broker, so that code is covered
+  by the end-to-end test only. The decisions inside it (the broker check, the client
+  settings, the wait for the topic, the pause after a broker error) are unit-tested.

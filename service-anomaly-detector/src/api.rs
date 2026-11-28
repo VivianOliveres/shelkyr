@@ -13,7 +13,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::json;
-use tokio::task::AbortHandle;
+use std::future::Future;
+use std::time::Duration;
+use tokio::sync::watch;
+
+use crate::consumer::Liveness;
 
 use crate::tracker::Tracker;
 
@@ -28,8 +32,8 @@ pub struct AppState {
     pub tracker: Arc<Mutex<Tracker>>,
     pub build_version: &'static str,
     pub broker_probe: BrokerProbe,
-    /// The consumer task: once it has ended, nothing more is read.
-    pub consumer: AbortHandle,
+    /// The consumer thread: once it has ended, nothing more is read.
+    pub consumer: Liveness,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -58,7 +62,7 @@ async fn health() -> Response {
 /// The consumer task is running and the broker answers a metadata request. A replay asks
 /// this before its reset: a service whose consumer has ended would never report it done.
 async fn ready(State(state): State<AppState>) -> Response {
-    if state.consumer.is_finished() {
+    if !state.consumer.is_running() {
         return unavailable("stopped", "not checked");
     }
     let probe = state.broker_probe.clone();
@@ -72,6 +76,25 @@ async fn ready(State(state): State<AppState>) -> Response {
             tracing::error!(%error, "the broker probe did not complete");
             unavailable("running", "unknown")
         }
+    }
+}
+
+/// `serving` until it ends, or `grace` after `stopped` turns true, whichever comes first;
+/// None when the grace ran out. A graceful shutdown waits for every open connection, and a
+/// client that opened one and never sent its request would hold the process forever.
+pub async fn bounded<F: Future>(
+    serving: F,
+    mut stopped: watch::Receiver<bool>,
+    grace: Duration,
+) -> Option<F::Output> {
+    let grace_over = async move {
+        // A dropped sender also means stopped.
+        let _ = stopped.wait_for(|stopped| *stopped).await;
+        tokio::time::sleep(grace).await;
+    };
+    tokio::select! {
+        served = serving => Some(served),
+        () = grace_over => None,
     }
 }
 
@@ -89,7 +112,7 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    fn state_with(broker_answers: bool, consumer: AbortHandle) -> AppState {
+    fn state_with(broker_answers: bool, consumer: Liveness) -> AppState {
         AppState {
             tracker: Arc::new(Mutex::new(Tracker::default())),
             build_version: "0.1.0+test",
@@ -98,9 +121,11 @@ mod tests {
         }
     }
 
-    /// A consumer task that runs until the test ends.
-    fn running() -> AbortHandle {
-        tokio::spawn(std::future::pending::<()>()).abort_handle()
+    /// A consumer thread that runs until the test ends.
+    fn running() -> Liveness {
+        let liveness = Liveness::default();
+        std::mem::forget(liveness.start());
+        liveness
     }
 
     fn state(broker_answers: bool) -> AppState {
@@ -145,13 +170,15 @@ mod tests {
                 window_end_ms: 1_614_823_500_000,
             }),
         };
-        state.tracker.lock().unwrap().apply(&start);
+        state.tracker.lock().unwrap().apply(1_661_054, &start);
         let (code, body) = call(state, Method::GET, "/status").await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(body["experiment_id"], "8704edb991a5ef24");
         assert_eq!(body["replay_run_id"], "4f9c2a7e1b3d4c5e8f6a7b8c9d0e1f2a");
         assert_eq!(body["latest_available_time_ms"], 1_614_823_200_000_i64);
         assert_eq!(body["done"], false);
+        assert_eq!(body["start_offset"], 1_661_054);
+        assert_eq!(body["schema_sha256"].as_str().map(str::len), Some(64));
     }
 
     #[tokio::test]
@@ -172,11 +199,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ready_is_false_once_the_consumer_task_has_ended() {
-        let ended = tokio::spawn(std::future::ready(()));
-        let consumer = ended.abort_handle();
-        ended.await.unwrap();
-        let (code, body) = call(state_with(true, consumer), Method::GET, "/ready").await;
+    async fn ready_is_false_once_the_consumer_thread_has_ended() {
+        let liveness = Liveness::default();
+        drop(liveness.start());
+        let (code, body) = call(state_with(true, liveness), Method::GET, "/ready").await;
         assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["consumer"], "stopped");
     }
@@ -186,6 +212,45 @@ mod tests {
         let (code, body) = call(state(true), Method::GET, "/ready").await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(body["consumer"], "running");
+    }
+
+    async fn served_after(delay: Duration) -> &'static str {
+        tokio::time::sleep(delay).await;
+        "served"
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_gives_up_a_grace_after_the_stop() {
+        let (stop, stopped) = watch::channel(false);
+        stop.send(true).unwrap();
+        let started = tokio::time::Instant::now();
+        let ended = bounded(
+            std::future::pending::<()>(),
+            stopped,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(ended, None);
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_returns_what_serving_returns() {
+        let (_stop, stopped) = watch::channel(false);
+        let ended = bounded(std::future::ready(7), stopped, Duration::from_secs(5)).await;
+        assert_eq!(ended, Some(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_waits_for_serving_while_not_stopped() {
+        let (_stop, stopped) = watch::channel(false);
+        let ended = bounded(
+            served_after(Duration::from_secs(60)),
+            stopped,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(ended, Some("served"));
     }
 
     #[tokio::test]

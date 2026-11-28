@@ -1,5 +1,5 @@
 //! The consumer of the replay topic: partition 0, read in order by one client for the life
-//! of the service.
+//! of the service, on a thread of its own.
 //!
 //! What it relies on (`.claude/decisions/architecture.md`, 2026-11-28, and
 //! `pipelines/src/replayer/broker.py`): the replayer never deletes the topic, its reset
@@ -17,25 +17,31 @@
 //! - The wait for the topic before it is assigned: on a fresh stack the topic exists only
 //!   once the first reset creates it, and the replayer asks `/ready` before that reset. An
 //!   explicit wait does not depend on how soon librdkafka notices a topic that appears.
+//! - A pause after a broker error: a client that fails on every poll cannot spin.
 //! - Not handled: the topic deleted by hand while the service runs. librdkafka then stops
 //!   fetching without an error (the reason for the decision above): restart the service.
 //!
-//! The wall clock is read here for the poll interval of that wait and for a run's
+//! A thread, not an async task: decoding and tracking every message is CPU work, and the
+//! blocking poll keeps it off the runtime that serves the API.
+//!
+//! The wall clock is read here for poll timeouts and pauses (I/O timeouts) and for a run's
 //! throughput (a log of the service itself); the tracker, which holds the logic, never sees
 //! it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, SecondsFormat};
-use rdkafka::consumer::{BaseConsumer, Consumer, StreamConsumer};
-use rdkafka::error::KafkaResult;
+use rdkafka::consumer::{BaseConsumer, Consumer};
+use rdkafka::error::{KafkaError, KafkaResult};
 use rdkafka::message::Message;
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
-use crate::config::Config;
+use crate::config::{Config, advertised_problem};
 use crate::message::{DecodeError, Decoder, Payload, ReplayMessage};
 use crate::tracker::{IgnoreReason, Mismatch, Outcome, Started, Tracker};
 
@@ -53,25 +59,28 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often the topic is looked for while it does not exist.
 const TOPIC_POLL: Duration = Duration::from_secs(1);
+/// The longest one poll waits for a message: it bounds how late a stop is seen.
+const POLL_TIMEOUT: Duration = Duration::from_millis(100);
+/// After a broker error, before the next poll.
+const ERROR_PAUSE: Duration = Duration::from_millis(500);
+/// A pause checks the stop this often.
+const PAUSE_SLICE: Duration = Duration::from_millis(50);
 
-fn client_config(config: &Config) -> ClientConfig {
+/// The settings of every client: a consumer must never create the topic, the replayer creates
+/// it with its own settings.
+fn metadata_config(config: &Config) -> ClientConfig {
     let mut client = ClientConfig::new();
     client
         .set("bootstrap.servers", &config.bootstrap_servers)
         .set("client.id", "service-anomaly-detector")
-        // The replayer creates the topic with its settings: a consumer must never create it.
         .set("allow.auto.create.topics", "false");
     client
 }
 
-/// A client for metadata only (the start-up check, the wait for the topic, `/ready`).
-pub fn metadata_client(config: &Config) -> KafkaResult<BaseConsumer> {
-    client_config(config).create()
-}
-
-/// The consumer of the replay topic, assigned at its beginning.
-fn consumer(config: &Config) -> KafkaResult<StreamConsumer> {
-    let consumer: StreamConsumer = client_config(config)
+/// The settings of the consumer of the replay topic (the module comment says why each).
+fn consumer_config(config: &Config) -> ClientConfig {
+    let mut client = metadata_config(config);
+    client
         .set("group.id", GROUP_ID)
         .set("enable.auto.commit", "false")
         .set("enable.auto.offset.store", "false")
@@ -79,8 +88,18 @@ fn consumer(config: &Config) -> KafkaResult<StreamConsumer> {
         .set("enable.partition.eof", "false")
         // A full local queue (100,000 messages, at most 64 MiB) postpones the next fetch by
         // this much; the default 1 s capped a catch-up at about 150,000 messages a second.
-        .set("fetch.queue.backoff.ms", "10")
-        .create()?;
+        .set("fetch.queue.backoff.ms", "10");
+    client
+}
+
+/// A client for metadata only (the start-up check, the wait for the topic, `/ready`).
+pub fn metadata_client(config: &Config) -> KafkaResult<BaseConsumer> {
+    metadata_config(config).create()
+}
+
+/// The consumer of the replay topic, assigned at its beginning.
+fn assigned_consumer(config: &Config) -> KafkaResult<BaseConsumer> {
+    let consumer: BaseConsumer = consumer_config(config).create()?;
     let mut assignment = TopicPartitionList::new();
     assignment.add_partition_offset(TOPIC, PARTITION, Offset::Beginning)?;
     consumer.assign(&assignment)?;
@@ -95,6 +114,26 @@ pub fn advertised_brokers(client: &BaseConsumer) -> KafkaResult<Vec<(String, i64
         .iter()
         .map(|broker| (broker.host().to_owned(), i64::from(broker.port())))
         .collect())
+}
+
+/// Why the service refuses to start on the cluster it reached.
+#[derive(Debug, thiserror::Error)]
+pub enum BrokerCheckError {
+    #[error("cannot read the cluster metadata: {0}")]
+    Metadata(#[from] KafkaError),
+    #[error("refusing to start, foreign broker: {0}")]
+    Foreign(String),
+}
+
+/// The consumer fetches from the brokers the cluster advertises, not from the bootstrap list:
+/// each must be Shelkyr's too, as the replayer checks. `fetched` is `advertised_brokers`.
+pub fn require_shelkyr_brokers(
+    fetched: KafkaResult<Vec<(String, i64)>>,
+) -> Result<(), BrokerCheckError> {
+    match advertised_problem(&fetched?) {
+        Some(problem) => Err(BrokerCheckError::Foreign(problem)),
+        None => Ok(()),
+    }
 }
 
 /// Blocking: the probe of `/ready`.
@@ -119,65 +158,129 @@ fn is_the_topic(name: &str, has_error: bool, partitions: usize) -> bool {
     name == TOPIC && !has_error && partitions > 0
 }
 
-/// Waits for the topic, then consumes it until `stopped` turns true; the message in hand is
-/// finished first. Returns when stopped, or when the consumer cannot be created (logged;
-/// `/ready` then answers not ready).
-pub async fn consume(
+/// Whether the consumer thread runs: false once it has returned or panicked.
+#[derive(Clone, Debug, Default)]
+pub struct Liveness(Arc<AtomicBool>);
+
+/// Held by the consumer thread; marks it stopped when dropped, an unwinding panic included.
+pub struct Running(Arc<AtomicBool>);
+
+impl Liveness {
+    pub fn is_running(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn start(&self) -> Running {
+        self.0.store(true, Ordering::SeqCst);
+        Running(Arc::clone(&self.0))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Starts the consumer thread: it waits for the topic, then reads it until `stopped` turns
+/// true, finishing the message in hand. It also ends, logged, when the consumer cannot be
+/// created; `/ready` then answers not ready.
+pub fn spawn(
     config: Config,
     metadata: Arc<BaseConsumer>,
+    reader: Reader,
+    stopped: watch::Receiver<bool>,
+) -> std::io::Result<(JoinHandle<()>, Liveness)> {
+    let liveness = Liveness::default();
+    // Running from now: /ready must not answer "stopped" before the thread is scheduled.
+    let running = liveness.start();
+    let thread = std::thread::Builder::new()
+        .name("consumer".into())
+        .spawn(move || {
+            let _running = running;
+            consume(&config, &metadata, reader, &stopped);
+        })?;
+    Ok((thread, liveness))
+}
+
+fn consume(
+    config: &Config,
+    metadata: &BaseConsumer,
     mut reader: Reader,
-    mut stopped: watch::Receiver<bool>,
+    stopped: &watch::Receiver<bool>,
 ) {
-    if !wait_for_topic(&metadata, &mut stopped).await {
-        return;
-    }
-    let consumer = match consumer(&config) {
-        Ok(consumer) => consumer,
-        Err(error) => {
-            error!(%error, "cannot create the consumer: nothing will be read");
-            return;
+    let is_stopped = || *stopped.borrow();
+    if wait_for_topic(|| topic_exists(metadata), &is_stopped, TOPIC_POLL) {
+        match assigned_consumer(config) {
+            Ok(consumer) => drain(
+                || consumer.poll(POLL_TIMEOUT),
+                &mut reader,
+                &is_stopped,
+                ERROR_PAUSE,
+            ),
+            Err(error) => error!(%error, "cannot create the consumer: nothing will be read"),
         }
-    };
-    loop {
-        let received = tokio::select! {
-            biased;
-            _ = stopped.wait_for(|stopped| *stopped) => break,
-            received = consumer.recv() => received,
-        };
-        match received {
-            Ok(message) => reader.handle(&message),
-            // Transient (a broker restarts): librdkafka retries by itself.
-            Err(error) => warn!(%error, "broker client error"),
-        }
-    }
-    // Closing a client blocks until its threads stop.
-    if let Err(error) = tokio::task::spawn_blocking(move || drop(consumer)).await {
-        error!(%error, "closing the consumer did not complete");
     }
     info!("consumer stopped");
 }
 
-/// True once the topic exists; false when stopped first.
-async fn wait_for_topic(metadata: &Arc<BaseConsumer>, stopped: &mut watch::Receiver<bool>) -> bool {
+/// Hands every polled message to the reader until stopped. After a broker error (transient:
+/// librdkafka retries by itself) it pauses, so a client failing on every poll cannot spin.
+fn drain<M: Message>(
+    mut poll: impl FnMut() -> Option<KafkaResult<M>>,
+    reader: &mut Reader,
+    stopped: &dyn Fn() -> bool,
+    error_pause: Duration,
+) {
+    while !stopped() {
+        match poll() {
+            None => {}
+            Some(Ok(message)) => reader.handle(&message),
+            Some(Err(error)) => {
+                warn!(%error, "broker client error: pausing before the next poll");
+                pause(error_pause, stopped);
+            }
+        }
+    }
+}
+
+/// Sleeps `duration`, or less once stopped. Returns true when stopped.
+fn pause(duration: Duration, stopped: &dyn Fn() -> bool) -> bool {
+    let until = Instant::now() + duration;
+    loop {
+        if stopped() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= until {
+            return false;
+        }
+        std::thread::sleep((until - now).min(PAUSE_SLICE));
+    }
+}
+
+/// True once `exists` says the topic exists, asked every `every`; false when stopped first.
+fn wait_for_topic(
+    exists: impl Fn() -> KafkaResult<bool>,
+    stopped: &dyn Fn() -> bool,
+    every: Duration,
+) -> bool {
     let mut announced = false;
     loop {
-        let client = Arc::clone(metadata);
-        match tokio::task::spawn_blocking(move || topic_exists(&client)).await {
-            Ok(Ok(true)) => return true,
-            Ok(Ok(false)) if !announced => {
+        match exists() {
+            Ok(true) => return true,
+            Ok(false) if !announced => {
                 info!(
                     topic = TOPIC,
                     "waiting for the topic: the first replay's reset creates it"
                 );
                 announced = true;
             }
-            Ok(Ok(false)) => {}
-            Ok(Err(error)) => warn!(%error, "cannot read the cluster metadata: retrying"),
-            Err(error) => warn!(%error, "the metadata request did not complete: retrying"),
+            Ok(false) => {}
+            Err(error) => warn!(%error, "cannot read the cluster metadata: retrying"),
         }
-        tokio::select! {
-            _ = stopped.wait_for(|stopped| *stopped) => return false,
-            () = tokio::time::sleep(TOPIC_POLL) => {}
+        if pause(every, stopped) {
+            return false;
         }
     }
 }
@@ -217,7 +320,7 @@ impl Reader {
     /// `at` is (offset, schema id).
     fn process(&mut self, message: &ReplayMessage, at: (i64, u32)) {
         log_message(message, at.0);
-        let outcome = lock(&self.tracker).apply(message);
+        let outcome = lock(&self.tracker).apply(at.0, message);
         match &outcome {
             Outcome::Started(started) => {
                 self.run_started = Some(Instant::now());
@@ -701,6 +804,201 @@ mod tests {
         assert!(!is_the_topic(TOPIC, true, 1), "an error");
         assert!(!is_the_topic(TOPIC, false, 0), "no partition");
         assert!(!is_the_topic("shelkyr.other", false, 1), "another topic");
+    }
+
+    fn test_config() -> Config {
+        Config {
+            bootstrap_servers: "127.0.0.1:29092".into(),
+            listen_port: 28090,
+            log_filter: "info".into(),
+        }
+    }
+
+    #[test]
+    fn every_client_is_forbidden_to_create_the_topic() {
+        for client in [
+            metadata_config(&test_config()),
+            consumer_config(&test_config()),
+        ] {
+            assert_eq!(client.get("allow.auto.create.topics"), Some("false"));
+            assert_eq!(client.get("bootstrap.servers"), Some("127.0.0.1:29092"));
+        }
+    }
+
+    #[test]
+    fn consumer_commits_nothing_and_restarts_at_the_earliest_offset() {
+        let client = consumer_config(&test_config());
+        let expected = [
+            ("group.id", GROUP_ID),
+            ("enable.auto.commit", "false"),
+            ("enable.auto.offset.store", "false"),
+            ("auto.offset.reset", "earliest"),
+            ("enable.partition.eof", "false"),
+            ("fetch.queue.backoff.ms", "10"),
+        ];
+        for (key, value) in expected {
+            assert_eq!(client.get(key), Some(value), "{key}");
+        }
+    }
+
+    #[test]
+    fn shelkyr_s_advertised_brokers_pass() {
+        let ours = Ok(vec![("localhost".to_owned(), 29092)]);
+        assert!(require_shelkyr_brokers(ours).is_ok());
+    }
+
+    #[test]
+    fn a_foreign_advertised_broker_refuses_the_start() {
+        let foreign = Ok(vec![
+            ("localhost".to_owned(), 29092),
+            ("redpanda".to_owned(), 9092),
+        ]);
+        let error = require_shelkyr_brokers(foreign).unwrap_err();
+        assert!(error.to_string().contains("redpanda:9092"), "{error}");
+    }
+
+    #[test]
+    fn no_advertised_broker_or_no_metadata_refuses_the_start() {
+        assert!(require_shelkyr_brokers(Ok(vec![])).is_err());
+        let failed = Err(KafkaError::MetadataFetch(
+            rdkafka::types::RDKafkaErrorCode::BrokerTransportFailure,
+        ));
+        let error = require_shelkyr_brokers(failed).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot read the cluster metadata"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn handle_hands_the_message_s_offset_to_the_tracker() {
+        let harness = Harness::new();
+        let mut reader = harness.reader();
+        reader.handle(&owned(&harness.values[START], 1_661_054));
+        let status = harness.tracker.lock().unwrap().status("v");
+        assert_eq!(status.start_offset, Some(1_661_054));
+    }
+
+    #[test]
+    fn drain_hands_every_message_to_the_reader_until_stopped() {
+        let harness = Harness::new();
+        let mut reader = harness.reader();
+        let mut queue: std::collections::VecDeque<KafkaResult<OwnedMessage>> =
+            [START, TRACE_SPAN, END]
+                .iter()
+                .zip(0_i64..)
+                .map(|(kind, offset)| Ok(owned(&harness.values[*kind], offset)))
+                .collect();
+        let polled = std::cell::Cell::new(0);
+        let stopped = || polled.get() >= 4;
+        let poll = || {
+            polled.set(polled.get() + 1);
+            queue.pop_front()
+        };
+        drain(poll, &mut reader, &stopped, Duration::ZERO);
+        let status = harness.tracker.lock().unwrap().status("v");
+        assert!(status.done);
+        assert_eq!(status.counts.trace_span, 1);
+    }
+
+    #[test]
+    fn drain_pauses_after_a_broker_error() {
+        let harness = Harness::new();
+        let mut reader = harness.reader();
+        let until = Instant::now() + Duration::from_millis(300);
+        let stopped = || Instant::now() >= until;
+        let polled = std::cell::Cell::new(0_u32);
+        let poll = || -> Option<KafkaResult<OwnedMessage>> {
+            polled.set(polled.get() + 1);
+            Some(Err(KafkaError::NoMessageReceived))
+        };
+        drain(poll, &mut reader, &stopped, Duration::from_millis(100));
+        assert!(
+            polled.get() <= 4,
+            "{} polls in 300 ms with a 100 ms pause",
+            polled.get()
+        );
+    }
+
+    #[test]
+    fn pause_returns_at_once_when_stopped() {
+        let started = Instant::now();
+        assert!(pause(Duration::from_secs(60), &|| true));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn pause_sleeps_its_duration_when_not_stopped() {
+        let started = Instant::now();
+        assert!(!pause(Duration::from_millis(120), &|| false));
+        assert!(started.elapsed() >= Duration::from_millis(120));
+    }
+
+    #[test]
+    fn wait_for_topic_returns_once_it_exists_and_says_it_waits_once() {
+        let asked = std::cell::Cell::new(0);
+        let exists = || {
+            asked.set(asked.get() + 1);
+            Ok(asked.get() >= 3)
+        };
+        let mut found = false;
+        let logs = captured(Level::INFO, || {
+            found = wait_for_topic(exists, &|| false, Duration::from_millis(1));
+        });
+        assert!(found);
+        assert_eq!(asked.get(), 3);
+        let waiting = "waiting for the topic: the first replay's reset creates it";
+        assert_eq!(lines(&logs, waiting).len(), 1);
+    }
+
+    #[test]
+    fn wait_for_topic_retries_after_a_metadata_error() {
+        let asked = std::cell::Cell::new(0);
+        let exists = || {
+            asked.set(asked.get() + 1);
+            match asked.get() {
+                1 => Err(KafkaError::NoMessageReceived),
+                _ => Ok(true),
+            }
+        };
+        assert!(wait_for_topic(exists, &|| false, Duration::from_millis(1)));
+        assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn wait_for_topic_gives_up_when_stopped() {
+        let asked = std::cell::Cell::new(0);
+        // A wait that missed the stop would ask forever: fail instead of hanging.
+        let exists = || {
+            asked.set(asked.get() + 1);
+            assert!(asked.get() < 1000, "the stop was not seen");
+            Ok(false)
+        };
+        assert!(!wait_for_topic(exists, &|| true, Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn liveness_follows_the_running_guard() {
+        let liveness = Liveness::default();
+        assert!(!liveness.is_running());
+        let running = liveness.start();
+        assert!(liveness.is_running());
+        drop(running);
+        assert!(!liveness.is_running());
+    }
+
+    #[test]
+    fn liveness_is_false_after_a_panic_in_the_thread() {
+        let liveness = Liveness::default();
+        let running = liveness.start();
+        let thread = std::thread::spawn(move || {
+            let _running = running;
+            panic!("the consumer thread fails");
+        });
+        assert!(thread.join().is_err());
+        assert!(!liveness.is_running());
     }
 
     #[test]

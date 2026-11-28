@@ -9,10 +9,17 @@ use apache_avro::Schema;
 use apache_avro::reader::datum::GenericDatumReader;
 use apache_avro::types::Value;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
 
 /// Path of the schema from the repository root, for messages.
 pub const SCHEMA_PATH: &str = "pipelines/src/replayer/replay_message.avsc";
 pub const SCHEMA_TEXT: &str = include_str!("../../pipelines/src/replayer/replay_message.avsc");
+/// The SHA-256 of the schema compiled in: of the file's raw bytes, as lowercase hex. The
+/// replayer hashes the same file and refuses a run whose service reports another hash: a
+/// service built from another schema would misread the bytes without an error.
+pub static SCHEMA_SHA256: LazyLock<String> =
+    LazyLock::new(|| format!("{:x}", Sha256::digest(SCHEMA_TEXT.as_bytes())));
 const MAGIC_BYTE: u8 = 0;
 const HEADER_LEN: usize = 5;
 

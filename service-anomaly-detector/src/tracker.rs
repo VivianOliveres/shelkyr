@@ -13,7 +13,9 @@
 
 use serde::Serialize;
 
-use crate::message::{Payload, ReplayEnd, ReplayMessage, ReplayStart, Signal, SignalCounts};
+use crate::message::{
+    Payload, ReplayEnd, ReplayMessage, ReplayStart, SCHEMA_SHA256, Signal, SignalCounts,
+};
 
 /// The current replay run: the last start message processed.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,6 +23,8 @@ pub struct Run {
     pub experiment_id: String,
     pub experiment_name: String,
     pub replay_run_id: String,
+    /// The offset of its start message on the replay topic.
+    pub start_offset: i64,
     pub window_start_ms: i64,
     pub window_end_ms: i64,
     pub counts: SignalCounts,
@@ -30,11 +34,12 @@ pub struct Run {
 }
 
 impl Run {
-    fn new(message: &ReplayMessage, start: &ReplayStart) -> Self {
+    fn new(offset: i64, message: &ReplayMessage, start: &ReplayStart) -> Self {
         Self {
             experiment_id: message.experiment_id.clone(),
             experiment_name: start.experiment_name.clone(),
             replay_run_id: message.replay_run_id.clone(),
+            start_offset: offset,
             window_start_ms: start.window_start_ms,
             window_end_ms: start.window_end_ms,
             counts: SignalCounts::default(),
@@ -105,9 +110,10 @@ pub struct Tracker {
 }
 
 impl Tracker {
-    pub fn apply(&mut self, message: &ReplayMessage) -> Outcome {
+    /// `offset` is the message's offset on the replay topic.
+    pub fn apply(&mut self, offset: i64, message: &ReplayMessage) -> Outcome {
         match &message.payload {
-            Payload::Start(start) => self.start(message, start),
+            Payload::Start(start) => self.start(offset, message, start),
             Payload::Row(row) => self.on_current_run(message, |run| {
                 run.counts.increment(row.signal());
                 Outcome::Counted {
@@ -147,6 +153,8 @@ impl Tracker {
             replay_run_id: run.map(|run| run.replay_run_id.clone()),
             done: run.is_some_and(Run::done),
             latest_available_time_ms: run.map(|run| run.latest_available_time_ms),
+            start_offset: run.map(|run| run.start_offset),
+            schema_sha256: SCHEMA_SHA256.as_str(),
             counts: run.map(|run| run.counts).unwrap_or_default(),
             expected_counts: run.and_then(|run| run.expected),
             counts_match: run.and_then(|run| run.expected.map(|expected| expected == run.counts)),
@@ -155,7 +163,7 @@ impl Tracker {
         }
     }
 
-    fn start(&mut self, message: &ReplayMessage, start: &ReplayStart) -> Outcome {
+    fn start(&mut self, offset: i64, message: &ReplayMessage, start: &ReplayStart) -> Outcome {
         let superseded = self
             .run
             .take()
@@ -166,7 +174,7 @@ impl Tracker {
             decode_errors_before: std::mem::take(&mut self.decode_errors),
             ignored_before: std::mem::take(&mut self.ignored),
         });
-        self.run = Some(Run::new(message, start));
+        self.run = Some(Run::new(offset, message, start));
         outcome
     }
 
@@ -217,6 +225,12 @@ pub struct Status {
     pub done: bool,
     /// The service's clock: epoch milliseconds, UTC.
     pub latest_available_time_ms: Option<i64>,
+    /// The offset of this run's start message on the replay topic: the replayer compares it
+    /// with the offset its reset returned, which proves the run was read from its first
+    /// message. Null until the first start message.
+    pub start_offset: Option<i64>,
+    /// `message::SCHEMA_SHA256`: the schema this build decodes with.
+    pub schema_sha256: &'static str,
     pub counts: SignalCounts,
     /// The end marker's counts: null until it is processed.
     pub expected_counts: Option<SignalCounts>,
@@ -304,6 +318,8 @@ mod tests {
                 replay_run_id: None,
                 done: false,
                 latest_available_time_ms: None,
+                start_offset: None,
+                schema_sha256: SCHEMA_SHA256.as_str(),
                 counts: SignalCounts::default(),
                 expected_counts: None,
                 counts_match: None,
@@ -316,7 +332,7 @@ mod tests {
     #[test]
     fn start_sets_the_ids_and_the_clock() {
         let mut tracker = Tracker::default();
-        assert_eq!(tracker.apply(&start("run-a")), started());
+        assert_eq!(tracker.apply(0, &start("run-a")), started());
         let status = tracker.status("v");
         assert_eq!(status.experiment_id.as_deref(), Some("8704edb991a5ef24"));
         assert_eq!(status.replay_run_id.as_deref(), Some("run-a"));
@@ -331,10 +347,20 @@ mod tests {
     }
 
     #[test]
+    fn start_offset_is_the_offset_of_the_current_run_s_start() {
+        let mut tracker = Tracker::default();
+        tracker.apply(1_661_054, &start("run-a"));
+        tracker.apply(1_661_055, &span("run-a", WINDOW_START + 1));
+        assert_eq!(tracker.status("v").start_offset, Some(1_661_054));
+        tracker.apply(1_735_301, &start("run-b"));
+        assert_eq!(tracker.status("v").start_offset, Some(1_735_301));
+    }
+
+    #[test]
     fn rows_are_counted_per_signal_and_move_the_clock() {
         let mut tracker = Tracker::default();
-        tracker.apply(&start("run-a"));
-        let first = tracker.apply(&metric("run-a", WINDOW_START + 1_000));
+        tracker.apply(0, &start("run-a"));
+        let first = tracker.apply(0, &metric("run-a", WINDOW_START + 1_000));
         assert_eq!(
             first,
             Outcome::Counted {
@@ -342,8 +368,8 @@ mod tests {
                 total: 1
             }
         );
-        tracker.apply(&span("run-a", WINDOW_START + 2_000));
-        let last = tracker.apply(&span("run-a", WINDOW_START + 3_000));
+        tracker.apply(0, &span("run-a", WINDOW_START + 2_000));
+        let last = tracker.apply(0, &span("run-a", WINDOW_START + 3_000));
         assert_eq!(
             last,
             Outcome::Counted {
@@ -361,9 +387,9 @@ mod tests {
     #[test]
     fn clock_never_goes_back() {
         let mut tracker = Tracker::default();
-        tracker.apply(&start("run-a"));
-        tracker.apply(&metric("run-a", WINDOW_START + 5_000));
-        tracker.apply(&metric("run-a", WINDOW_START + 4_000));
+        tracker.apply(0, &start("run-a"));
+        tracker.apply(0, &metric("run-a", WINDOW_START + 5_000));
+        tracker.apply(0, &metric("run-a", WINDOW_START + 4_000));
         let status = tracker.status("v");
         assert_eq!(status.latest_available_time_ms, Some(WINDOW_START + 5_000));
     }
@@ -371,10 +397,10 @@ mod tests {
     #[test]
     fn end_with_matching_counts_closes_the_run() {
         let mut tracker = Tracker::default();
-        tracker.apply(&start("run-a"));
-        tracker.apply(&metric("run-a", WINDOW_START + 1_000));
-        tracker.apply(&span("run-a", WINDOW_START + 2_000));
-        let outcome = tracker.apply(&end("run-a", 1, 1));
+        tracker.apply(0, &start("run-a"));
+        tracker.apply(0, &metric("run-a", WINDOW_START + 1_000));
+        tracker.apply(0, &span("run-a", WINDOW_START + 2_000));
+        let outcome = tracker.apply(0, &end("run-a", 1, 1));
         assert_eq!(outcome, Outcome::Ended { mismatches: vec![] });
         let status = tracker.status("v");
         assert!(status.done);
@@ -386,9 +412,9 @@ mod tests {
     #[test]
     fn end_with_a_count_mismatch_is_done_and_reports_it() {
         let mut tracker = Tracker::default();
-        tracker.apply(&start("run-a"));
-        tracker.apply(&span("run-a", WINDOW_START + 2_000));
-        let outcome = tracker.apply(&end("run-a", 0, 3));
+        tracker.apply(0, &start("run-a"));
+        tracker.apply(0, &span("run-a", WINDOW_START + 2_000));
+        let outcome = tracker.apply(0, &end("run-a", 0, 3));
         assert_eq!(
             outcome,
             Outcome::Ended {
@@ -409,11 +435,11 @@ mod tests {
     #[test]
     fn message_after_the_end_is_ignored_and_counted() {
         let mut tracker = Tracker::default();
-        tracker.apply(&start("run-a"));
-        tracker.apply(&end("run-a", 0, 0));
-        let outcome = tracker.apply(&span("run-a", WINDOW_END));
+        tracker.apply(0, &start("run-a"));
+        tracker.apply(0, &end("run-a", 0, 0));
+        let outcome = tracker.apply(0, &span("run-a", WINDOW_END));
         assert_eq!(outcome, Outcome::Ignored(IgnoreReason::AfterEnd));
-        let second_end = tracker.apply(&end("run-a", 0, 1));
+        let second_end = tracker.apply(0, &end("run-a", 0, 1));
         assert_eq!(second_end, Outcome::Ignored(IgnoreReason::AfterEnd));
         let status = tracker.status("v");
         assert_eq!(status.ignored, 2);
@@ -424,14 +450,14 @@ mod tests {
     #[test]
     fn message_of_another_run_is_ignored_and_counted() {
         let mut tracker = Tracker::default();
-        tracker.apply(&start("run-a"));
-        tracker.apply(&span("run-a", WINDOW_START + 1));
+        tracker.apply(0, &start("run-a"));
+        tracker.apply(0, &span("run-a", WINDOW_START + 1));
         assert_eq!(
-            tracker.apply(&span("run-b", WINDOW_START)),
+            tracker.apply(0, &span("run-b", WINDOW_START)),
             Outcome::Ignored(IgnoreReason::OtherRun)
         );
         assert_eq!(
-            tracker.apply(&end("run-b", 0, 1)),
+            tracker.apply(0, &end("run-b", 0, 1)),
             Outcome::Ignored(IgnoreReason::OtherRun)
         );
         let status = tracker.status("v");
@@ -445,7 +471,7 @@ mod tests {
     fn message_before_any_start_is_ignored_and_counted() {
         let mut tracker = Tracker::default();
         assert_eq!(
-            tracker.apply(&metric("run-a", WINDOW_START)),
+            tracker.apply(0, &metric("run-a", WINDOW_START)),
             Outcome::Ignored(IgnoreReason::OtherRun)
         );
         let status = tracker.status("v");
@@ -456,13 +482,13 @@ mod tests {
     #[test]
     fn start_after_ignored_messages_switches_to_the_new_run() {
         let mut tracker = Tracker::default();
-        tracker.apply(&start("run-a"));
-        tracker.apply(&end("run-a", 0, 0));
-        tracker.apply(&metric("run-b", WINDOW_START));
-        tracker.apply(&start("run-b"));
-        tracker.apply(&metric("run-b", WINDOW_START));
+        tracker.apply(0, &start("run-a"));
+        tracker.apply(0, &end("run-a", 0, 0));
+        tracker.apply(0, &metric("run-b", WINDOW_START));
+        tracker.apply(0, &start("run-b"));
+        tracker.apply(0, &metric("run-b", WINDOW_START));
         assert_eq!(
-            tracker.apply(&end("run-b", 1, 0)),
+            tracker.apply(0, &end("run-b", 1, 0)),
             Outcome::Ended { mismatches: vec![] }
         );
         let status = tracker.status("v");
@@ -475,10 +501,10 @@ mod tests {
     #[test]
     fn second_start_supersedes_an_open_run_and_resets_the_state() {
         let mut tracker = Tracker::default();
-        tracker.apply(&start("run-a"));
-        tracker.apply(&span("run-a", WINDOW_START + 1_000));
+        tracker.apply(0, &start("run-a"));
+        tracker.apply(0, &span("run-a", WINDOW_START + 1_000));
         tracker.record_decode_error();
-        let outcome = tracker.apply(&start("run-b"));
+        let outcome = tracker.apply(0, &start("run-b"));
         assert_eq!(
             outcome,
             Outcome::Started(Started {
@@ -497,10 +523,10 @@ mod tests {
     #[test]
     fn start_after_a_closed_run_supersedes_nothing() {
         let mut tracker = Tracker::default();
-        tracker.apply(&start("run-a"));
-        tracker.apply(&end("run-a", 0, 0));
-        tracker.apply(&span("run-a", WINDOW_END));
-        let outcome = tracker.apply(&start("run-b"));
+        tracker.apply(0, &start("run-a"));
+        tracker.apply(0, &end("run-a", 0, 0));
+        tracker.apply(0, &span("run-a", WINDOW_END));
+        let outcome = tracker.apply(0, &start("run-b"));
         assert_eq!(
             outcome,
             Outcome::Started(Started {
@@ -515,10 +541,10 @@ mod tests {
     #[test]
     fn ignored_and_decode_errors_are_read_back() {
         let mut tracker = Tracker::default();
-        tracker.apply(&start("run-a"));
-        tracker.apply(&end("run-a", 0, 0));
-        tracker.apply(&span("run-a", WINDOW_END));
-        tracker.apply(&span("run-a", WINDOW_END));
+        tracker.apply(0, &start("run-a"));
+        tracker.apply(0, &end("run-a", 0, 0));
+        tracker.apply(0, &span("run-a", WINDOW_END));
+        tracker.apply(0, &span("run-a", WINDOW_END));
         tracker.record_decode_error();
         tracker.record_decode_error();
         tracker.record_decode_error();
@@ -528,10 +554,10 @@ mod tests {
     #[test]
     fn decode_errors_are_counted_in_the_status() {
         let mut tracker = Tracker::default();
-        tracker.apply(&start("run-a"));
+        tracker.apply(0, &start("run-a"));
         assert_eq!(tracker.record_decode_error(), 1);
         assert_eq!(tracker.record_decode_error(), 2);
-        tracker.apply(&span("run-a", WINDOW_START));
+        tracker.apply(0, &span("run-a", WINDOW_START));
         let status = tracker.status("v");
         assert_eq!(status.decode_errors, 2);
         assert_eq!(status.counts.trace_span, 1);
@@ -540,9 +566,9 @@ mod tests {
     #[test]
     fn status_serialises_to_the_documented_shape() {
         let mut tracker = Tracker::default();
-        tracker.apply(&start("run-a"));
-        tracker.apply(&span("run-a", WINDOW_START + 1));
-        tracker.apply(&end("run-a", 0, 1));
+        tracker.apply(0, &start("run-a"));
+        tracker.apply(0, &span("run-a", WINDOW_START + 1));
+        tracker.apply(0, &end("run-a", 0, 1));
         let json = serde_json::to_value(tracker.status("0.1.0+abc")).unwrap();
         let counts = serde_json::json!({
             "metric_app": 0, "metric_container": 0, "log_service": 0, "trace_span": 1
@@ -555,6 +581,8 @@ mod tests {
                 "replay_run_id": "run-a",
                 "done": true,
                 "latest_available_time_ms": WINDOW_END,
+                "start_offset": 0,
+                "schema_sha256": SCHEMA_SHA256.as_str(),
                 "counts": counts,
                 "expected_counts": counts,
                 "counts_match": true,

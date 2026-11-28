@@ -17,7 +17,7 @@ use service_anomaly_detector::config::{
 };
 use service_anomaly_detector::consumer::TOPIC;
 use service_anomaly_detector::message::{
-    Decoder, Payload, ReplayMessage, Row, SCHEMA_PATH, SCHEMA_TEXT, Signal,
+    Decoder, Payload, ReplayMessage, Row, SCHEMA_PATH, SCHEMA_SHA256, SCHEMA_TEXT, Signal,
 };
 
 fn repository() -> PathBuf {
@@ -182,6 +182,13 @@ fn end_marker_with_a_negative_count_is_a_decode_error() {
         error.to_string(),
         "count of trace_span is -1: expected a count >= 0"
     );
+}
+
+#[test]
+fn schema_hash_is_the_sha256_of_the_file_s_raw_bytes() {
+    let bytes = std::fs::read(repository().join(SCHEMA_PATH)).unwrap();
+    assert_eq!(*SCHEMA_SHA256, format!("{:x}", Sha256::digest(&bytes)));
+    assert_eq!(SCHEMA_SHA256.len(), 64);
 }
 
 #[test]
