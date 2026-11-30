@@ -33,9 +33,11 @@ code and by nothing else. The explainer never receives an OpenRCA task window ei
 Shelkyr it is triggered by a detection, not by the half-hour window of `query.csv`. A run
 that does give it the window is an OpenRCA-protocol run and is reported under that name.
 The replayer both publishes and scores, so it keeps the two apart: the publishing code
-never imports the label reader, and a test holds that. Replaying one incident means
-replaying a time window computed from its t0, starting early enough for the detector to
-build its state.
+never imports the label reader, and a test holds that. A replay runs on a scenario
+of the catalogue (the `replay` skill): a window derived from the labels on the scoring
+side, cut where no detection window is, with a lead for the detector to build its state.
+The bounds of an incident scenario say when its incidents are (the first comes one lead
+after the start), so a reported number comes from the day scenarios.
 
 **3. Time comes from the data.** Ordering, the replay clock, the detection time and the
 detection delay are computed from `available_time` (UTC), the instant a row could first be

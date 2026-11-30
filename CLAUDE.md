@@ -54,6 +54,7 @@ Python trains and benchmarks; Rust serves. Why, and the build order:
 | object-store paths, partition timezone | `pipelines/src/storage/paths.py` |
 | datasets, schemas, natural keys | `pipelines/src/storage/datasets.py` |
 | raw dataset: files, columns, units, traps | `docs/bank-dataset.md` (a dated profile; the files themselves win) |
+| replay scenarios (windows, expected incidents) | `scenarios/bank.toml`, written by `just scenarios`; the rules in `pipelines/src/scoring/scenarios.py` |
 | incidents and their labels | the dataset `bronze_labels_bank_incident` of the registry (from `record.csv`) |
 | metric definitions (window, delay, false positive) | the `rca-evaluation` skill, then the ONE scoring module once it exists |
 | live models, thresholds, prompt versions | not created yet: the ONE config module the services and the backtest both import |

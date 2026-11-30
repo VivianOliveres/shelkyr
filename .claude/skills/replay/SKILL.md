@@ -12,10 +12,19 @@ under test). Root causes are not scored yet: there is no explainer.
 
 ```
 just detector    # in another terminal, when the experiment has a [detector] section
+just replay experiments/skeleton.toml --scenario 2021-03-04-02 [--speed 60] [--wait-timeout 600]
 just replay experiments/skeleton.toml \
-    --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00 \
-    [--speed 60] [--wait-timeout 600]
+    --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00
+just scenarios   # regenerate scenarios/bank.toml from the labels
 ```
+
+A replay runs on a **scenario**, a named window of the catalogue `scenarios/bank.toml` that
+cuts no incident's detection window (`.claude/decisions/evaluation.md`, 2026-11-30;
+derivation and constants in `pipelines/src/scoring/scenarios.py`). Incident scenarios
+(`<day>-NN`) are for developing and for reading misses; day scenarios (`<day>-day`) give
+the reported numbers. `--scenario` and `--start/--end` exclude each other. The catalogue
+is never edited by hand: `just scenarios` writes it, and a test holds that it equals what
+the labels give.
 
 The window is `[start, end)` on available time; both bounds need a UTC offset (a naive
 value is refused). Without `--speed` the replay goes as fast as the broker accepts. The
@@ -72,7 +81,10 @@ A result is compared across experiments and aggregated over the replay runs of o
    readable, and the normal-state tables are reference data. Removing old run state is an
    explicit cleanup. Before the reset, the partitions of the window are listed (a missing
    one stops the replay with nothing touched) and counted, and the experiment id is checked
-   against the `experiment` table. From the reset to the close the replayer holds a lock
+   against the `experiment` table. A scored run is refused there too, with nothing
+   touched, when its window cuts an incident's detection window, when the labels do not
+   give the scenario's expected number of incidents, or when a dataset day on the window's
+   margin has no labels (`scoring/replay_run.py`, `check_replay_window`). From the reset to the close the replayer holds a lock
    on the topic (`storage.locks.step_lock`, this host only): a second replay is refused.
 2. **Start** (`replayer/replay.py`, `replayer/run_registry.py`). Register the schema, write
    the `experiment` row (once per id), open the MLflow run, write the `replay_run` row as
@@ -125,6 +137,7 @@ A result is compared across experiments and aggregated over the replay runs of o
    `scoring/matching.json` (`rca-evaluation`, rule 14). A metric with no defined value (a
    rate over no incident) is left out and named by a tag `undefined.<metric>`; a day of
    labels missing on the window's margin is named by the tag `scoring.label_days_missing`.
+   A scenario's name, kind, day and expected number of incidents are params of the run.
    The run becomes `done` only once scored, and `failed` if the score fails. The publishing
    code never imports the label reader (`tests/unit/test_replayer_labels_guard.py`).
 
@@ -150,6 +163,8 @@ registered under the topic's value subject (`contract.SUBJECT`). The key is empt
 - It configures itself from the start-of-replay message, selecting its algorithms by name
   from the experiment's configuration, and resets its in-memory state.
 - It processes messages of the current replay run id only.
+- It never emits a detection on the end-of-replay marker: the marker carries no
+  telemetry, and the scorer fails a run holding a detection outside `[start, end)`.
 - Every row it stores for a run is committed before its status reports that run done: the
   replayer scores the run as soon as it is done, and a row written later is never scored.
 - It writes the experiment id and the replay run id as columns of every row it stores for
