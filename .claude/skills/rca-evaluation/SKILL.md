@@ -56,10 +56,11 @@ normal periods exists for the reported false-positive number.
 
 | metric | definition |
 |---|---|
-| detected | at least one detection inside the detection window `[t0 - 1 min, t0 + 15 min]` |
+| detected | a detection is matched to the incident (rule 8): it lies inside the detection window `[t0 - 1 min, t0 + 15 min]` |
 | detection rate | detected incidents / incidents, as a count and a share |
-| detection delay | first detection in the window minus t0; negative when it comes before t0 |
+| detection delay | the matched detection's time minus t0; negative when it comes before t0 |
 | false positive | a detection outside every incident's detection window |
+| duplicate | a further detection for an incident already matched (rule 8) |
 
 **The labels are a subset of the failures in the telemetry** (`docs/bank-dataset.md`): a
 false positive is a detection the labels do not explain, not a proven mistake. Report the
@@ -71,16 +72,28 @@ Report the delay as median and 90th percentile over detected incidents, never as
 over all incidents. Report false positives as a count and a rate per hour of normal
 period, and separately for the day without incident.
 
-**7. Count episodes, not points.** A detector that stays raised for ten minutes produced
-one detection, at the time it first raised. Define how detections merge (the quiet gap that
-separates two episodes) in the scoring module and log it. Never use point adjustment
-(counting a whole labelled segment as found when one point in it is flagged): it makes a
-random scorer look good.
+**7. One row, one detection; the detector groups.** A detector that stays raised for ten
+minutes produced one detection, at the time it first raised: it writes a `detection` row
+only when it decides a new incident starts. That grouping rule (per component, the quiet
+period before a new row) is part of the experiment, tuned on tuning days. The scorer
+merges nothing: every row counts, as an on-call person would receive it
+(`.claude/decisions/evaluation.md`, 2026-11-30). Never use point adjustment (counting a
+whole labelled segment as found when one point in it is flagged): it makes a random scorer
+look good.
 
 **8. One detection, one incident.** Incidents can be 11 minutes apart and each is an
-independent failure to be found on its own, so detection windows overlap. A detection is
-matched to at most one incident (the earliest whose window contains it), and the matching
-is logged so a reader can audit it.
+independent failure to be found on its own, so detection windows overlap. Detections are
+taken in order of `detected_at`, then `sequence`, and each is exactly one of:
+
+| verdict | definition |
+|---|---|
+| match | goes to the earliest incident not yet matched whose detection window contains it |
+| duplicate | inside at least one window, but every such incident is already matched |
+| false positive | outside every incident's detection window |
+
+Duplicates are reported as their own count, never folded into the false positives: they
+measure bad grouping. The component of a detection is not read here (that is rule 9). The
+matching is logged so a reader can audit it.
 
 **9. Root cause.** A candidate is scored on three elements, each against `record.csv`:
 component (exact), reason (exact, from the closed list), time (within one minute of t0, as
@@ -115,7 +128,7 @@ at the telemetry around the time and say what they share (a reason, a component 
 logs or traces, an overlap with the previous incident).
 
 **14. Every backtest is an MLflow run** with: the days replayed and their role, the
-detector and explainer versions and parameters, the scoring parameters (window, merge gap),
+detector and explainer versions and parameters, the scoring parameters (the detection window),
 the code provenance, the metrics above, and the list of detections with their matching as
 an artifact.
 

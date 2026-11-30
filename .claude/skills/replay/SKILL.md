@@ -43,7 +43,7 @@ A result is compared across experiments and aggregated over the replay runs of o
   does not change it.
 - The replay run id is the MLflow run id of the replay (MLflow experiment
   `replay.MLFLOW_EXPERIMENT`; the experiment id and name are tags of the run).
-- Not in an experiment: the scoring parameters (detection window, merge gap), which are the
+- Not in an experiment: the scoring parameters (the detection window), which are the
   same for every experiment compared, and the replay speed, which must not change a result.
   A result that moves with the speed is a bug to find.
 
