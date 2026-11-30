@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import signal
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from replayer.isolation import ForeignEndpointError
 from replayer.replay import ReplayResult, ReplayTerminated, Stack
 from replayer.run_registry import RunStatus
 from replayer.wait import DETECTOR, WAIT_TIMEOUT_S, Service
+from scoring.replay_run import score_replay_run
 
 SKELETON = str(REPO / "experiments" / "skeleton.toml")
 WINDOW = ["--start", "2021-03-04T10:00:00+08:00", "--end", "2021-03-04T11:00:00+08:00"]
@@ -82,6 +84,7 @@ def test_parse_request_help_shows_the_module_documentation_as_written(capsys):
     assert "    just replay experiments/skeleton.toml \\\n" in shown
     assert "--speed SPEED" in shown
     assert "--wait-timeout SECONDS" in shown
+    assert "and score the run against the labelled incidents" in shown
 
 
 def test_parse_request_with_a_bound_below_the_millisecond_exits_naming_it(capsys):
@@ -168,7 +171,11 @@ def test_open_stack_opens_each_client_on_its_configured_endpoint(clients):
             producer="producer",
             db="db",
             detector=Service(DETECTOR, "http://127.0.0.1:28090"),
+            score=stack.score,
         )
+        # The scoring step, bound to this stack's database and object store.
+        assert isinstance(stack.score, functools.partial)
+        assert (stack.score.func, stack.score.args) == (score_replay_run, ("db", "s3"))
 
     assert clients == {
         "mlflow": ["http://127.0.0.1:25000"],
@@ -182,15 +189,17 @@ def test_open_stack_opens_each_client_on_its_configured_endpoint(clients):
 
 def test_replay_runs_the_request_on_the_opened_stack(clients, monkeypatch):
     seen = []
-    result = ReplayResult("run-1", {}, 1.0, RunStatus.DONE, {DETECTOR: "v"})
+    result = ReplayResult("run-1", {}, 1.0, RunStatus.DONE, {DETECTOR: "v"}, None)
     monkeypatch.setattr(
         cli, "run_replay", lambda request, stack: seen.append((request, stack)) or result
     )
     request = parse_request([SKELETON, *WINDOW])
 
     assert cli.replay(request, load_config(OWN)) is result
+    ((seen_request, stack),) = seen
     detector = Service(DETECTOR, "http://127.0.0.1:28090")
-    assert seen == [(request, Stack("s3", "admin", "registry", "producer", "db", detector))]
+    clients = Stack("s3", "admin", "registry", "producer", "db", detector, stack.score)
+    assert (seen_request, stack) == (request, clients)
 
 
 def test_main_replays_the_parsed_request_with_the_process_configuration(monkeypatch):
@@ -201,7 +210,7 @@ def test_main_replays_the_parsed_request_with_the_process_configuration(monkeypa
         cli,
         "replay",
         lambda request, cfg: (
-            seen.append((request, cfg)) or ReplayResult("r", {}, 0, RunStatus.PUBLISHED, {})
+            seen.append((request, cfg)) or ReplayResult("r", {}, 0, RunStatus.PUBLISHED, {}, None)
         ),
     )
     records = capture(monkeypatch, cli.logger)

@@ -38,8 +38,7 @@ class ExperimentConflictError(RuntimeError):
 
 class RunStatus(StrEnum):
     """The statuses of a replay run. `done`: every service under test reported the run done
-    (and, once the score step exists, it is scored); a run that waits for no service stays
-    `published`."""
+    and the run is scored; a run that waits for no service stays `published`, unscored."""
 
     STARTED = "started"
     PUBLISHED = "published"

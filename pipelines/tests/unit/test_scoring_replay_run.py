@@ -1,0 +1,215 @@
+"""Step 6 of a replay: the detections of one replay run read from Postgres (a fake connection
+shaped like psycopg's), the labels from real Parquet under `tmp_path`, the score logged to a
+fake of the `mlflow` calls it makes."""
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from types import SimpleNamespace
+
+import pytest
+from replayer_bronze import at, capture
+from scoring_labels import D11, D12, label, write_labels
+
+from replayer.window import ReplayWindow
+from scoring import replay_run
+from scoring.detection import Detection, Verdict, scoring_params
+from scoring.replay_run import (
+    MATCHING_ARTIFACT,
+    ScoringRunMismatchError,
+    log_score,
+    read_detections,
+    score_replay_run,
+)
+from storage.s3_client import MissingPartitionError, S3Client
+
+RUN_ID = "a" * 32
+WINDOW = ReplayWindow(at(12, 10), at(12, 13))
+
+
+@dataclass
+class FakeCursor:
+    rows: list[tuple]
+
+    def fetchall(self) -> list[tuple]:
+        return self.rows
+
+
+@dataclass
+class FakeConnection:
+    """Shaped like psycopg.Connection.execute; returns the `detection` rows it holds."""
+
+    rows: list[tuple] = field(default_factory=list)
+    executed: list[tuple[str, tuple]] = field(default_factory=list)
+
+    def execute(self, sql: str, params: tuple) -> FakeCursor:
+        self.executed.append((" ".join(sql.split()), params))
+        return FakeCursor(self.rows)
+
+
+@dataclass
+class FakeMlflow:
+    """The calls of the `mlflow` module the scoring makes."""
+
+    active: str | None = RUN_ID
+    params: dict = field(default_factory=dict)
+    metrics: dict = field(default_factory=dict)
+    tags: dict = field(default_factory=dict)
+    dicts: dict = field(default_factory=dict)
+
+    def active_run(self) -> SimpleNamespace | None:
+        if self.active is None:
+            return None
+        return SimpleNamespace(info=SimpleNamespace(run_id=self.active))
+
+    def log_params(self, params: dict) -> None:
+        self.params |= params
+
+    def log_metrics(self, metrics: dict) -> None:
+        self.metrics |= metrics
+
+    def set_tags(self, tags: dict) -> None:
+        self.tags |= tags
+
+    def log_dict(self, dictionary: dict, path: str) -> None:
+        self.dicts[path] = dictionary
+
+
+@pytest.fixture
+def mlflow(monkeypatch) -> FakeMlflow:
+    fake = FakeMlflow()
+    monkeypatch.setattr(replay_run, "mlflow", fake)
+    return fake
+
+
+@pytest.fixture
+def s3(tmp_path) -> S3Client:
+    s3 = S3Client.for_directory(tmp_path / "lake")
+    write_labels(
+        s3,
+        D12,
+        [
+            label(at(12, 10, 12), "Tomcat01", "high CPU usage"),
+            label(at(12, 10, 24), "Mysql02", "network latency"),
+        ],
+    )
+    return s3
+
+
+def row(sequence: int, detected_at: datetime, component: str | None = "Tomcat01") -> tuple:
+    """A `detection` row as the scoring's query returns it."""
+    return (sequence, detected_at, "skeleton", component)
+
+
+def test_read_detections_selects_one_run_by_a_bound_parameter_ordered_by_sequence():
+    db = FakeConnection(rows=[row(0, at(12, 10, 13)), row(1, at(12, 10, 25), None)])
+
+    detections = read_detections(db, RUN_ID)
+
+    assert db.executed == [
+        (
+            "SELECT sequence, detected_at, stage, component FROM detection "
+            "WHERE replay_run_id = %s ORDER BY sequence",
+            (RUN_ID,),
+        )
+    ]
+    assert detections == [
+        Detection(0, at(12, 10, 13), "skeleton", "Tomcat01"),
+        Detection(1, at(12, 10, 25), "skeleton", None),
+    ]
+
+
+def test_score_replay_run_scores_the_run_detections_against_the_labels(s3, mlflow):
+    db = FakeConnection(rows=[row(0, at(12, 10, 13)), row(1, at(12, 10, 17)), row(2, at(12, 12))])
+
+    score = score_replay_run(db, s3, RUN_ID, WINDOW)
+
+    assert [v.verdict for v in score.verdicts] == [
+        Verdict.MATCH,
+        Verdict.DUPLICATE,
+        Verdict.FALSE_POSITIVE,
+    ]
+    assert [o.incident.component for o in score.outcomes] == ["Tomcat01", "Mysql02"]
+    assert db.executed[0][1] == (RUN_ID,)
+
+
+def test_score_replay_run_logs_params_days_metrics_and_the_matching(s3, mlflow, monkeypatch):
+    records = capture(monkeypatch, replay_run.logger)
+    db = FakeConnection(rows=[row(0, at(12, 10, 13)), row(1, at(12, 10, 17)), row(2, at(12, 12))])
+
+    score = score_replay_run(db, s3, RUN_ID, WINDOW)
+
+    assert mlflow.params == scoring_params() | {"replayed_days": "2021-03-12"}
+    assert mlflow.metrics == score.metrics
+    assert mlflow.tags == {}
+    record = mlflow.dicts[MATCHING_ARTIFACT]
+    assert [d["verdict"] for d in record["detections"]] == ["match", "duplicate", "false_positive"]
+    assert [i["detected"] for i in record["incidents"]] == [True, False]
+    assert (
+        f"Replay run {RUN_ID} scored: 1/2 incident(s) detected, 3 detection(s): 1 match(es), "
+        "1 duplicate(s), 1 false positive(s)"
+    ) in records
+
+
+def test_score_replay_run_with_no_detection_tags_the_undefined_metrics(s3, mlflow):
+    score_replay_run(FakeConnection(), s3, RUN_ID, WINDOW)
+
+    assert mlflow.metrics["detection.detections"] == 0
+    assert mlflow.metrics["detection.rate"] == 0.0
+    assert mlflow.tags == {
+        "undefined.detection.delay_median_s": "no scored incident is detected",
+        "undefined.detection.delay_p90_s": "no scored incident is detected",
+    }
+
+
+@pytest.mark.parametrize("active", [None, "b" * 32])
+def test_score_replay_run_outside_the_run_own_mlflow_run_raises_before_reading(s3, mlflow, active):
+    mlflow.active = active
+    db = FakeConnection()
+
+    with pytest.raises(ScoringRunMismatchError, match=f"active MLflow run {active}\\. Expected"):
+        score_replay_run(db, s3, RUN_ID, WINDOW)
+
+    assert db.executed == []
+    assert mlflow.params == mlflow.metrics == mlflow.dicts == {}
+
+
+def test_score_replay_run_without_the_labels_of_a_replayed_day_raises_and_logs_nothing(
+    tmp_path, mlflow
+):
+    empty = S3Client.for_directory(tmp_path / "empty")
+
+    with pytest.raises(MissingPartitionError):
+        score_replay_run(FakeConnection(), empty, RUN_ID, WINDOW)
+
+    assert mlflow.metrics == mlflow.dicts == {}
+
+
+def test_log_score_names_every_day_the_window_overlaps(s3, mlflow):
+    window = ReplayWindow(at(12, 23), at(13, 1))
+    write_labels(s3, D12.replace(day=13), [])
+    score = score_replay_run(FakeConnection(), s3, RUN_ID, window)
+    mlflow.params.clear()
+
+    log_score(score, [])
+
+    assert mlflow.params["replayed_days"] == "2021-03-12,2021-03-13"
+
+
+def test_score_replay_run_with_a_margin_day_of_labels_missing_tags_the_run(s3, mlflow):
+    # D12 is written, D11 is not: an incident at 23:50 on D11 would be read as none.
+    score_replay_run(FakeConnection(), s3, RUN_ID, ReplayWindow(at(12, 0), at(12, 1)))
+
+    assert mlflow.tags["scoring.label_days_missing"] == str(D11)
+
+
+def test_score_replay_run_with_every_label_day_present_does_not_tag_missing_days(s3, mlflow):
+    score_replay_run(FakeConnection(), s3, RUN_ID, WINDOW)
+
+    assert "scoring.label_days_missing" not in mlflow.tags
+
+
+def test_log_score_tags_every_missing_label_day(s3, mlflow):
+    window = ReplayWindow(at(12, 0, 5), at(12, 23, 59, 30))  # reaches the 11th and the 13th
+    score_replay_run(FakeConnection(), s3, RUN_ID, window)
+
+    assert mlflow.tags["scoring.label_days_missing"] == f"{D11},{D11.replace(day=13)}"

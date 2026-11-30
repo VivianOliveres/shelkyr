@@ -38,8 +38,16 @@ class ParameterBinding:
     measuring_modules: tuple[str, ...]  # dotted modules that must import it
 
 
-# Empty on purpose: the project adds one ParameterBinding per production parameter.
-REGISTRY: tuple[ParameterBinding, ...] = ()
+# One ParameterBinding per production parameter.
+REGISTRY: tuple[ParameterBinding, ...] = (
+    # The detection window: the label reader reads the days it reaches around a replay.
+    ParameterBinding(
+        "detection window before t0", "scoring.detection", "WINDOW_BEFORE_T0", ("scoring.labels",)
+    ),
+    ParameterBinding(
+        "detection window after t0", "scoring.detection", "WINDOW_AFTER_T0", ("scoring.labels",)
+    ),
+)
 
 
 def _tree(module: str) -> ast.Module:

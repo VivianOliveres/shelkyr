@@ -1,5 +1,5 @@
-"""One replay run, end to end: reset, start, publish, close, wait (the `replay` skill,
-steps 1-5).
+"""One replay run, end to end: reset, start, publish, close, wait, score (the `replay`
+skill, steps 1-6).
 
 What can fail without a side effect runs first: the partitions of the window are listed (a
 missing one raises) and counted, the brokers the cluster advertises are checked, each
@@ -10,22 +10,24 @@ written, the MLflow run opened (its id is the replay run id) and the `replay_run
 written as `started`. Every message carries both ids. The rows are flushed before the end
 marker is sent, then the marker is flushed and the row becomes `published`. Still under the
 lock, each service under test is waited for until it reports this run done; its build
-version is recorded and the row becomes `done`. A replay with no service under test ends
-`published`. Any error on the way, Ctrl-C and SIGTERM included, makes it `failed` and ends
-the MLflow run FAILED. A SIGTERM takes effect inside the reset, the publication and the
-wait only: one arriving while the row is written waits, and a second one is ignored.
+version is recorded, the run is scored into its MLflow run (`Stack.score`) and the row
+becomes `done`. A replay with no service under test ends `published`, unscored. Any error on
+the way, Ctrl-C and SIGTERM included, makes it `failed` and ends the MLflow run FAILED. A
+SIGTERM takes effect inside the reset, the publication, the wait and the score only: one
+arriving while the row is written waits, and a second one is ignored.
 Rows of earlier runs are kept.
 
 The labels never enter this module or anything it imports: a unit test holds it on the
-import graph of the package.
+import graph of the package. The score is the one step that reads them, so it comes in as a
+function of the stack, bound by the caller (`replayer.__main__.open_stack`).
 """
 
 import signal
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import mlflow
 
@@ -66,6 +68,9 @@ from storage.locks import step_lock
 from storage.s3_client import S3Client
 from utils.logging import get_logger
 
+if TYPE_CHECKING:  # the publishing code never loads the score, nor its numeric stack
+    from scoring.detection import DetectionScore
+
 logger = get_logger(__name__)
 
 # One MLflow experiment holds every replay run; the Shelkyr experiment is a tag of the run.
@@ -96,6 +101,7 @@ class ReplayResult:
     publish_seconds: float
     status: RunStatus
     service_versions: dict[str, str]  # {"<service>": "<build version>"}, empty without one
+    score: "DetectionScore | None"  # None: no service under test, so nothing to score
 
 
 @dataclass
@@ -108,6 +114,8 @@ class Stack:
     producer: Any  # replayer.broker.ReplayProducer
     db: Any  # psycopg.Connection, in autocommit
     detector: Service  # waited for only when the experiment has a [detector] section
+    # Step 6: scores a run and logs it to the active MLflow run (scoring.replay_run).
+    score: Callable[[str, ReplayWindow], "DetectionScore"]
 
 
 def run_replay(request: ReplayRequest, stack: Stack) -> ReplayResult:
@@ -168,7 +176,7 @@ def _run(
 def _steps(
     request: ReplayRequest, stack: Stack, prepared: "_Prepared", replay_run_id: str
 ) -> ReplayResult:
-    """Publish, close and wait, for the run whose row exists."""
+    """Publish, close, wait and score, for the run whose row exists."""
     _log_params(request, prepared)
     ids = (request.experiment.experiment_id, replay_run_id)
     started = time.monotonic()
@@ -176,25 +184,25 @@ def _steps(
     seconds = time.monotonic() - started
     set_status(stack.db, replay_run_id, RunStatus.PUBLISHED)
     _log_metrics(counts, seconds)
+    if not prepared.waited:  # no service under test wrote anything to score
+        return ReplayResult(replay_run_id, counts, seconds, RunStatus.PUBLISHED, {}, None)
     published = Published(replay_run_id, counts, prepared.start_offset)
-    status, versions = _wait(request, stack, prepared.waited, published)
-    return ReplayResult(replay_run_id, counts, seconds, status, versions)
+    versions = _wait(request, stack, prepared.waited, published)
+    # Step 6: what the services wrote for this run; `done` only once it is scored.
+    score = stack.score(replay_run_id, request.window)
+    set_status(stack.db, replay_run_id, RunStatus.DONE)
+    return ReplayResult(replay_run_id, counts, seconds, RunStatus.DONE, versions, score)
 
 
 def _wait(
     request: ReplayRequest, stack: Stack, waited: list[Service], published: Published
-) -> tuple[RunStatus, dict[str, str]]:
-    """Step 5: every service under test reports the run done. Returns the final status."""
-    if not waited:
-        return RunStatus.PUBLISHED, {}
+) -> dict[str, str]:
+    """Step 5: every service under test reports the run done. Returns their build versions."""
     finished = [wait_until_done(s, published, request.wait_timeout_s) for s in waited]
     versions = {done.name: done.build_version for done in finished}
     set_service_versions(stack.db, published.replay_run_id, versions)
     _log_services(finished)
-    # Step 6, the score, goes here once the scoring module exists: it reads what the
-    # services wrote for this run, and the run becomes `done` only once it is scored.
-    set_status(stack.db, published.replay_run_id, RunStatus.DONE)
-    return RunStatus.DONE, versions
+    return versions
 
 
 @dataclass

@@ -8,7 +8,12 @@ subprocess, on a free port of Shelkyr's range with only the variables it needs, 
 detector the owner runs (`just detector`) is neither reused nor disturbed. It replays two
 windows with `experiments/skeleton.toml` against the same process, then stops the process
 it started (its own PID, SIGTERM) and removes what the replays created: their MLflow runs,
-their `replay_run` rows, and the `experiment` row only if the test created it.
+their `detection` and `replay_run` rows, and the `experiment` row only if the test created it.
+
+The skeleton detects nothing, so the scored replay stands in for it: around a real labelled
+incident with no other incident near it, it writes three `detection` rows for the run once
+the detector reports the run done, before the replayer scores it. Step 6 then reads them,
+the labels from the object store, and logs the score to the run's MLflow run.
 """
 
 import dataclasses
@@ -17,6 +22,7 @@ import subprocess
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import mlflow
@@ -33,9 +39,23 @@ from replayer.contract import TOPIC
 from replayer.experiment import Experiment, load_experiment
 from replayer.isolation import SHELKYR_PORTS
 from replayer.replay import ReplayRequest, ReplayResult
-from replayer.run_registry import insert_replay_run
-from replayer.wait import DETECTOR, FetchError, ServiceNotReadyError, fetch_json
+from replayer.run_registry import RunStatus, insert_replay_run
+from replayer.wait import (
+    DETECTOR,
+    FetchError,
+    Published,
+    Service,
+    ServiceDone,
+    ServiceNotReadyError,
+    fetch_json,
+    wait_until_done,
+)
 from replayer.window import ReplayWindow, parse_instant
+from scoring.detection import WINDOW_AFTER_T0, WINDOW_BEFORE_T0
+from scoring.labels import LABELS
+from scoring.replay_run import MATCHING_ARTIFACT
+from storage.datasets import BANK_EVENT_TIME
+from storage.s3_client import S3Client
 
 pytestmark = pytest.mark.integration
 
@@ -237,3 +257,181 @@ def test_replay_with_the_detector_not_running_fails_and_touches_nothing(config, 
         replay(ReplayRequest(skeleton, WINDOWS[0], speed=None), nobody)
 
     assert (watermarks(config), run_count(config, skeleton)) == before
+
+
+# Days of incidents, searched in order for one with no other incident near it.
+SCORED_DAYS = (date(2021, 3, 12), date(2021, 3, 4), date(2021, 3, 6))
+MINUTE = timedelta(minutes=1)
+HOUR = timedelta(hours=1)
+# The replayed window around the incident: LEAD before t0, TAIL after its detection window.
+LEAD = 5 * MINUTE
+TAIL = 5 * MINUTE
+# The false positive: inside the replay, before the incident's detection window opens.
+FALSE_POSITIVE_BEFORE_T0 = 3 * MINUTE
+assert WINDOW_BEFORE_T0 < FALSE_POSITIVE_BEFORE_T0 <= LEAD
+
+
+def replay_window(t0: datetime) -> ReplayWindow:
+    return ReplayWindow(t0 - LEAD, t0 + WINDOW_AFTER_T0 + TAIL)
+
+
+def isolated_incident(config: Config) -> tuple[datetime, str]:
+    """The t0 and component of a labelled incident whose `replay_window` shares no instant
+    with the detection window of any other incident, one at the same t0 included (bounds as
+    `scoring.detection` has them: the detection window's included, the replay's end
+    excluded). Far from midnight, so the days around cannot reach it."""
+    s3 = S3Client.from_config(config)
+    for day in SCORED_DAYS:
+        frame, _ = s3.read_days(LABELS, [day])
+        rows = sorted(frame.select(BANK_EVENT_TIME, "component").iter_rows())
+        for index, (t0, component) in enumerate(rows):
+            window = replay_window(t0)
+            others = [o for position, (o, _) in enumerate(rows) if position != index]
+            met = [
+                o
+                for o in others
+                if o - WINDOW_BEFORE_T0 < window.end and o + WINDOW_AFTER_T0 >= window.start
+            ]
+            if not met and 1 < (t0 + timedelta(hours=8)).hour < 23:
+                return t0, component
+    raise AssertionError(f"no isolated incident on {SCORED_DAYS}")
+
+
+@dataclass(frozen=True)
+class Scored:
+    result: ReplayResult
+    t0: datetime
+    window: ReplayWindow
+
+
+def insert_detections(
+    config: Config, published: Published, experiment_id: str, rows: list[tuple]
+) -> None:
+    with psycopg.connect(config.database_url or "", autocommit=True) as db:
+        for sequence, detected_at, component in rows:
+            db.execute(
+                "INSERT INTO detection (replay_run_id, sequence, experiment_id, stage, "
+                "detected_at, component) VALUES (%s, %s, %s, %s, %s, %s)",
+                (published.replay_run_id, sequence, experiment_id, "itest", detected_at, component),
+            )
+
+
+@pytest.fixture(scope="module")
+def scored(config, detector_config, skeleton) -> Iterator[Scored]:
+    """One replay around an isolated incident; its detections: a match one minute after t0,
+    a duplicate at the same instant (the higher sequence), a false positive before the
+    detection window opens (the lowest time, the highest sequence)."""
+    t0, component = isolated_incident(config)
+    window = replay_window(t0)
+    rows = [
+        (0, t0 + MINUTE, component),
+        (1, t0 + MINUTE, component),
+        (2, t0 - FALSE_POSITIVE_BEFORE_T0, None),
+    ]
+    created_experiment = not stored_experiment(config, skeleton)
+    created_runs: list[str] = []
+
+    def recorded(db: object, replay_run_id: str, *rest: object) -> None:
+        created_runs.append(replay_run_id)
+        insert_replay_run(db, replay_run_id, *rest)
+
+    def done_then_detected(service: Service, published: Published, timeout: float) -> ServiceDone:
+        done = wait_until_done(service, published, timeout)
+        insert_detections(config, published, skeleton.experiment_id, rows)
+        return done
+
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(replay_module, "insert_replay_run", recorded)
+            patch.setattr(replay_module, "wait_until_done", done_then_detected)
+            result = replay(ReplayRequest(skeleton, window, speed=None), detector_config)
+        yield Scored(result, t0, window)
+    finally:
+        experiment_id = skeleton.experiment_id if created_experiment else None
+        remove_created(config, created_runs, experiment_id)
+
+
+def logged_matching(run_id: str) -> dict:
+    """The matching artifact of a run. Listed first: a download of a missing artifact is
+    retried for minutes before it fails."""
+    listed = [artifact.path for artifact in mlflow.MlflowClient().list_artifacts(run_id, "scoring")]
+    assert listed == [MATCHING_ARTIFACT]
+    return mlflow.artifacts.load_dict(f"runs:/{run_id}/{MATCHING_ARTIFACT}")
+
+
+def test_scored_replay_ends_done_with_its_detections_matched(config, scored):
+    with psycopg.connect(config.database_url or "") as db:
+        status = db.execute(
+            "SELECT status FROM replay_run WHERE replay_run_id = %s",
+            (scored.result.replay_run_id,),
+        ).fetchone()
+
+    assert status == (RunStatus.DONE.value,)
+    assert scored.result.score is not None
+    assert [v.verdict.value for v in scored.result.score.verdicts] == [
+        "false_positive",
+        "match",
+        "duplicate",
+    ]
+
+
+def test_scored_replay_logs_the_detection_metrics_to_its_mlflow_run(config, scored):
+    mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    logged = mlflow.get_run(scored.result.replay_run_id).data
+
+    metrics = {k: v for k, v in logged.metrics.items() if k.startswith("detection.")}
+    replayed = scored.window.end - scored.window.start
+    normal = replayed - (WINDOW_BEFORE_T0 + WINDOW_AFTER_T0)
+    assert metrics == {
+        "detection.incidents": 1,
+        "detection.incidents_detected": 1,
+        "detection.incidents_missed": 0,
+        "detection.incidents_window_cut": 0,
+        "detection.edge_incidents": 0,
+        "detection.edge_incidents_matched": 0,
+        "detection.detections": 3,
+        "detection.matches": 1,
+        "detection.duplicates": 1,
+        "detection.false_positives": 1,
+        "detection.replayed_hours": pytest.approx(replayed / HOUR),
+        "detection.normal_period_hours": pytest.approx(normal / HOUR),
+        "detection.rate": 1.0,
+        "detection.rate_ci_low": 1.0,
+        "detection.rate_ci_high": 1.0,
+        "detection.delay_median_s": MINUTE.total_seconds(),
+        "detection.delay_p90_s": MINUTE.total_seconds(),
+        "detection.false_positives_per_hour": pytest.approx(1 / (normal / HOUR)),
+    }
+    assert logged.params["scoring.window_before_t0_s"] == str(WINDOW_BEFORE_T0.total_seconds())
+    assert logged.params["scoring.window_after_t0_s"] == str(WINDOW_AFTER_T0.total_seconds())
+    assert logged.params["replayed_days"] == str((scored.t0 + timedelta(hours=8)).date())
+
+
+def test_scored_replay_logs_the_matching_a_reader_can_audit(config, scored):
+    mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+
+    record = logged_matching(scored.result.replay_run_id)
+
+    t0 = scored.t0.isoformat()
+    assert [(d["sequence"], d["verdict"]) for d in record["detections"]] == [
+        (2, "false_positive"),
+        (0, "match"),
+        (1, "duplicate"),
+    ]
+    assert record["detections"][1]["incident"]["t0"] == t0
+    ((incident,),) = [record["incidents"]]
+    assert (incident["t0"], incident["detected"], incident["matched_sequence"]) == (t0, True, 0)
+    assert incident["delay_s"] == MINUTE.total_seconds()
+
+
+def test_replays_without_detections_are_scored_with_none(config, replays):
+    mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    for result in replays.results:
+        logged = mlflow.get_run(result.replay_run_id).data
+        record = logged_matching(result.replay_run_id)
+
+        assert logged.metrics["detection.detections"] == 0
+        assert logged.metrics["detection.incidents"] == sum(
+            i["scored"] for i in record["incidents"]
+        )
+        assert record["detections"] == []

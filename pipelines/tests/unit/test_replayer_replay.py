@@ -24,6 +24,7 @@ from replayer.wait import (
     ServiceWaitTimeout,
 )
 from replayer.window import ReplayWindow
+from scoring.detection import DetectionScore, score_detections
 from storage.frames import ControlTotalError
 from storage.locks import LockHeldError, step_lock
 from storage.s3_client import MissingPartitionError, S3Client
@@ -170,6 +171,26 @@ class FakeDetector:
         return body | self.changes
 
 
+@dataclass
+class FakeScorer:
+    """Stands for scoring.replay_run.score_replay_run bound to the stack's clients: records
+    each call with the last status the run row was given at that moment."""
+
+    db: FakeConnection
+    calls: list[tuple[str, ReplayWindow, tuple]] = field(default_factory=list)
+    fail: BaseException | None = None
+    # Called on each call, after it is recorded.
+    on_score: Callable[[], None] = lambda: None
+
+    def __call__(self, replay_run_id: str, window: ReplayWindow) -> DetectionScore:
+        statuses = [params for sql, params in self.db.executed if "SET status" in sql]
+        self.calls.append((replay_run_id, window, statuses[-1]))
+        self.on_score()
+        if self.fail is not None:
+            raise self.fail
+        return score_detections([], [], window)
+
+
 @pytest.fixture
 def mlflow(monkeypatch) -> FakeMlflow:
     fake = FakeMlflow()
@@ -199,14 +220,21 @@ def stack(tmp_path) -> Stack:
     timeline: list[str] = []
     registry = SimpleNamespace(register_schema=lambda subject, schema: SCHEMA_ID)
     producer = FakeProducer(timeline=timeline)
+    db = FakeConnection()
     return Stack(
         s3=write_window(S3Client.for_directory(tmp_path / "lake")),
         admin=FakeAdmin(exists=True, low=0, high=TOPIC_HIGH, timeline=timeline),
         registry=registry,
         producer=producer,
-        db=FakeConnection(),
+        db=db,
         detector=Service(DETECTOR, DETECTOR_URL, fetch=FakeDetector(producer)),
+        score=FakeScorer(db),
     )
+
+
+def fake_scorer(stack: Stack) -> FakeScorer:
+    assert isinstance(stack.score, FakeScorer)
+    return stack.score
 
 
 def fake_detector(stack: Stack) -> FakeDetector:
@@ -503,6 +531,47 @@ def test_run_replay_of_an_experiment_with_a_detector_ends_done_with_its_version(
     assert mlflow.ended == "FINISHED"
 
 
+def test_run_replay_with_a_detector_scores_the_run_after_the_wait_then_marks_it_done(stack, mlflow):
+    result = run_replay(replay_request(), stack)
+
+    # Scored once, its row still `published` and its service versions already recorded.
+    assert fake_scorer(stack).calls == [(RUN_ID, fixture_window(), ("published", False, RUN_ID))]
+    statements = [sql for sql, _ in stack.db.executed]
+    assert "service_versions" in statements[-2]
+    assert stack.db.executed[-1][1] == ("done", True, RUN_ID)
+    assert result.score == score_detections([], [], fixture_window())
+
+
+def test_run_replay_with_a_scoring_failure_marks_the_run_failed_and_raises(stack, mlflow):
+    fake_scorer(stack).fail = LookupError("invented scoring failure")
+
+    with pytest.raises(LookupError, match="invented scoring failure"):
+        run_replay(replay_request(), stack)
+
+    assert stack.db.executed[-1][1] == ("failed", True, RUN_ID)
+    assert not any(params[0] == "done" for _, params in stack.db.executed)
+    assert mlflow.ended == "FAILED"
+
+
+def test_run_replay_on_sigterm_during_the_score_marks_the_run_failed(stack, mlflow):
+    fake_scorer(stack).on_score = sigterm
+
+    with pytest.raises(replay.ReplayTerminated):
+        run_replay(replay_request(), stack)
+
+    assert stack.db.executed[-1][1] == ("failed", True, RUN_ID)
+    assert mlflow.ended == "FAILED"
+
+
+def test_run_replay_with_the_detector_failing_its_wait_is_not_scored(stack, mlflow):
+    fake_detector(stack).changes = {"decode_errors": 4}
+
+    with pytest.raises(ServiceRunError):
+        run_replay(replay_request(), stack)
+
+    assert fake_scorer(stack).calls == []
+
+
 def test_run_replay_asks_the_detector_ready_before_the_reset_and_polls_after_the_close(
     stack, mlflow
 ):
@@ -531,7 +600,11 @@ def test_run_replay_of_an_experiment_without_a_detector_ends_published(stack, ml
     result = run_replay(replay_request(experiment=PUBLISH_ONLY), stack)
 
     assert result.status is RunStatus.PUBLISHED
+    assert (result.replay_run_id, result.counts) == (RUN_ID, WINDOW_COUNTS)
+    assert result.publish_seconds == mlflow.metrics["publish_seconds"]
     assert result.service_versions == {}
+    assert result.score is None
+    assert fake_scorer(stack).calls == []
     assert fake_detector(stack).urls == []
     assert stack.db.executed[-1][1] == ("published", False, RUN_ID)
     assert not any("service_versions" in sql for sql, _ in stack.db.executed)

@@ -1,14 +1,23 @@
-"""Labels never enter the stream (`rca-evaluation`, rule 2): the replayer never reaches them.
+"""Labels never enter the stream (`rca-evaluation`, rule 2): the publishing code never
+reaches them.
 
 The import graph of the `replayer` package is walked through every project module it
 imports, at any depth. No module of it may name the labels: the labels dataset, the raw
 label files, or the step that reads them. The registry modules (`storage.datasets`,
 `storage.paths`) are allowed: they declare every dataset and path and read nothing. What
 the publisher actually reads is held by `test_window_counts_never_read_the_labels`.
+
+The walk counts an import under `TYPE_CHECKING` as reached: it only over-approximates what
+runs. What the publishing code loads at run time is held separately (no scoring module).
+
+The replayer also scores (step 6), which reads the labels. One module of the package may
+reach them, the entry point `replayer.__main__`, which binds the scoring into the stack, and
+only through the label reader `scoring.labels`: without it, its graph is clean too.
 """
 
 import ast
 import importlib.util
+import subprocess
 import sys
 from pathlib import Path
 
@@ -19,6 +28,8 @@ REGISTRY_MODULES = frozenset({"storage.datasets", "storage.paths"})
 LABEL_MODULES = frozenset({"steps.normalize_bank"})  # reads record.csv into the labels dataset
 LABEL_NAMES = frozenset({"LABELS", "RAW_BANK_RECORD"})
 LABEL_TEXT = ("bronze_labels_bank_incident", "labels/Bank", "record.csv", "query.csv")
+ENTRY_POINT = "replayer.__main__"  # binds the scoring: the one module allowed to reach the reader
+LABEL_READER = "scoring.labels"
 
 
 def _source(module: str, root: Path) -> Path | None:
@@ -44,14 +55,17 @@ def _imported(tree: ast.Module, module: str, is_package: bool) -> set[str]:
     return names
 
 
-def project_closure(roots: list[str], root: Path = SRC) -> dict[str, Path]:
-    """Every project module reachable by import from `roots`, with its file."""
+def project_closure(
+    roots: list[str], root: Path = SRC, excluded: frozenset[str] = frozenset()
+) -> dict[str, Path]:
+    """Every project module reachable by import from `roots` without passing through an
+    `excluded` one, with its file."""
     found: dict[str, Path] = {}
     pending = list(roots)
     while pending:
         module = pending.pop()
         path = _source(module, root)
-        if module in found or path is None:
+        if module in found or module in excluded or path is None:
             continue
         found[module] = path
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -83,16 +97,50 @@ def replayer_modules() -> list[str]:
     )
 
 
+def publishing_modules() -> list[str]:
+    return [module for module in replayer_modules() if module != ENTRY_POINT]
+
+
 def test_replayer_import_graph_never_reaches_the_labels():
-    closure = project_closure(replayer_modules())
+    closure = project_closure(publishing_modules())
 
     assert {"replayer.publish", "replayer.replay", "storage.s3_client"} <= closure.keys()
+    assert "scoring.detection" in closure  # the pure core of the score: it reads nothing
     assert label_references(closure) == []
+
+
+def test_replayer_replay_loads_no_scoring_module_at_run_time():
+    # The graph above counts a type-only import as reached, so it stays conservative; at run
+    # time the publishing code loads neither the score nor its numeric dependencies.
+    probe = (
+        "import sys, replayer.replay; "
+        "print(sorted(m for m in sys.modules if m.split('.')[0] in {'scoring', 'sklearn'} "
+        "or m == 'ml.evaluation'))"
+    )
+    loaded = subprocess.run(
+        [sys.executable, "-c", probe], cwd=SRC, capture_output=True, text=True, check=True
+    )
+
+    assert loaded.stdout.strip() == "[]"
+
+
+def test_replayer_entry_point_reaches_the_labels_only_through_the_label_reader():
+    with_reader = project_closure([ENTRY_POINT])
+    without_reader = project_closure([ENTRY_POINT], excluded=frozenset({LABEL_READER}))
+
+    # The entry point does reach the labels: the check below is not vacuous.
+    assert f"{LABEL_READER}:" in " ".join(label_references(with_reader))
+    assert "scoring.replay_run" in without_reader
+    assert label_references(without_reader) == []
 
 
 def test_replayer_modules_found_are_every_file_of_the_package():
     assert "replayer.__main__" in replayer_modules()
     assert "replayer" in replayer_modules()
+
+
+def test_publishing_modules_are_every_module_of_the_package_but_the_entry_point():
+    assert set(replayer_modules()) - set(publishing_modules()) == {ENTRY_POINT}
 
 
 def test_every_published_dataset_is_under_the_replayed_prefix_and_the_labels_are_not():
@@ -146,6 +194,17 @@ def test_label_references_with_a_relative_import_follow_it(planted):
     closure = planted(helper="from . import other\n", other='PREFIX = "labels/Bank/incident"\n')
 
     assert label_references(closure) == ["replayer.other:1 names 'labels/Bank'"]
+
+
+def test_project_closure_does_not_walk_through_an_excluded_module(planted, tmp_path):
+    planted(helper="from . import other\n", other='PREFIX = "labels/Bank/incident"\n')
+
+    closure = project_closure(
+        ["replayer.publish"], root=tmp_path, excluded=frozenset({"replayer.helper"})
+    )
+
+    assert {"replayer.helper", "replayer.other"}.isdisjoint(closure)
+    assert label_references(closure) == []
 
 
 def test_closure_of_a_module_found_by_importlib_matches_the_file():

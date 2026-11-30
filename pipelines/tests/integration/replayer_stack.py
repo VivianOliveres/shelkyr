@@ -33,13 +33,15 @@ def bronze_counts(config: Config, window: ReplayWindow) -> dict[str, int]:
 
 
 def remove_created(config: Config, run_ids: list[str], experiment_id: str | None) -> None:
-    """The MLflow runs and `replay_run` rows of `run_ids`, and the `experiment` row when the
-    test created it (None: it existed before the test, and stays). Nothing else. The
-    endpoints were checked by `checked_config`."""
+    """The MLflow runs, `detection` rows and `replay_run` rows of `run_ids`, and the
+    `experiment` row when the test created it (None: it existed before the test, and stays).
+    Nothing else. The endpoints were checked by `checked_config`."""
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     for run_id in run_ids:
         mlflow.delete_run(run_id)
     with psycopg.connect(config.database_url or "", autocommit=True) as db:
+        # Before their runs: the composite foreign key refers to replay_run.
+        db.execute("DELETE FROM detection WHERE replay_run_id = ANY(%s)", (run_ids,))
         db.execute("DELETE FROM replay_run WHERE replay_run_id = ANY(%s)", (run_ids,))
         if experiment_id is not None:
             db.execute("DELETE FROM experiment WHERE experiment_id = %s", (experiment_id,))

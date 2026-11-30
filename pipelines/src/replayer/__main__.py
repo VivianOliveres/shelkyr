@@ -1,5 +1,5 @@
-"""Replay one window of `bronze/Bank/` to the replay topic: reset, start, publish, close, and
-wait for the services under test.
+"""Replay one window of `bronze/Bank/` to the replay topic: reset, start, publish, close, wait
+for the services under test, and score the run against the labelled incidents.
 
     just replay experiments/skeleton.toml \\
         --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00 [--speed 60]
@@ -11,7 +11,9 @@ default it goes as fast as the broker accepts. The speed never changes what is p
 
 An experiment with a `[detector]` section waits for service-anomaly-detector (`just
 detector`): it must answer before anything is touched, and report the run done within
-`--wait-timeout` seconds after the close. Without one, the replay waits for no service.
+`--wait-timeout` seconds after the close. The run is then scored: its detections are
+matched to the incidents and the detection metrics logged to its MLflow run; it ends `done`.
+Without one, the replay waits for no service, is not scored and ends `published`.
 
 Every endpoint must be Shelkyr's own (loopback, Shelkyr's port range): checked before any
 client is opened.
@@ -22,6 +24,7 @@ import math
 import signal
 from collections.abc import Generator
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 
 import mlflow
@@ -36,6 +39,7 @@ from replayer.isolation import require_shelkyr_endpoints
 from replayer.replay import ReplayRequest, ReplayResult, ReplayTerminated, Stack, run_replay
 from replayer.wait import DETECTOR, WAIT_TIMEOUT_S, Service
 from replayer.window import ReplayWindow, parse_instant
+from scoring.replay_run import score_replay_run
 from storage.s3_client import S3Client
 from utils.logging import get_logger
 
@@ -120,20 +124,23 @@ def parse_request(argv: list[str] | None = None) -> ReplayRequest:
 
 @contextmanager
 def open_stack(config: Config) -> Generator[Stack]:
-    """The clients of a replay, on endpoints checked to be Shelkyr's own."""
+    """The clients of a replay, on endpoints checked to be Shelkyr's own, and its scoring
+    bound to them: the composition root, the one replayer module that reaches the labels."""
     require_shelkyr_endpoints(config)
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     admin = AdminClient({"bootstrap.servers": config.kafka_bootstrap_servers})
     registry = SchemaRegistryClient({"url": config.schema_registry_url})
     # Checked by require_shelkyr_endpoints: the URL is set.
     with psycopg.connect(config.database_url or "", autocommit=True) as db:
+        s3 = S3Client.from_config(config)
         yield Stack(
-            s3=S3Client.from_config(config),
+            s3=s3,
             admin=admin,
             registry=registry,
             producer=ReplayProducer(config.kafka_bootstrap_servers),
             db=db,
             detector=Service(DETECTOR, config.anomaly_detector_url),
+            score=partial(score_replay_run, db, s3),
         )
 
 
