@@ -1,22 +1,35 @@
 import contextlib
 import functools
+import importlib
+import inspect
+import logging
+import os
+import pkgutil
 import signal
+import subprocess
+import sys
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 from replayer_bronze import REPO, capture
 
+import replayer
 import replayer.__main__ as cli
+import scoring
+import storage
 from config import load_config
-from replayer.__main__ import parse_request
+from replayer.__main__ import EXIT_FAILED, EXPECTED_ERRORS, parse_request
+from replayer.contract import WireFormatError
+from replayer.experiment import ExperimentFileError
 from replayer.isolation import ForeignEndpointError
-from replayer.replay import ReplayResult, ReplayTerminated, Stack
+from replayer.replay import ReplayResult, ReplayTerminated, ScoredRunWithoutScenarioError, Stack
 from replayer.run_registry import RunStatus
-from replayer.wait import DETECTOR, WAIT_TIMEOUT_S, Service
-from scoring.catalogue import render
-from scoring.replay_run import check_replay_window, score_replay_run
-from scoring.scenarios import Scenario, ScenarioKind
+from replayer.wait import DETECTOR, WAIT_TIMEOUT_S, FetchError, Service
+from scoring.catalogue import CatalogueError, render
+from scoring.replay_run import ScoringRunMismatchError, check_replay_window, score_replay_run
+from scoring.scenarios import Scenario, ScenarioError, ScenarioKind
+from storage.datasets import DatasetContractError
 
 # Has a [detector] section: its runs are scored.
 SKELETON = str(REPO / "experiments" / "skeleton.toml")
@@ -329,3 +342,114 @@ def test_parse_request_of_a_publish_only_experiment_with_a_scenario_takes_it(
     request = parse_request([publish_only, "--scenario", "2021-03-12-01"])
 
     assert (request.scenario, request.window) == (SCENARIO, SCENARIO.window)
+
+
+@pytest.fixture
+def records(monkeypatch) -> list[logging.LogRecord]:
+    """The records of the CLI's logger, with their exception info."""
+    seen: list[logging.LogRecord] = []
+    handler = logging.Handler()
+    handler.emit = seen.append  # type: ignore[method-assign]
+    monkeypatch.setattr(cli.logger, "handlers", [*cli.logger.handlers, handler])
+    monkeypatch.setattr(cli.logger, "isEnabledFor", lambda level: True)
+    return seen
+
+
+def raising(error: BaseException):  # noqa: ANN201 - stands for cli.replay
+    def replay(request: object, config: object) -> None:
+        raise error
+
+    return replay
+
+
+@pytest.mark.parametrize("error_class", EXPECTED_ERRORS)
+def test_main_on_an_expected_error_logs_its_message_without_a_traceback(
+    monkeypatch, publish_only, records, error_class
+):
+    monkeypatch.setattr(cli, "get_config", lambda: load_config(OWN))
+    monkeypatch.setattr(cli, "replay", raising(error_class("invented reason. Expected a fix")))
+
+    assert cli.main([publish_only, *WINDOW]) == EXIT_FAILED == 1
+    assert [(r.getMessage(), r.levelno, r.exc_info) for r in records] == [
+        (
+            f"Replay stopped by {error_class.__name__}: invented reason. Expected a fix",
+            logging.ERROR,
+            None,
+        )
+    ]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("bug"), KeyError("x"), ScoringRunMismatchError()])
+def test_main_on_an_unexpected_error_lets_it_raise_with_its_traceback(
+    monkeypatch, publish_only, records, error
+):
+    monkeypatch.setattr(cli, "get_config", lambda: load_config(OWN))
+    monkeypatch.setattr(cli, "replay", raising(error))
+
+    with pytest.raises(type(error)):
+        cli.main([publish_only, *WINDOW])
+
+    assert records == []
+
+
+# Exception classes of the replay's packages that `main` leaves to their traceback, or that
+# never reach it, with the reason.
+NOT_EXPECTED: dict[type[BaseException], str] = {
+    ReplayTerminated: "has its own exit code, EXIT_TERMINATED",
+    ExperimentFileError: "raised while parsing: a usage error",
+    CatalogueError: "raised while parsing: a usage error",
+    ScoredRunWithoutScenarioError: "raised while parsing: a usage error",
+    FetchError: "wrapped by the wait into ServiceNotReadyError or retried",
+    WireFormatError: "raised by decode, which tests and tools use",
+    ScenarioError: "raised while building the catalogue, not by a replay",
+    ScoringRunMismatchError: "an invariant of the code: a bug",
+    DatasetContractError: "a dataset breaking its registry contract: a bug",
+}
+
+
+def defined_exception_classes() -> set[type[BaseException]]:
+    """Every exception class defined in a module of replayer, scoring and storage."""
+    found = set()
+    for package in (replayer, scoring, storage):
+        for module_info in pkgutil.iter_modules(package.__path__, f"{package.__name__}."):
+            module = importlib.import_module(module_info.name)
+            found |= {
+                member
+                for _, member in inspect.getmembers(module, inspect.isclass)
+                if issubclass(member, BaseException) and member.__module__ == module.__name__
+            }
+    return found
+
+
+def test_every_exception_class_of_the_replay_is_expected_or_knowingly_left_out():
+    assert not set(EXPECTED_ERRORS) & set(NOT_EXPECTED)
+    assert defined_exception_classes() == set(EXPECTED_ERRORS) | set(NOT_EXPECTED)
+
+
+def test_replayer_with_a_foreign_endpoint_exits_1_with_its_message_and_no_secret(publish_only):
+    """The real process, as the shell sees it: stderr and the exit code."""
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "SHELKYR_DATABASE_URL": "postgresql://u:invented-pw@db.example:5432/shelkyr",
+        "SHELKYR_KAFKA_BOOTSTRAP_SERVERS": "127.0.0.1:9092",
+        "SHELKYR_S3_ACCESS_KEY_ID": "invented-id",
+        "SHELKYR_S3_SECRET_ACCESS_KEY": "invented-secret",
+        "MLFLOW_DISABLE_AGENT_HINT": "1",
+    }
+    done = subprocess.run(
+        [sys.executable, "-m", "replayer", publish_only, *WINDOW],
+        cwd=REPO / "pipelines" / "src",
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+    assert done.returncode == 1
+    assert "Traceback" not in done.stderr
+    assert "Replay stopped by ForeignEndpointError: Refusing to replay" in done.stderr
+    assert "SHELKYR_KAFKA_BOOTSTRAP_SERVERS: 127.0.0.1:9092 is not a loopback host" in done.stderr
+    assert "SHELKYR_DATABASE_URL: libpq would use a host that is not loopback" in done.stderr
+    assert "invented-pw" not in done.stderr
+    assert "invented-secret" not in done.stderr

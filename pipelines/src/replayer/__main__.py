@@ -28,6 +28,11 @@ default it goes as fast as the broker accepts. The speed never changes what is p
 
 Every endpoint must be Shelkyr's own (loopback, Shelkyr's port range): checked before any
 client is opened.
+
+Exit codes: 0, the run is `done` or `published`; 2, the arguments are refused (usage);
+1, the replay stopped on an error it raises on purpose (a refusal before anything is
+touched, or a failed run): its message is logged, without a traceback; 143, SIGTERM. Any
+other exception is a bug: Python prints its traceback and exits 1.
 """
 
 import argparse
@@ -44,21 +49,53 @@ from confluent_kafka.admin import AdminClient
 from confluent_kafka.schema_registry import SchemaRegistryClient
 
 from config import Config, get_config
-from replayer.broker import ReplayProducer
+from replayer.broker import DeliveryError, ReplayProducer, TopicResetError
 from replayer.experiment import load_experiment
-from replayer.isolation import require_shelkyr_endpoints
+from replayer.isolation import ForeignEndpointError, require_shelkyr_endpoints
 from replayer.replay import ReplayRequest, ReplayResult, ReplayTerminated, Stack, run_replay
-from replayer.wait import DETECTOR, WAIT_TIMEOUT_S, Service
+from replayer.run_registry import ExperimentConflictError
+from replayer.wait import (
+    DETECTOR,
+    WAIT_TIMEOUT_S,
+    Service,
+    ServiceNotReadyError,
+    ServiceRunError,
+    ServiceWaitTimeout,
+)
 from replayer.window import ReplayWindow, parse_instant
 from scoring.catalogue import catalogue_path, find_scenario
-from scoring.replay_run import check_replay_window, score_replay_run
+from scoring.detection import CutWindowError, DetectionOutsideReplayError
+from scoring.replay_run import ExpectedIncidentsError, check_replay_window, score_replay_run
 from scoring.scenarios import Scenario
-from storage.s3_client import S3Client
+from storage.frames import ControlTotalError
+from storage.locks import LockHeldError
+from storage.s3_client import MissingPartitionError, S3Client
 from utils.logging import get_logger
 
 logger = get_logger(__name__)
 # The shell's convention for a process ended by SIGTERM: the run is `failed` in Postgres.
 EXIT_TERMINATED = 128 + signal.SIGTERM
+# A replay stopped by one of EXPECTED_ERRORS: the shell's generic failure.
+EXIT_FAILED = 1
+# The errors a replay raises on purpose, each with a message saying what is wrong and what to
+# do: `main` logs the message and exits EXIT_FAILED, without a traceback. Any other exception
+# is a bug and keeps its traceback. A unit test classifies every exception class of the
+# replayer, the scoring and the storage: a new one is listed here or knowingly left out.
+EXPECTED_ERRORS: tuple[type[Exception], ...] = (
+    ForeignEndpointError,  # an endpoint, or an advertised broker, is not Shelkyr's
+    MissingPartitionError,  # a bronze day of the window, or a labels day, is absent
+    CutWindowError,  # the window cuts a detection window
+    ExpectedIncidentsError,  # the labels do not give the scenario's count
+    ServiceNotReadyError,  # a service under test is down, or built on another schema
+    ExperimentConflictError,  # the experiment id is stored with another configuration
+    LockHeldError,  # another replay holds the topic
+    TopicResetError,  # the topic cannot be emptied as it stands
+    DeliveryError,  # a message may not be on the topic
+    ControlTotalError,  # the published count differs from bronze
+    ServiceWaitTimeout,  # a service did not report the run done in time
+    ServiceRunError,  # a service reported the run done with a problem
+    DetectionOutsideReplayError,  # a service stored a detection the replay clock never reached
+)
 
 
 def _positive(text: str) -> float | None:
@@ -188,6 +225,13 @@ def main(argv: list[str] | None = None) -> int:
             stop,
         )
         return EXIT_TERMINATED
+    except EXPECTED_ERRORS as error:
+        logger.error(
+            "Replay stopped by %s: %s",
+            type(error).__name__,
+            error,
+        )
+        return EXIT_FAILED
     logger.info(
         "Replay run id: %s, status %s",
         result.replay_run_id,
