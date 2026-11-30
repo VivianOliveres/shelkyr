@@ -81,6 +81,14 @@ repos:
         entry: scripts/cargo-each.sh "test"
         language: system
         files: \.rs$|(^|/)Cargo\.(toml|lock)$
+      # The detector's tests read these files of other parts (tests/contract.rs): a change
+      # to one of them must run them too, or a stale fixture passes the commit.
+      - id: cargo-test-detector-contract
+        name: cargo test (detector, on a file its tests read)
+        entry: scripts/cargo-each.sh "test" service-anomaly-detector/Cargo.toml
+        language: system
+        pass_filenames: false
+        files: ^pipelines/src/replayer/(contract\.py|isolation\.py|replay_message\.avsc)$|^service-anomaly-detector/tests/fixtures/|^infra-local/\.env\.example$
 
   - repo: local
     hooks:
