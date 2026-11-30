@@ -1,0 +1,669 @@
+# Anomaly detection: what can be done on the Bank dataset
+
+Written on 2026-11-30, before the first real detector. It lists the families of anomaly
+detection algorithms used for RCA, says for each one why it is interesting, what it costs,
+how it would behave on this dataset, and whether it is worth an experiment here. It ends
+with the methods that will not work and with a proposed order of experiments.
+
+How to read it:
+
+- It is a map of options, not a decision. Nothing here fixes a threshold, a model or the
+  assignment of days: those stay the owner's calls (section 9).
+- **Measured** means read from the telemetry for this document (mostly on `2021_03_04`, the
+  traffic shape on five days). **Expected** means general knowledge of the method or of
+  the fault type, to be confirmed by an experiment. Every numeric example in section 5 is
+  **illustrative**: invented values that show the mechanism, not observations.
+- No telemetry was lined up with `record.csv` to write it. What an incident looks like in
+  the signals is still unknown, on purpose: looking is an analysis to do on train days once
+  the days are assigned.
+- Vocabulary: the glossary of `CLAUDE.md` (anomaly, detection, detection window, normal
+  period, available time) and `docs/ml-glossary.md`.
+
+## 1. The short answers
+
+**Is the lack of seasonality data a blocker?** No, but it removes a whole shelf of methods.
+
+- There *is* a strong **daily** shape: the traffic comes from a load generator (`k6` in the
+  access logs) that plays nearly the same profile every day, from almost nothing between
+  03:00 and 05:00 (UTC+8) to a peak more than a hundred times higher around 10:00 and 15:00.
+- There is **no weekly or monthly** seasonality to learn: ten days, not contiguous, over
+  three weeks; and the Saturday and the Sunday measured look like the Tuesday.
+- So the methods that *learn* a seasonal model from weeks of history (STL, Holt-Winters,
+  Prophet, the deep models of the literature) are out or crippled. What remains is either
+  to ignore the season with short memories, or to replace "time of day" by what actually
+  drives the shape: **the load**, which the business KPIs give every minute.
+
+**What decides the choice of method here** is less the algorithm than five facts of the
+dataset: a 16-minute detection window with metrics sampled every one to six minutes;
+about 1,700 series of which a third never move; incidents 11 minutes apart with no end
+time; training days that are full of incidents; and three signals that each cover a
+different subset of the components.
+
+**Where to start**: robust statistics and change-point tests on a short trailing window,
+first on the business KPIs, then on the resource KPIs of each component, combined by a
+simple agreement rule per component. This is also what the recent benchmarks of the field
+find hard to beat (section 4).
+
+## 2. What the detector has to produce
+
+The definitions are in the `rca-evaluation` skill; this is what they imply for a method.
+
+| constraint | source | consequence for a method |
+|---|---|---|
+| A detection counts inside `[t0 - 1 min, t0 + 15 min]` | rule 6 | The whole pipeline (sampling, window, persistence, grouping) has 15 minutes. A method that needs 30 minutes of post-change data cannot score. |
+| One `detection` row per incident; the detector groups | rule 7 | A method outputs anomalies continuously; a separate rule turns them into one row. Staying raised is free, raising twice is a duplicate. |
+| False positives are counted per hour of normal period | rule 6 | With thousands of series, the false positive rate is decided by how anomalies are combined, more than by the per-series test. |
+| Nothing reads past the replay clock | rule 1 | No centred window, no smoothing that uses later points, no statistics over the whole day, no dictionary or graph built from the full dataset. |
+| Deterministic replay | rule 4 | A randomised method (a forest, a sampled model) needs a fixed seed and still gets its spread reported. |
+| The detector is a Rust service; Python fits | `.claude/decisions/architecture.md` | Each method is judged on what its live scorer needs: a few lines of arithmetic, an exported model (ONNX), or a Python runtime that does not exist on the live path. |
+
+Three layers follow, and almost every method below is a choice for one of them:
+
+1. **Series scoring**: each series (a KPI of a component, a business KPI of a service, a
+   latency derived from spans or logs) gets an anomaly score at each new point.
+2. **Decision**: anomalies are combined, per component and over the system, into the
+   decision that an incident is under way.
+3. **Grouping**: the decision becomes one `detection` row, and a quiet period decides when
+   the next row may be written.
+
+### The chance level
+
+Detection windows cover a good part of a day: with 10 to 21 incidents, 16 minutes each,
+between 2.7 and 5.6 hours of 24 (less where windows overlap). A detection thrown at random
+has roughly a 10 to 20% chance of falling in a window, and **a detector that fires every
+16 minutes finds every incident** while producing about 90 detections a day. This is why
+the fixed-rate baseline of rule 11 exists, and why a detection rate is never read without
+its false positives and duplicates.
+
+## 3. What the signals allow
+
+### 3.1 Time and history
+
+| fact | status | consequence |
+|---|---|---|
+| Ten days: 03-04, 05, 06, 07, 09, 10, 12, 23, 24, 25 (Thu, Fri, Sat, Sun, Tue, Wed, Fri, Tue, Wed, Thu). Longest contiguous run: four days, two of them atypical. | `docs/bank-dataset.md` | No weekly model. A seasonal model needs at least two clean periods in a row; for a daily period that exists only on 03-06/07, 03-09/10 and 03-23/24/25. |
+| Hourly request totals of 03-06, 03-07 and 03-23 are within a few percent of each other, hour by hour, except one hour (09:00 on 03-23: 72 thousand against about 125). 03-04 has the same shape at half the level. | measured | The daily shape is a scripted load profile. "Same hour yesterday" is a usable reference for traffic, but a day can run at another level, so a profile must be relative to the load, not absolute. |
+| Requests per hour go from under 1,000 (03:00 to 05:00) to 85,000-133,000 (09:00 to 17:00); the jump from 08:00 to 09:00 is about a factor 3. | measured | Any series that follows the load (CPU, network bytes, threads, request counts) ramps hard twice a day. A detector with a short memory and no notion of load will fire on the ramps, every day. |
+| 2021-03-05 has no traffic for nine hours and no incident. | `docs/bank-dataset.md` | The only label-free day is not a normal day; it cannot serve as "the normal state". |
+| Each replay run is one time window and starts with empty run state. | architecture decisions | A trailing window is empty at the start of a run. Either the first incidents of a day are sacrificed, or the run is seeded from a normal state fitted on train days, or the replay window starts before the scored one. |
+| Train days contain 10 to 21 incidents each, with a start and no end. | `docs/bank-dataset.md` | There is no clean normal data to fit on. Anything fitted offline must be robust to contamination (medians, quantiles), and incident periods cannot be cut out exactly since their duration is unknown. |
+| The labels are a subset of the real failures. | `docs/bank-dataset.md` | A method cannot be tuned to "zero false positives": some are real unlabelled failures. |
+
+### 3.2 The series
+
+Measured on `2021_03_04`, container metrics: 1,673 series (component x KPI name).
+
+| fact | consequence |
+|---|---|
+| Cadence: 245 series at about one point a minute, 731 at one every two minutes, 575 between one every 2 and every 6 minutes, 122 slower (27 with fewer than 20 points in the day). | "Three consecutive points" means 3 to 18 minutes depending on the series. Persistence rules must be written in time, not in points, and slow series cannot take part in a 15-minute detection. |
+| 568 series (34%) are constant over the day (capacities, limits, flags, counters that never move). | Their spread is zero: any z-score divides by zero and the first change is an infinite anomaly. They need a rule of their own (a change of a constant is an event) or exclusion. |
+| 118 of the 1,100 moving series only ever increase (uptimes, cumulative counters, used space). | A counter must be turned into a rate before any level test; its raw value always looks like a trend. |
+| The sampling is irregular and series are not aligned with each other. | Multivariate methods need a resampling step first (last value carried forward on a common grid), which is itself a design choice: carrying a value forward hides a silence. |
+| About 1.2 million container metric points a day. | A per-point false alarm probability of 1 in 10,000 still gives about 120 false anomalies a day. Aggregation is not optional (section 6). |
+
+Business KPIs, measured on `2021_03_04`: 11 services, one row per minute when there is
+traffic (about 1,230 of 1,440 minutes).
+
+| fact | consequence |
+|---|---|
+| 41 to 50 requests per minute per service on average, on a half-volume day. | `sr` moves in steps of about 2%: one failed request is a visible drop. `mrt` is a mean over a few dozen requests, so heavy-tailed and noisy. |
+| `sr` is below 100 on about 10 minutes of the day per service, `rr` on 9 to 14. | The success rate is almost always exactly 100: its spread is zero, a z-score is meaningless, and a **static threshold** is the natural test. This is the baseline of rule 11, and probably a strong one. |
+| Mean `mrt` differs by a factor 3 between services (about 750 to 2,200 ms). | Thresholds on response time are per service, never global. |
+| No row when there is no traffic. | Silence is not zero (see the trap in `docs/bank-dataset.md`): the detector decides what a missing minute means, and the stream has no clock message to tell late from missing (open point of the 2026-11-27 architecture entry). Container metrics arrive continuously, so the replay clock itself moves finely. |
+
+### 3.3 What each component offers
+
+Measured on `2021_03_04` (KPI families) and from `docs/bank-dataset.md` (logs, spans).
+
+| component | labelled | OS KPIs | middleware KPIs | logs | spans |
+|---|---|---|---|---|---|
+| `Tomcat01-04` | yes | CPU, memory, disk, network, processes | JVM memory, requests, threads, sessions | `gc`, `localhost_access_log` | yes |
+| `IG01-02`, `MG01-02` | yes | same | JVM memory, threads | none | yes |
+| `apache01-02` | yes | same | none | `apache_access_log` | **no** |
+| `Mysql01-02` | yes | same | about 120 MySQL KPIs | `slow`, `error` | **no** |
+| `Redis01-02` | yes | same | Redis KPIs | none | **no** |
+| `dockerA1-2`, `dockerB1-2` | no | per-container CPU, memory, network | none | none | yes |
+
+- **Container metrics are the only signal that covers every labelled component.** A
+  detector built on traces alone is blind to Apache, MySQL and Redis except through the
+  callers; one built on logs alone is blind to IG, MG and Redis.
+- The access logs are a hidden metric source. A Tomcat line carries the caller, the
+  service, the HTTP status and the response time; an Apache line the service, the status
+  and a duration. That gives **Apache a latency and an error series although it emits no
+  span**, and Tomcat a per-request view finer than its KPIs. Volume on 03-06: 1.31 million
+  Tomcat lines, 0.65 million Apache lines, 4,887 MySQL slow-query lines, 3,842 GC lines,
+  10 MySQL error lines.
+- Spans carry a duration and nothing else: no status, no operation name. Trace-based
+  detection here means latency and volume, never error codes. The traces are a sample of
+  the requests, the parent links are not clean (8% of children start before their parent
+  on 03-04) and the last three days have second resolution.
+
+### 3.4 What each fault type should look like
+
+Expected, not measured. The OpenRCA authors kept an incident only when it was visible on
+the root cause component, mostly on the KPIs of the resource its reason names, so by
+construction most labelled incidents leave a trace in the container metrics.
+
+| reason (incidents) | where it should show first | kind of change | caveat |
+|---|---|---|---|
+| high CPU usage (33) | CPU utilisation, load, user time of the component | level shift, within one or two samples | CPU also follows the traffic ramps |
+| network packet loss (32), network latency (27) | durations of spans and access-log requests that cross the component; `mrt`; TCP connection counts; interface error counters | shift of a latency distribution, more than of a mean | the OpenRCA README says network faults usually cannot be identified from KPIs alone; 43% of the incidents are of this kind |
+| high disk I/O read (19) | disk read rate, percent busy, I/O wait | level shift | |
+| high memory usage (10) | used memory percent, process memory | step or fast ramp | the authors needed `mrt` and logs to confirm some of them |
+| JVM OOM heap (7) | heap used, GC log frequency and pause times | ramp, then GC storm | GC logs exist for Tomcat only |
+| high disk space usage (5) | used space of a filesystem | step on a normally flat or slowly growing series | slow cadence series are useless here |
+| high JVM CPU load (3) | JVM process CPU, then OS CPU | level shift | three incidents: no per-reason statistics are possible |
+
+Two consequences. First, the dominant shape is the **level shift that lasts**, not the
+isolated spike: methods that detect a change of regime match the faults better than
+methods that detect one odd point. Second, **every tier is redundant** (two Apache, four
+Tomcat, two of each other): a fault on one instance may never reach the business KPIs.
+How many incidents are visible from the user side at all is the first thing to measure,
+because it is the ceiling of every symptom-first design.
+
+## 4. What the field does
+
+A short orientation, so the catalogue below has a context.
+
+- **In RCA research, detection is the neglected half.** Most root cause papers assume a
+  detector exists and are handed the failure time, or a window known to contain it (this
+  is what the OpenRCA protocol does). When a paper does detect, it is usually with a
+  3-sigma rule or a change-point test on the response time of the front service. BARO
+  (FSE 2024) is a notable exception: it shows that root cause rankers degrade quickly when
+  the detection time is off by a few minutes, and pairs a multivariate Bayesian online
+  change-point detector with a robust scorer (median and interquartile range).
+- **Simple statistics hold up.** The microservice benchmarks (RCAEval, 2024-2025: three
+  systems, 735 failure cases, fifteen baselines) and the BARO evaluation keep a plain
+  "N-sigma" scorer among their strongest metric-based baselines.
+- **The deep time-series detectors were oversold.** Kim et al. (AAAI 2022) showed that the
+  usual protocol (point adjustment) lets a random score reach the state of the art; Wu and
+  Keogh (2021) that the popular benchmarks are flawed (trivial anomalies, mislabelled
+  segments); TSB-AD (NeurIPS 2024, 40 algorithms on about a thousand curated series)
+  re-ranked the field and found no systematic advantage for the newest neural
+  architectures, with a caution on foundation models (possible contamination of their
+  training data by the benchmarks). Evaluations of time-series foundation models as
+  zero-shot detectors are mixed in 2025-2026: sometimes ahead, sometimes behind trivial
+  "difference with the last points" baselines.
+- **In production, alerting is symptom-first.** The Google SRE practice alerts on the user
+  side (latency, traffic, errors, saturation) and uses the anomalies of the components as
+  evidence for the diagnosis. The glossary of this project already says it: an anomaly is
+  evidence, not an alert.
+- **Logs**: the standard pipeline is template extraction (Drain, 2017), then counting.
+  Sequence models (DeepLog, LogBERT) dominate the papers; an ICSE 2024 study found simple
+  methods as accurate and much faster on the public datasets.
+- **Traces**: detection is done on latency per operation or per call path, and on the
+  structure of the trace (TraceAnomaly, 2020); the methods that rank services from traces
+  (MicroRank, TraceRCA) are root cause methods and belong to the explainer.
+
+## 5. The catalogue
+
+Each entry: the idea, an illustrative example, what speaks for it, what speaks against it,
+and a verdict for Shelkyr. Verdicts:
+
+| verdict | meaning |
+|---|---|
+| **baseline** | required by rule 11, built before anything else |
+| **first wave** | cheap, fits the signals, a scorer of a few lines in Rust |
+| **second wave** | worth an experiment once the first wave has numbers to beat |
+| **benchmark only** | can be run offline in Python for comparison, not meant to be served |
+| **no** | does not fit this dataset or this evaluation; the reason is in section 7 |
+
+### 5.1 Baselines
+
+**Static threshold on the business KPIs** (baseline). Fire when a service's `sr` is under
+a fixed value, or its `mrt` above a fixed value, for some time.
+*Example*: `sr` of ServiceTest3 reads 100, 100, 95.6, 91.1: under 99 for two minutes, a
+detection at the second minute.
+*For*: no history, no state, readable; `sr` is flat at 100, which is the ideal case for a
+fixed limit. *Against*: sees only what reaches the users; one limit on `mrt` cannot fit
+services whose normal response time differs by a factor 3, nor a day at half load.
+A refinement from SRE practice is the **burn rate**: fire when the errors of the last five
+minutes consume the error budget N times faster than allowed. The usual pairing with a
+one-hour window does not fit a 15-minute detection window; only the short window is usable.
+
+**Fixed-rate detector** (baseline). Fires every N minutes whatever the data. It gives the
+chance level of section 2 for any false positive budget.
+
+### 5.2 Point tests on a trailing window
+
+All of these compare the new point with a summary of the recent past of the same series.
+
+**Percent deviation from a moving mean** (no, as such). "More than 10% above the mean of
+the last hour".
+*Example*: mean CPU 20%, new point 23%: +15%, fires. *Against*: a percentage has no notion
+of the series' own noise: 10% is nothing for `mrt` and enormous for memory. Every series
+needs its own percentage, which is what a z-score computes.
+
+**Moving z-score / N-sigma** (first wave, as the reference). Distance from the trailing
+mean in standard deviations.
+*Example*: a Tomcat's CPU over the last hour has mean 22 and standard deviation 3; the new
+point is 61: z = 13.
+*For*: the reference of the RCA literature, trivial to serve, unit-free so one threshold
+serves many series. *Against*: the incident enters the window and inflates the mean and
+the deviation, so the detector goes blind while the fault lasts and during the next
+incident 11 minutes later; one spike poisons the next hour; assumes a roughly symmetric,
+stable noise, which `mrt` does not have.
+
+**Robust z-score (median and MAD)** (first wave). The same with the median and the median
+absolute deviation.
+*Example*: same series, median 22, MAD 2 (scale about 3): z = 13; and after ten minutes of
+fault the median is still 22, where the mean would have drifted to 28.
+*For*: up to half the window can be abnormal before the reference moves, which is exactly
+the situation of back-to-back incidents and contaminated history. *Against*: a third of
+the series are constant and many are quantised, so MAD is often zero: a floor on the scale
+is needed and becomes a parameter; the median costs more than a running mean (a sorted
+window per series, fine at this volume).
+
+**EWMA control chart** (first wave, variant). An exponentially weighted mean and variance
+instead of a window: two numbers of state per series.
+*For*: the smallest state (it matters for `run_state` checkpoints), a natural forgetting.
+*Against*: not robust: same blindness as the plain z-score unless updates are frozen while
+the series is anomalous, and freezing is a rule to tune (when does a new level become the
+normal one?).
+
+**Quantile and interquartile rules** (first wave, variant). Fire above a high quantile of
+the window plus a multiple of the interquartile range. Suited to skewed series (latencies).
+
+### 5.3 Change-point tests
+
+They ask "did the regime change?" rather than "is this point odd?", which is the shape
+section 3.4 expects.
+
+**CUSUM and Page-Hinkley** (first wave). Accumulate the deviations from the reference
+beyond a small slack; fire when the sum passes a limit.
+*Example*: `mrt` of a service: reference 2,200 ms, noise 300. A network latency fault
+moves the mean to 2,650 (+1.5 sigma): no single point reaches the 3-sigma line at 3,100.
+With a slack of half a sigma, each point adds about one sigma to the sum, which passes a
+limit of 5 after five minutes.
+*For*: detects small sustained shifts that point tests never see; one addition per point;
+the delay for a shift of a given size is predictable. *Against*: two parameters per series
+family (slack and limit); a slow legitimate ramp (traffic at 09:00) accumulates like a
+fault unless the reference follows the load; must be reset after firing.
+
+**Two-window tests** (first wave). Compare the last few minutes with the window before
+them using a two-sample test: difference of medians in robust units (the BARO scorer), a
+rank test (Mann-Whitney), or a distribution distance (Kolmogorov-Smirnov; an energy
+distance in epsilon-Diagnosis, 2019).
+*Example*: span durations of calls through IG01: median 87 ms before, 140 ms in the last
+five minutes. The mean is dominated by a few slow outliers either way; the rank test sees
+that nearly all recent values sit above the old median.
+*For*: works on distributions, so suited to latencies and to raw spans or log lines rather
+than their per-minute mean; no assumption on the noise. *Against*: needs enough points in
+the short window: on a KPI sampled every two minutes, five points are ten minutes of the
+fifteen available; it is best where points are many (spans, access logs, one-minute KPIs).
+
+**Bayesian online change-point detection** (second wave). Maintains the probability
+distribution of "how long since the last change" and updates it at each point (Adams and
+MacKay, 2007); BARO uses a multivariate version as its detector.
+*For*: a probability instead of a tuned limit; handles several series jointly; the method
+with the best published results on microservice benchmarks. *Against*: needs a model of
+the data within a regime (Gaussian by default: wrong for constants and latencies); state
+grows with the run length unless pruned; more work to serve and to make deterministic to
+the bit. Worth it only if CUSUM and two-window tests leave a gap.
+
+**ADWIN and other drift detectors** (no). Built to adapt a model to a drift over thousands
+of points; too slow to react at one point per two minutes.
+
+**Offline segmentation: PELT, binary segmentation** (no for detection; useful offline).
+They find the optimal breakpoints of a complete series, so they read the future. Their
+place is an offline, label-free description of train days ("how many regime changes does a
+normal day hold?"), which gives the floor of false positives a change-point detector faces.
+
+### 5.4 Taking the daily shape into account
+
+**Load normalisation** (first wave). Replace "time of day" by its cause: model each
+load-driven series as a function of the request count of the same minute, fitted on train
+days with a robust regression, and test the residual.
+*Example*: on train days a Tomcat's CPU is about 5 + 0.017 x requests per minute. At
+09:10 the system serves 2,000 requests a minute: expected 39%. Observed 41%: nothing.
+Observed 75%: a residual of +36 points. At 04:00 with 10 requests a minute, expected 5%:
+an observed 40% is flagged although 40% is an ordinary daytime value.
+*For*: needs no season, only pairs of (load, value), so the few train days are enough; it
+removes the ramps and the half-load day in one stroke; it turns a contextual anomaly into
+a point anomaly; ratios such as CPU per request are readable evidence for the explainer.
+*Against*: a fault that changes the traffic itself (errors, retries, timeouts) moves the
+reference; the relation is not linear near saturation; it applies to the load-driven
+series only (not disk space, not heap); the business KPI of a minute is available one
+minute late, so the residual lags; the load must be attributed to a component (total
+traffic is a start, per-caller counts from the access logs are finer).
+
+**Time-of-day profile from train days** (second wave). For each series, the median and
+spread per minute of day over the train days, stored as normal state; test the deviation
+from the profile.
+*Example*: the profile says a Tomcat's busy threads at 09:10 are 38 with a spread of 5.
+*For*: simple; handles the ramps. *Against*: three to six train days per minute of day is
+a thin estimate (it needs smoothing over neighbouring minutes); the profile is absolute,
+so a day at another level (03-04, or the odd hour of 03-23) is one long anomaly; the train
+days are contaminated by incidents at fixed positions. Mostly superseded here by load
+normalisation; it stays a candidate for series that follow the clock and not the load
+(scheduled jobs, if any exist: not checked).
+
+**Differencing and short memory** (first wave, implicit). Test the change since the last
+points rather than the level, or keep the trailing window short enough (tens of minutes)
+that the season looks flat inside it. This is what the methods of 5.2 and 5.3 do by
+default; its cost is the ramps, to be measured as false positives by hour of day.
+
+**Seasonal models: Holt-Winters, STL, S-H-ESD, Prophet, seasonal ARIMA** (no). See
+section 7.
+
+### 5.5 Thresholds
+
+Every score above ends in a threshold, and the threshold is where the false positives are
+decided. Three ways to set it:
+
+- **A fixed value on a normalised score** ("z above 4"), tuned on tuning days. Simple, and
+  wrong for heavy-tailed series where z = 4 happens daily.
+- **An empirical quantile per series**, fitted on train days ("above the 99.9th percentile
+  of this series' score"). Adapts to each series; the quantile is itself polluted by the
+  incidents of the train days, which pushes thresholds up (a conservative error).
+- **Extreme value theory: SPOT and DSPOT** (Siffer et al., 2017) (second wave). Fit the
+  tail of the score's distribution and ask for the level exceeded with a chosen
+  probability, updated online.
+  *Example*: instead of choosing "4 sigma", ask for "a level this series passes once in
+  100,000 points"; the method answers 4.2 for a well-behaved series and 9 for `mrt`.
+  *For*: one parameter with a meaning (a false alarm rate), the same for all series.
+  *Against*: needs on the order of a thousand points to calibrate: a full day for most
+  series here, so the calibration is offline on train days; the fit is fragile on
+  quantised series.
+
+**Persistence** belongs here too: "k of the last n points" or "for at least m minutes". It
+is the cheapest false positive filter and the most direct cost in detection delay; on a
+two-minute series, "2 of 3" costs two to four minutes.
+
+### 5.6 Forecast-based detection
+
+Predict the next point, test the error.
+
+**Simple forecasters: exponential smoothing, autoregression, a Kalman filter** (second
+wave). *For*: the residual is cleaner than the raw value on smooth series, and a Kalman
+filter handles irregular sampling and missing points natively, which the other methods
+need a resampling step for. *Against*: on a level shift a one-step forecaster adapts in a
+few points and the residual returns to zero: the anomaly is seen at the change and then
+"forgotten", so grouping must hold the detection; an autoregression fitted on little data
+is unstable.
+
+**Learned forecasters (LSTM, transformers) and foundation models** (benchmark only for the
+latter, no for the former): see 5.8.
+
+### 5.7 Multivariate and unsupervised machine learning
+
+Score a vector (all KPIs of a component at one time, or a window of one series) instead of
+one value.
+
+**Isolation Forest** (second wave). Random trees isolate rare points quickly; fitted
+offline on train days, exported, scored live.
+*Example*: a MySQL instance where the read rate is high while the query count is low: each
+value is ordinary alone, the pair is rare.
+*For*: catches combinations no univariate test sees; no assumption on distributions;
+exports to ONNX. *Against*: it ignores time unless lag or difference features are added;
+it needs aligned vectors (the resampling problem); fitted on contaminated days it learns
+some incidents as normal; its score says "rare", not "which KPI", so the evidence for the
+explainer is poorer; load-driven KPIs make every busy hour look alike and every quiet hour
+rare unless the load is a feature.
+
+**Streaming forests: Random Cut Forest, Half-Space Trees** (second wave, one of them).
+The online cousins: the model updates with the stream, no offline fit. *For*: no train
+days needed, adapts to a new level. *Against*: randomised (seed and spread to report),
+cold start at the beginning of each replay, and a Rust implementation to write or to trust.
+
+**PCA and Mahalanobis distance** (second wave). Learn the normal correlations between the
+KPIs of a component; score the part of a new vector that the main axes do not explain.
+*For*: a classical monitoring tool that formalises "these series move together under
+load": it gets the load normalisation of 5.4 for free; linear algebra is easy to serve.
+*Against*: linear; sensitive to scaling and to the constant third of the series; same
+alignment problem.
+
+**Nearest neighbours, LOF, one-class SVM** (benchmark only). Distance-based outlier
+scores. They keep or compare against stored points: costly to serve, and in practice no
+better than a forest on this kind of data.
+
+**Matrix profile (discords)** (benchmark only). Finds the subsequence least similar to all
+the others; strong on repetitive shapes (heartbeats, machines). Here the subsequences
+would need to span minutes at one point per two minutes: too few points for a shape.
+
+### 5.8 Deep learning
+
+**Reconstruction models: autoencoders, VAEs (Donut, OmniAnomaly, USAD)**, **transformer
+detectors (Anomaly Transformer, TranAD)**, **learned forecasters (LSTM)** (no). See
+section 7: not enough clean data, and no evidence that they beat the methods above.
+
+**Time-series foundation models (Chronos, TimesFM, Moirai, MOMENT)** (benchmark only).
+Pretrained forecasters used zero-shot: give the recent history, read a predictive
+interval, flag what falls outside.
+*For*: they need no training data of ours, which is our scarce resource; they are what a
+2026 interview will ask about. *Against*: mixed evidence as detectors (section 4); a
+context of a few hundred points per series times a thousand series per minute is a GPU
+workload, not a Rust scorer; they are univariate forecasters, so everything said about
+ramps and load still applies. A fair experiment is offline, on the business KPIs only, as
+a comparison column.
+
+**Supervised classifiers on labelled incidents** (no for detection). With 136 incidents
+split by day, a classifier would see perhaps 60 positives; it also learns the injected
+fault types rather than "abnormal". Classifying the *reason* of a detected incident from
+its anomalies is a legitimate use, and is the explainer's job.
+
+### 5.9 Logs
+
+**Derived series from structured lines** (first wave). The logs here are five known
+formats, not free text: parse them and feed the series to the methods above.
+
+| source | series per minute |
+|---|---|
+| Tomcat and Apache access logs | request count, share of non-2xx statuses, latency quantiles; per component, per service, per caller |
+| GC log | collections, pause time, full collections, heap occupancy after collection |
+| MySQL slow log | slow queries, their query time; per calling Tomcat |
+| MySQL error log | lines per level (about ten lines a day: an event, not a series) |
+
+*Example*: the 95th percentile of the response time of `apache01` computed from its access
+log goes from 0.7 s to 2.4 s while `apache02` stays at 0.7 s: an anomaly that names a
+component which has no span at all.
+*For*: latency and error series for components the traces do not cover; per-request
+values allow the two-window tests of 5.3; a comparison between twin instances
+(`apache01` against `apache02`) is a reference that needs no history and no season.
+*Against*: the highest volume to process live (two million lines a day); real holes (no
+`apache01` log on 03-06, no MySQL log on 03-04); a log line is available when written,
+that is at the end of the request, and its timestamp semantics must be checked the way
+spans were.
+
+**Template counting with Drain** (second wave). Mask the variables, count each template
+per minute, flag a spike or a template never seen.
+*Example*: a line `OutOfMemoryError: Java heap space` appears for the first time.
+*For*: the standard approach; "new template" is a cheap, precise signal. *Against*: 99.5%
+of the lines are access logs with one template per service and status, which the parsing
+above handles better; the dictionary must be built on train days or online, never on the
+whole dataset (rule 1); the informative free text is small (GC and MySQL error logs).
+
+**Log volume per component** (first wave, trivial). Lines per minute, including silence: a
+component that stops logging.
+
+**Sequence models: DeepLog, LogAnomaly, LogBERT** (no). See section 7.
+
+### 5.10 Traces
+
+**Latency per component from spans** (first wave). Per minute and per emitting component:
+quantiles of the span durations, then any method of 5.2 to 5.4; or the raw durations into
+a two-window test.
+*For*: the signal expected to carry the network faults; many points per minute during the
+day, so distribution tests are possible. *Against*: only 12 components emit spans; a
+span's duration is available when the span ends, so a slow request is known late by
+construction (a 30-second timeout is seen 30 seconds later); the last three days have
+second resolution; almost no spans at night.
+
+**Self time** (second wave). A span's duration minus the durations of its children: the
+time spent in the component itself or in callees that emit no span.
+*Example*: a Tomcat span lasts 400 ms instead of 90, and its children did not get slower:
+the time went into Tomcat or into its calls to MySQL or Redis, which do not trace.
+*For*: separates a slow component from a victim of its callee, and gives an indirect view
+of MySQL and Redis. *Against*: needs the trace assembled (state per trace, a waiting
+time), parent links are not clean (8% of children start before their parent), sampled
+traces.
+
+**Span volume and call structure** (second wave). Spans per minute per component, and the
+share of traces with an unusual set of components (TraceAnomaly learns this with a deep
+model; counting shapes is the simple form). *For*: packet loss should show as missing or
+truncated traces. *Against*: volume follows the load (normalise as in 5.4).
+
+**Trace-based rankers: MicroRank, TraceRCA** (not detection). They rank suspects once an
+incident is known: explainer material.
+
+### 5.11 What is not a detector
+
+**An LLM reading telemetry** (no). Too slow and too costly per minute of stream, not
+deterministic, and unable to read a thousand series; its place is the explainer, fed with
+the anomalies. **Causal discovery and graph methods** (PC, random walks, CIRCA, RCD):
+they need the anomalies as input and answer "which component", not "is there an incident".
+
+## 6. From anomalies to one detection
+
+The per-series test is half of the detector. The other half decides the false positives.
+
+**Why it cannot be skipped.** About 1.2 million metric points a day: at a per-point false
+alarm rate of 1 in 10,000, 120 false anomalies a day, six an hour of normal period, before
+logs and traces are counted.
+
+Options, from simple to elaborate:
+
+| rule | example | for | against |
+|---|---|---|---|
+| **Symptom gate** | Detect only on business KPIs; use component anomalies as evidence | Few series, few false positives, the production practice | Blind to faults absorbed by redundancy; delay of the symptom |
+| **Curated series** | Per component kind, test only a dozen KPIs chosen for the eight reasons | Cuts the tests by 100; readable | The list is knowledge about the labels' fault types: legitimate (an operator would know them), but it must come from train days and it will not generalise |
+| **Agreement per component** | At 14:02 on `Mysql01`: read rate z = 9, disk busy z = 7, I/O wait z = 6: three series of one component within two minutes | A fault moves several KPIs of its resource; noise does not agree with itself; names the component | Series of one resource are correlated, so "three" is less evidence than it looks; a threshold on a count to tune |
+| **Twin comparison** | `Tomcat02` against the median of the four Tomcat instances | No history, no season, no load model: the twins share them | Fails when a fault hits the tier evenly or when the load balancer shifts traffic away from the sick twin |
+| **Score fusion** | Sum of capped z-scores per component, threshold on the sum | Uses weak signals | Harder to explain; needs calibrated scores |
+| **Cascade** | A cheap test on everything raises a suspicion; a costlier test (two-window on raw spans) confirms | Keeps the cost and the false positives low | Adds delay; two stages to tune (the `stage` column of `detection` exists for this) |
+
+**Grouping** (decided on 2026-11-30: the detector's job). The rule to tune has at least a
+key and a quiet period: one open detection per component, closed after some minutes
+without anomaly. Facts that frame it: close incidents never share a component and a reason
+(`.claude/decisions/evaluation.md`), and a fault's symptoms on other components (the
+callers get slow too) must not open a second detection, which is where a dependency graph
+would help and where duplicates will come from.
+
+## 7. What will not work here, and why
+
+| method | why not |
+|---|---|
+| **STL, MSTL, S-H-ESD (Twitter)** | Decompose a series into trend, season and residual. They need at least two full periods in the window and, in their standard form, are batch algorithms over a centred window (they read the future). A replay run is one day with empty starting state: there is never a second period. Offline they could produce a profile from train days, which is the "time-of-day profile" of 5.4 with more machinery. |
+| **Holt-Winters, seasonal ARIMA** | Online seasonal forecasters, but the seasonal terms need several periods to settle; with a daily period that is several consecutive clean days, which the dataset has at most three times. |
+| **Prophet** | Built for daily data with weekly and yearly seasons and holidays, over months. Wrong time scale, no history, and a Python and Stan runtime on a Rust live path. |
+| **Weekly or calendar baselines ("same weekday last week")** | Ten days in three weeks with gaps; no weekday is seen more than twice once the days are split. The traffic shows no weekday effect anyway (it is a load generator). |
+| **Deep reconstruction and forecasting models (LSTM, VAE, Donut, OmniAnomaly, USAD, Anomaly Transformer, TranAD)** | Their papers train on weeks of mostly normal data per entity. Here: a handful of train days, each with 10 to 21 incidents whose end is unknown, and 1,673 irregular series. They would learn the incidents as normal or overfit the load profile. Their published advantage rests largely on point adjustment, which this project rejects; and each would need an ONNX export and a parity fixture to be served. |
+| **Log sequence models (DeepLog, LogAnomaly, LogBERT)** | They learn the normal order of log events inside a session (a block id, a job id). These logs have no session key, and 99.5% of the lines are independent access-log lines: there is no sequence to learn. |
+| **Supervised detection on the labels** | Too few incidents once split by day, eight reasons with as few as three examples, labels that are a subset of the real failures (unlabelled failures become negatives), and no end times. |
+| **Offline change-point segmentation (PELT, binary segmentation) as the detector** | Reads the whole series: pollution by definition. Usable only for offline analysis of train days. |
+| **Drift detectors (ADWIN, DDM)** | Designed for thousands of points per change; at one point per one or two minutes they react in hours. |
+| **Matrix profile, shape-based methods** | Need dense, repetitive shapes; a fifteen-minute window holds 8 to 15 points per series. |
+| **SLO burn-rate alerts in their standard form** | The long windows (one and six hours) are longer than the detection window. Only the five-minute window survives, which is the static threshold baseline. |
+| **Error-code analysis on traces** | Spans carry a duration only: no status, no operation name. |
+| **Any method on slow series** | Series with fewer than one point every six minutes (about 120 of them) cannot contribute to a decision due in 15 minutes. |
+| **A single global model over all 1,673 series** | The alignment problem, a third of constant inputs, and a missing host on some days (`docker*` metrics absent on 03-23 to 03-25) that changes the input shape. Per-component models degrade gracefully instead. |
+| **Trace-only or log-only detection** | Not a method failure but a coverage one: each signal misses a third of the labelled components (section 3.3). |
+| **An LLM as the detector** | Cost, latency, non-determinism (section 5.11). |
+
+## 8. What can be tested, and how
+
+Every line is an experiment in the project's sense: a configuration file, replay runs on
+tuning days through the Rust detector, scored by the one scoring module, with the two
+baselines in every table (rules 11 and 14). Rejected on 2026-11-25 and therefore not
+proposed: screening methods in a Python batch loop over Parquet.
+
+That decision has a cost worth planning for: each method tried is Rust code. It argues for
+building the **shared layers once** (series preparation: rate conversion, resampling,
+trailing windows, silence; the decision and grouping layer) and keeping each scorer a
+small function behind them, so that the methods of the first wave differ by a few lines.
+
+### Proposed order
+
+| step | experiment | the question it answers |
+|---|---|---|
+| 0 | The two baselines of rule 11 | What is the chance level, and how far does a fixed limit on `sr` and `mrt` go? |
+| 1 | Robust z-score and CUSUM on the business KPIs only | **How many incidents are visible from the user side at all?** The ceiling of symptom-first detection, per reason and per component kind. |
+| 2 | Robust z-score on a curated list of resource KPIs per component, agreement rule per component | How many incidents are visible on their own component, and at what false positive cost? |
+| 3 | Same with plain z-score, EWMA, CUSUM, two-window test | Does the choice of test matter, or only the aggregation? |
+| 4 | Step 2 with load normalisation; false positives by hour of day before and after | How much of the false positive count is the traffic ramps? |
+| 5 | Latency series from spans and from access logs, alone and added to step 2 | Do the network faults (43% of the incidents) become detectable, and how late? |
+| 6 | Twin comparison; all KPIs instead of the curated list; SPOT thresholds | Can the curated list and the tuned thresholds be replaced by something that generalises? |
+| 7 | One multivariate method per component (PCA or a forest) | Do combinations add detections that univariate tests miss? |
+| 8 | Offline, Python only: a foundation model on the business KPIs; BOCPD | A comparison column against published methods; no serving. |
+
+Steps 1 and 2 are the two halves of the main design question (symptom-first or
+component-first, or the cascade of both), so they come before any refinement.
+
+### What to read in each result
+
+Beyond the three metrics of rule 6:
+
+- **Per reason and per component kind, as counts** (rule 12). The expected table of
+  section 3.4 becomes a measured one; three incidents of "high JVM CPU load" will never
+  give a rate.
+- **The delay split in its parts**: sampling (when was the first abnormal point
+  available), the test (how many points it needed), persistence, grouping. It tells which
+  part to work on.
+- **False positives by hour of day and by component**: ramps, night silence and the start
+  of a replay each leave a signature.
+- **Duplicates**: the measure of the grouping rule, and of symptoms spreading to callers.
+- **A sample of false positives read by hand** (rule 13): some will be the unlabelled
+  failures the OpenRCA authors removed.
+- **Misses against signal coverage**: a miss on a component without spans or logs is a
+  different finding from a miss on a Tomcat.
+
+### What can be done without labels, before or beside the experiments
+
+Label-free, so allowed on any train day and useful to set expectations:
+
+- the number of anomalies per hour each scorer produces on raw series (the false positive
+  floor before aggregation), and how it falls with each aggregation rule;
+- the share of series each method can handle at all (constants, counters, slow cadence);
+- an offline segmentation (PELT) of a train day: how many regime changes a normal day
+  holds;
+- the fit of the load model: which series follow the traffic, and how tightly.
+
+## 9. Open points for the owner
+
+1. **The assignment of days** to train, tuning and eval, still open in
+   `.claude/decisions/evaluation.md`. Several methods here need train days for a normal
+   state (load model, quantiles, curated list), and the first tuned threshold needs tuning
+   days. The atypical days (03-04 at half load, 03-05 half idle) deserve a deliberate
+   place: a detector should survive them, so they are more useful in tuning or eval than
+   in train.
+2. **The start of a replay run**: empty state, a state seeded from train days, or a
+   warm-up period before the scored window. It decides whether the first incidents of a
+   day can be found (the earliest noted in the dataset profile is at 00:53).
+3. **Symptom-first, component-first, or cascade**: best decided after steps 1 and 2.
+4. **The curated KPI list**: accepted as operator knowledge, or treated as a form of
+   tuning on the fault types that must be learned from train days only.
+5. **What a missing business KPI minute means**, with no clock message in the stream (open
+   since 2026-11-27).
+6. **Looking at incidents**: an exploratory read of what each reason looks like on train
+   days would replace the "expected" column of section 3.4 by facts. It has to wait for
+   point 1.
+
+## Sources
+
+Read or checked for this document:
+
+- OpenRCA (ICLR 2025): <https://github.com/microsoft/OpenRCA>; the dataset profile in
+  `docs/bank-dataset.md`.
+- BARO, Pham, Ha, Zhang (FSE 2024): <https://arxiv.org/abs/2405.09330>.
+- RCAEval, Pham et al. (2024-2025): <https://arxiv.org/abs/2412.17015>.
+- TSB-AD, Liu and Paparrizos (NeurIPS 2024): <https://github.com/TheDatumOrg/TSB-AD>.
+- The owner's primer, chapter 6 (`rca.md`, outside the repository).
+
+Cited from memory, to be checked before being quoted elsewhere:
+
+- Adams and MacKay, *Bayesian Online Changepoint Detection* (2007), arXiv 0710.3742.
+- Kim et al., *Towards a Rigorous Evaluation of Time-series Anomaly Detection* (AAAI
+  2022), arXiv 2109.05257; Wu and Keogh, *Current Time Series Anomaly Detection Benchmarks
+  are Flawed* (2021), arXiv 2009.13807.
+- Siffer et al., SPOT and DSPOT (KDD 2017); Hochenbaum, Vallis and Kejariwal, S-H-ESD
+  (Twitter, 2017); Page, CUSUM (1954).
+- Liu, Ting and Zhou, Isolation Forest (2008); Guha et al., Random Cut Forest (ICML 2016);
+  Tan, Ting and Liu, Half-Space Trees (IJCAI 2011); Yeh et al., Matrix Profile (2016).
+- Xu et al., Donut (WWW 2018); Su et al., OmniAnomaly (KDD 2019); Audibert et al., USAD
+  (KDD 2020); Xu et al., Anomaly Transformer (ICLR 2022); Tuli et al., TranAD (VLDB 2022).
+- He et al., Drain (ICWS 2017); Du et al., DeepLog (CCS 2017); Guo et al., LogBERT (2021);
+  Yu et al., *Deep Learning or Classical Machine Learning? An Empirical Study on Log-Based
+  Anomaly Detection* (ICSE 2024).
+- Liu et al., TraceAnomaly (ISSRE 2020); Yu et al., MicroRank (WWW 2021); Li et al.,
+  TraceRCA (IWQoS 2021); Shan et al., epsilon-Diagnosis (WWW 2019).
+- Beyer et al., *The Site Reliability Workbook*, chapter 5, "Alerting on SLOs" (2018).
