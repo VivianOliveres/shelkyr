@@ -52,8 +52,9 @@ class ExpectedIncidentsError(RuntimeError):
     """A scenario's run holds another number of incidents than the catalogue says."""
 
 
-def check_replay_window(s3: S3Client, window: ReplayWindow, expected_incidents: int | None) -> None:
-    """Read only, run before the reset of a run to be scored. Raises:
+def check_replay_window(s3: S3Client, window: ReplayWindow, expected_incidents: int) -> None:
+    """Read only, run before the reset of a scored run, on its scenario's window and expected
+    incident count. Raises:
 
     - `MissingPartitionError` when a day only the detection windows reach is a dataset day
       with no labels partition: an incident there could be cut by the window unseen;
@@ -77,10 +78,10 @@ def score_replay_run(  # noqa: PLR0913 - the clients are bound once by the repla
     s3: S3Client,
     replay_run_id: str,
     window: ReplayWindow,
-    expected_incidents: int | None,
+    expected_incidents: int,
 ) -> DetectionScore:
     """Score one replay run and log it to its MLflow run, which must be the active one.
-    `expected_incidents`: the scenario's count, None for a run that is not a scenario."""
+    `window` and `expected_incidents`: those of the run's scenario (a scored run replays one)."""
     active = mlflow.active_run()
     if active is None or active.info.run_id != replay_run_id:
         found = None if active is None else active.info.run_id
@@ -109,9 +110,9 @@ def score_replay_run(  # noqa: PLR0913 - the clients are bound once by the repla
     return score
 
 
-def _require_expected(found: int, expected: int | None, window: ReplayWindow) -> None:
-    """The one check of a scenario's count; `expected` None: not a scenario, nothing to check."""
-    if expected is not None and found != expected:
+def _require_expected(found: int, expected: int, window: ReplayWindow) -> None:
+    """The one check of a scenario's count."""
+    if found != expected:
         raise ExpectedIncidentsError(
             f"{found} incident(s) in [{window.start}, {window.end}), the scenario expects "
             f"{expected}. Expected the catalogue to match the labels: "

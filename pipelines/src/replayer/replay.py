@@ -1,15 +1,19 @@
 """One replay run, end to end: reset, start, publish, close, wait, score (the `replay`
 skill, steps 1-6).
 
-What can fail without a side effect runs first: the partitions of the window are listed (a
-missing one raises) and counted, the brokers the cluster advertises are checked, a run that
-will be scored must have a window that cuts no incident's detection window (`Stack.check`),
-each service under test must answer `/ready` (`wait`), and the experiment id is checked
-against the `experiment` table. Then, holding the topic's lock (a second replay would empty the
-topic under this one), the topic is reset, the schema registered, the experiment row
-written, the MLflow run opened (its id is the replay run id) and the `replay_run` row
-written as `started`. Every message carries both ids. The rows are flushed before the end
-marker is sent, then the marker is flushed and the row becomes `published`. Still under the
+A run with a service under test is scored, and replays a scenario: a request for one
+without a scenario is refused as it is built (`ReplayRequest`), and a publish-only run
+replays a scenario or a window given by hand (`.claude/decisions/evaluation.md`,
+2026-11-30). What can fail without a side effect runs first: the partitions of the window
+are listed (a missing one raises) and counted, the brokers the cluster advertises are
+checked, a scored run's scenario must cut no incident's detection window and hold its
+expected incident count (`Stack.check`), each service under test must answer `/ready`
+(`wait`), and the experiment id is checked against the `experiment` table. Then, holding the
+topic's lock (a second replay would empty the topic under this one), the topic is reset,
+the schema registered, the experiment row written, the MLflow run opened (its id is the
+replay run id) and the `replay_run` row written as `started`. Every message carries both
+ids. The rows are flushed before the end marker is sent, then the marker is flushed and the
+row becomes `published`. Still under the
 lock, each service under test is waited for until it reports this run done; its build
 version is recorded, the run is scored into its MLflow run (`Stack.score`) and the row
 becomes `done`. A replay with no service under test ends `published`, unscored. Any error on
@@ -62,6 +66,7 @@ from replayer.wait import (
     Service,
     ServiceDone,
     require_ready,
+    sections_under_test,
     services_under_test,
     wait_until_done,
 )
@@ -87,7 +92,18 @@ class ReplayTerminated(BaseException):
     """SIGTERM arrived during a replay."""
 
 
-__all__ = ["ForeignEndpointError", "ReplayRequest", "ReplayResult", "Stack", "run_replay"]
+class ScoredRunWithoutScenarioError(ValueError):
+    """A run with a service under test was requested on a window that is not a scenario."""
+
+
+__all__ = [
+    "ForeignEndpointError",
+    "ReplayRequest",
+    "ReplayResult",
+    "ScoredRunWithoutScenarioError",
+    "Stack",
+    "run_replay",
+]
 
 
 @dataclass(frozen=True)
@@ -104,6 +120,19 @@ class ReplayRequest:
                 f"Scenario {self.scenario.name} is {self.scenario.window}, the request's window "
                 f"{self.window}. Expected the scenario's own window"
             )
+        sections = sections_under_test(self.experiment)
+        if sections and self.scenario is None:
+            raise ScoredRunWithoutScenarioError(
+                f"Experiment {self.experiment.name} has a [{sections[0]}] section: its run is "
+                "scored, and a scored run replays a scenario. Pass --scenario NAME instead of "
+                "--start and --end"  # pragma: no mutate - error wording
+            )
+
+    @property
+    def scored(self) -> "Scenario | None":
+        """The scenario the run is checked and scored on; None when no service is under test,
+        so nothing is scored."""
+        return self.scenario if sections_under_test(self.experiment) else None
 
 
 @dataclass(frozen=True)
@@ -126,13 +155,13 @@ class Stack:
     producer: Any  # replayer.broker.ReplayProducer
     db: Any  # psycopg.Connection, in autocommit
     detector: Service  # waited for only when the experiment has a [detector] section
-    # Before the reset of a run to be scored (its window and expected incidents, None
-    # without a scenario): raises when the window cuts a detection window or the count
-    # differs (scoring.replay_run.check_replay_window).
-    check: Callable[[ReplayWindow, int | None], None]
-    # Step 6: scores a run (its id, window and expected incidents, None without a scenario)
-    # and logs it to the active MLflow run (scoring.replay_run).
-    score: Callable[[str, ReplayWindow, int | None], "DetectionScore"]
+    # Before the reset of a scored run (its scenario's window and expected incidents): raises
+    # when the window cuts a detection window or the count differs
+    # (scoring.replay_run.check_replay_window).
+    check: Callable[[ReplayWindow, int], None]
+    # Step 6: scores a run (its id, its scenario's window and expected incidents) and logs it
+    # to the active MLflow run (scoring.replay_run).
+    score: Callable[[str, ReplayWindow, int], "DetectionScore"]
 
 
 def run_replay(request: ReplayRequest, stack: Stack) -> ReplayResult:
@@ -147,8 +176,9 @@ def run_replay(request: ReplayRequest, stack: Stack) -> ReplayResult:
     )
     require_shelkyr_brokers(advertised_brokers(stack.admin))
     waited = services_under_test(request.experiment, stack.detector)
-    if waited:  # the run will be scored
-        stack.check(window, _expected_incidents(request))
+    scored = request.scored
+    if scored is not None:
+        stack.check(window, scored.expected_incidents)
     for service in waited:
         require_ready(service)
     check_experiment(stack.db, request.experiment)
@@ -203,12 +233,13 @@ def _steps(
     seconds = time.monotonic() - started
     set_status(stack.db, replay_run_id, RunStatus.PUBLISHED)
     _log_metrics(counts, seconds)
-    if not prepared.waited:  # no service under test wrote anything to score
+    scored = request.scored
+    if scored is None:  # no service under test wrote anything to score
         return ReplayResult(replay_run_id, counts, seconds, RunStatus.PUBLISHED, {}, None)
     published = Published(replay_run_id, counts, prepared.start_offset)
     versions = _wait(request, stack, prepared.waited, published)
     # Step 6: what the services wrote for this run; `done` only once it is scored.
-    score = stack.score(replay_run_id, request.window, _expected_incidents(request))
+    score = stack.score(replay_run_id, request.window, scored.expected_incidents)
     set_status(stack.db, replay_run_id, RunStatus.DONE)
     return ReplayResult(replay_run_id, counts, seconds, RunStatus.DONE, versions, score)
 
@@ -337,10 +368,6 @@ def _log_params(request: ReplayRequest, prepared: _Prepared) -> None:
         mlflow.log_params(_scenario_params(request.scenario))
     mlflow.log_text(experiment.config_json, "experiment.json")
     log_run_provenance(DATASET_VERSION)
-
-
-def _expected_incidents(request: ReplayRequest) -> int | None:
-    return None if request.scenario is None else request.scenario.expected_incidents
 
 
 def _scenario_params(scenario: "Scenario") -> dict[str, str | int]:

@@ -26,6 +26,7 @@ from replayer.wait import (
     deadline_socket,
     fetch_json,
     require_ready,
+    sections_under_test,
     services_under_test,
     wait_until_done,
 )
@@ -120,6 +121,16 @@ def test_services_under_test_without_a_detector_section_is_none():
 
     assert services_under_test(experiment, service) == []
     assert api.urls == []
+
+
+def test_sections_under_test_with_a_detector_section_names_it():
+    assert sections_under_test(EXPERIMENT) == ["detector"]
+
+
+def test_sections_under_test_without_a_service_section_is_none():
+    experiment = Experiment("publish-only", {"name": "publish-only", "note": {}}, "{}", "0" * 16)
+
+    assert sections_under_test(experiment) == []
 
 
 def test_require_ready_asks_its_ready_route_then_its_status_with_the_request_bound():

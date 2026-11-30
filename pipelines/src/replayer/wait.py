@@ -210,8 +210,14 @@ class ServiceDone:
         )
 
 
+def sections_under_test(experiment: Experiment) -> list[str]:
+    """The sections of `experiment` that put a service under test. The one place that decides
+    whether a run is scored: a run with one waits for its service and is scored."""
+    return [DETECTOR_SECTION] if DETECTOR_SECTION in experiment.config else []
+
+
 def services_under_test(experiment: Experiment, detector: Service) -> list[Service]:
-    return [detector] if DETECTOR_SECTION in experiment.config else []
+    return [detector] if DETECTOR_SECTION in sections_under_test(experiment) else []
 
 
 def _is_count(value: object) -> bool:

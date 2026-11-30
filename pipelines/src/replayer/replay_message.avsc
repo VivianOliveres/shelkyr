@@ -17,12 +17,12 @@
     {
       "name": "event_time",
       "type": {"type": "long", "logicalType": "timestamp-millis"},
-      "doc": "UTC. A signal row: when it happened (bronze event_time). ReplayStart: window_start. ReplayEnd: window_end."
+      "doc": "UTC. A signal row: when it happened (bronze event_time). ReplayStart: the window's start. ReplayEnd: the window's end."
     },
     {
       "name": "available_time",
       "type": {"type": "long", "logicalType": "timestamp-millis"},
-      "doc": "UTC, the replay clock. A signal row: the instant it could first be known (bronze available_time). ReplayStart: window_start, before every row. ReplayEnd: window_end, after every row."
+      "doc": "UTC, the replay clock. A signal row: the instant it could first be known (bronze available_time). ReplayStart: the window's start, before every row. ReplayEnd: the window's end, after every row."
     },
     {
       "name": "payload",
@@ -79,12 +79,11 @@
         {
           "type": "record",
           "name": "ReplayStart",
-          "doc": "First message of a replay run: a service configures itself from it and resets its state.",
+          "doc": "First message of a replay run: a service configures itself from it and resets its state. It does not carry the window's end, which would tell when the last incident is: a service learns the end from ReplayEnd only.",
           "fields": [
             {"name": "experiment_name", "type": "string"},
             {"name": "experiment_config", "type": "string", "doc": "The experiment's configuration as canonical JSON (sorted keys, no spaces); its SHA-256 gives the experiment id."},
-            {"name": "window_start", "type": {"type": "long", "logicalType": "timestamp-millis"}, "doc": "Included, on available_time."},
-            {"name": "window_end", "type": {"type": "long", "logicalType": "timestamp-millis"}, "doc": "Excluded, on available_time."}
+            {"name": "window_start", "type": {"type": "long", "logicalType": "timestamp-millis"}, "doc": "Included, on available_time."}
           ]
         },
         {

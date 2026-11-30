@@ -187,10 +187,10 @@ pub struct ReplayStart {
     pub experiment_name: String,
     /// Canonical JSON; its SHA-256 gives the experiment id.
     pub experiment_config: String,
-    /// Included, on available time.
+    /// Included, on available time. The window's end is not in the start message: a
+    /// service learns it from the end marker only (`.claude/decisions/evaluation.md`,
+    /// 2026-11-30).
     pub window_start_ms: i64,
-    /// Excluded, on available time.
-    pub window_end_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -394,7 +394,6 @@ fn replay_start(mut fields: Fields) -> Result<ReplayStart, DecodeError> {
         experiment_name: fields.string("experiment_name")?,
         experiment_config: fields.string("experiment_config")?,
         window_start_ms: fields.timestamp("window_start")?,
-        window_end_ms: fields.timestamp("window_end")?,
     })
 }
 

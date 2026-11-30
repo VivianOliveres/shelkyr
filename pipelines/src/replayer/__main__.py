@@ -2,24 +2,29 @@
 for the services under test, and score the run against the labelled incidents.
 
     just replay experiments/skeleton.toml --scenario 2021-03-12-01 [--speed 60]
-    just replay experiments/skeleton.toml \\
+    just replay experiments/NAME.toml \\
         --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00
 
 A scenario (`scenarios/bank.toml`, written by `just scenarios`) is a window that cuts no
 incident's detection window, named after its day: `<day>-day` for a whole day, `<day>-NN`
 for a group of close incidents. Its name, kind, day and expected incident count go to the
-MLflow run, and the score must find that count. A window given by hand is `[start, end)` on
-available time, both bounds ISO 8601 instants WITH an offset: a naive one is refused, since
-the dataset's days are UTC+8 and its data UTC. A run to be scored is refused before anything
-is touched when its window cuts a detection window.
+MLflow run, and the score must find that count.
+
+An experiment with a `[detector]` section puts service-anomaly-detector under test (`just
+detector`), and its run is scored: it replays a scenario, and `--start`/`--end` are
+refused. The service must answer before anything is touched, and report the run done
+within `--wait-timeout` seconds after the close. The run is then scored: its detections are
+matched to the incidents and the detection metrics logged to its MLflow run; it ends `done`.
+It is refused before anything is touched when the scenario cuts a detection window or the
+labels do not give its expected count.
+
+An experiment without a service under test waits for no service, is not scored and ends
+`published`. Its window is a scenario, or one given by hand: `[start, end)` on available
+time, both bounds ISO 8601 instants WITH an offset (a naive one is refused, since the
+dataset's days are UTC+8 and its data UTC).
+
 `--speed` paces the replay against available time (60: one hour of data per minute); by
 default it goes as fast as the broker accepts. The speed never changes what is published.
-
-An experiment with a `[detector]` section waits for service-anomaly-detector (`just
-detector`): it must answer before anything is touched, and report the run done within
-`--wait-timeout` seconds after the close. The run is then scored: its detections are
-matched to the incidents and the detection metrics logged to its MLflow run; it ends `done`.
-Without one, the replay waits for no service, is not scored and ends `published`.
 
 Every endpoint must be Shelkyr's own (loopback, Shelkyr's port range): checked before any
 client is opened.
@@ -95,17 +100,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--scenario",
         metavar="NAME",  # pragma: no mutate - help wording
-        help="A scenario of the catalogue (or --start and --end)",  # pragma: no mutate - help
+        help="Catalogue scenario; required with a service under test",  # pragma: no mutate - help
     )
     parser.add_argument(
         "--start",
         type=parse_instant,
-        help="Window start, included",  # pragma: no mutate - help wording
+        help="Window start, included (no service under test)",  # pragma: no mutate - help wording
     )
     parser.add_argument(
         "--end",
         type=parse_instant,
-        help="Window end, excluded",  # pragma: no mutate - help wording
+        help="Window end, excluded (no service under test)",  # pragma: no mutate - help wording
     )
     parser.add_argument(
         "--speed",
@@ -128,9 +133,10 @@ def parse_request(argv: list[str] | None = None) -> ReplayRequest:
     try:
         window, scenario = _window(args)
         experiment = load_experiment(args.experiment)
-    except ValueError as error:  # ExperimentFileError and CatalogueError included
+        # Refuses a scored run without a scenario: the request is the one place that does.
+        return ReplayRequest(experiment, window, args.speed, args.wait_timeout, scenario)
+    except ValueError as error:  # ExperimentFileError, CatalogueError, ScoredRunWithout...
         parser.error(str(error))
-    return ReplayRequest(experiment, window, args.speed, args.wait_timeout, scenario)
 
 
 def _window(args: argparse.Namespace) -> tuple[ReplayWindow, Scenario | None]:

@@ -8,7 +8,9 @@ big-endian bytes, the Avro binary body), so any client with the schema registry 
 
 Times are epoch milliseconds, UTC. A signal row carries its bronze `event_time` and
 `available_time`; the start message carries the window start as both, the end message the
-window end as both, so `available_time` never decreases along the stream.
+window end as both, so `available_time` never decreases along the stream. The start message
+never carries the window's end: a scenario's end is derived from the labels, so it would
+tell a service when the last incident is (`.claude/decisions/evaluation.md`, 2026-11-30).
 """
 
 import hashlib
@@ -118,7 +120,6 @@ def start_message(ids: RunIds, experiment: Experiment, window: ReplayWindow) -> 
         "experiment_name": experiment.name,
         "experiment_config": experiment.config_json,
         "window_start": window.start_ms,
-        "window_end": window.end_ms,
     }
     return _envelope(ids, (window.start_ms, window.start_ms), START, fields)
 
@@ -158,7 +159,7 @@ def decode(value: bytes) -> tuple[int, dict]:
     record, fields = body.pop("payload")
     times = {name: _epoch_ms(body[name]) for name in ("event_time", "available_time")}
     if "window_start" in fields:
-        fields = fields | {name: _epoch_ms(fields[name]) for name in ("window_start", "window_end")}
+        fields = fields | {"window_start": _epoch_ms(fields["window_start"])}
     return schema_id, body | times | {"kind": _KIND_OF_RECORD[record], "fields": fields}
 
 

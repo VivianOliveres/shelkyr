@@ -407,7 +407,6 @@ fn log_start(started: &Started, tracker: &Tracker, at: (i64, u32)) {
         experiment_name = %run.experiment_name,
         replay_run_id = %run.replay_run_id,
         window_start = %rfc3339(run.window_start_ms),
-        window_end = %rfc3339(run.window_end_ms),
         "replay run started"
     );
 }
@@ -641,6 +640,11 @@ mod tests {
         assert_eq!(start[0]["replay_run_id"], FIXTURE_RUN);
         assert_eq!(start[0]["experiment_name"], "fixture");
         assert_eq!(start[0]["window_start"], "2021-03-04T02:00:00.000Z");
+        assert_eq!(
+            start[0].get("window_end"),
+            None,
+            "the start of a run does not know its end"
+        );
         assert_eq!(start[0]["schema_id"], 7);
         assert!(
             lines(&logs, "message").is_empty(),

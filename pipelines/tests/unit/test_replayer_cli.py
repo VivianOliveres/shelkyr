@@ -18,22 +18,31 @@ from scoring.catalogue import render
 from scoring.replay_run import check_replay_window, score_replay_run
 from scoring.scenarios import Scenario, ScenarioKind
 
+# Has a [detector] section: its runs are scored.
 SKELETON = str(REPO / "experiments" / "skeleton.toml")
 WINDOW = ["--start", "2021-03-04T10:00:00+08:00", "--end", "2021-03-04T11:00:00+08:00"]
 
 
-def test_parse_request_reads_the_experiment_and_the_window():
-    request = parse_request([SKELETON, *WINDOW])
+@pytest.fixture
+def publish_only(tmp_path) -> str:
+    """An experiment file with no service under test: a window given by hand is allowed."""
+    path = tmp_path / "publish-only.toml"
+    path.write_text("# No [detector] section.\n", encoding="utf-8")
+    return str(path)
 
-    assert request.experiment.name == "skeleton"
+
+def test_parse_request_reads_the_experiment_and_the_window(publish_only):
+    request = parse_request([publish_only, *WINDOW])
+
+    assert request.experiment.name == "publish-only"
     assert request.window.start == datetime(2021, 3, 4, 2, tzinfo=UTC)
     assert request.window.end == datetime(2021, 3, 4, 3, tzinfo=UTC)
     assert request.speed is None
     assert request.wait_timeout_s == WAIT_TIMEOUT_S
 
 
-def test_parse_request_with_a_wait_timeout_reads_the_seconds():
-    assert parse_request([SKELETON, *WINDOW, "--wait-timeout", "90"]).wait_timeout_s == 90.0
+def test_parse_request_with_a_wait_timeout_reads_the_seconds(publish_only):
+    assert parse_request([publish_only, *WINDOW, "--wait-timeout", "90"]).wait_timeout_s == 90.0
 
 
 @pytest.mark.parametrize("seconds", ["0", "-5", "soon", "nan", "inf"])
@@ -46,8 +55,8 @@ def test_parse_request_with_a_wait_timeout_not_positive_and_finite_exits_naming_
     )
 
 
-def test_parse_request_with_speed_reads_the_factor():
-    assert parse_request([SKELETON, *WINDOW, "--speed", "60"]).speed == 60.0
+def test_parse_request_with_speed_reads_the_factor(publish_only):
+    assert parse_request([publish_only, *WINDOW, "--speed", "60"]).speed == 60.0
 
 
 @pytest.mark.parametrize("speed", ["0", "-2", "fast", "nan", "inf"])
@@ -65,8 +74,8 @@ def test_parse_request_with_a_naive_start_exits_with_the_fix(capsys):
     assert "no UTC offset" in capsys.readouterr().err
 
 
-def test_parse_request_with_a_speed_below_one_slows_the_replay_down():
-    assert parse_request([SKELETON, *WINDOW, "--speed", "0.5"]).speed == 0.5
+def test_parse_request_with_a_speed_below_one_slows_the_replay_down(publish_only):
+    assert parse_request([publish_only, *WINDOW, "--speed", "0.5"]).speed == 0.5
 
 
 def test_parse_request_without_start_exits_naming_the_program(capsys):
@@ -83,7 +92,8 @@ def test_parse_request_help_shows_the_module_documentation_as_written(capsys):
         parse_request(["--help"])
 
     shown = capsys.readouterr().out
-    assert "    just replay experiments/skeleton.toml \\\n" in shown
+    assert "    just replay experiments/NAME.toml \\\n" in shown
+    assert "and its run is scored: it replays a scenario, and `--start`/`--end` are\n" in shown
     assert "--speed SPEED" in shown
     assert "--wait-timeout SECONDS" in shown
     assert "--scenario NAME" in shown
@@ -186,13 +196,13 @@ def test_open_stack_opens_each_client_on_its_configured_endpoint(clients):
     }
 
 
-def test_replay_runs_the_request_on_the_opened_stack(clients, monkeypatch):
+def test_replay_runs_the_request_on_the_opened_stack(clients, monkeypatch, publish_only):
     seen = []
     result = ReplayResult("run-1", {}, 1.0, RunStatus.DONE, {DETECTOR: "v"}, None)
     monkeypatch.setattr(
         cli, "run_replay", lambda request, stack: seen.append((request, stack)) or result
     )
-    request = parse_request([SKELETON, *WINDOW])
+    request = parse_request([publish_only, *WINDOW])
 
     assert cli.replay(request, load_config(OWN)) is result
     ((seen_request, stack),) = seen
@@ -201,7 +211,7 @@ def test_replay_runs_the_request_on_the_opened_stack(clients, monkeypatch):
     assert (seen_request, stack) == (request, clients)
 
 
-def test_main_replays_the_parsed_request_with_the_process_configuration(monkeypatch):
+def test_main_replays_the_parsed_request_with_the_process_configuration(monkeypatch, publish_only):
     seen = []
     config = load_config(OWN)
     monkeypatch.setattr(cli, "get_config", lambda: config)
@@ -214,13 +224,13 @@ def test_main_replays_the_parsed_request_with_the_process_configuration(monkeypa
     )
     records = capture(monkeypatch, cli.logger)
 
-    assert cli.main([SKELETON, *WINDOW]) == 0
+    assert cli.main([publish_only, *WINDOW]) == 0
     ((request, used),) = seen
-    assert (request, used) == (parse_request([SKELETON, *WINDOW]), config)
+    assert (request, used) == (parse_request([publish_only, *WINDOW]), config)
     assert records == ["Replay run id: r, status published"]
 
 
-def test_main_on_sigterm_exits_with_the_conventional_code(monkeypatch):
+def test_main_on_sigterm_exits_with_the_conventional_code(monkeypatch, publish_only):
     def terminated(request: object, config: object) -> None:
         raise ReplayTerminated("Signal 15 received: the replay stops")
 
@@ -228,7 +238,7 @@ def test_main_on_sigterm_exits_with_the_conventional_code(monkeypatch):
     monkeypatch.setattr(cli, "replay", terminated)
     records = capture(monkeypatch, cli.logger)
 
-    assert cli.main([SKELETON, *WINDOW]) == 128 + signal.SIGTERM
+    assert cli.main([publish_only, *WINDOW]) == 128 + signal.SIGTERM
     assert records == ["Signal 15 received: the replay stops. The replay run is marked failed"]
 
 
@@ -284,5 +294,38 @@ def test_parse_request_without_a_scenario_or_both_bounds_exits(bounds, capsys):
     )
 
 
-def test_parse_request_by_hand_has_no_scenario():
-    assert parse_request([SKELETON, *WINDOW]).scenario is None
+def test_parse_request_by_hand_has_no_scenario(publish_only):
+    assert parse_request([publish_only, *WINDOW]).scenario is None
+
+
+def test_parse_request_of_an_experiment_under_test_by_hand_exits_naming_its_section(capsys):
+    with pytest.raises(SystemExit):
+        parse_request([SKELETON, *WINDOW])
+
+    err = capsys.readouterr().err
+    assert err.startswith("usage: replayer ")
+    assert (
+        "replayer: error: Experiment skeleton has a [detector] section: its run is scored, and "
+        "a scored run replays a scenario. Pass --scenario NAME instead of --start and --end"
+    ) in err
+
+
+def test_main_of_an_experiment_under_test_by_hand_exits_before_reading_the_configuration(
+    monkeypatch,
+):
+    touched = []
+    monkeypatch.setattr(cli, "get_config", lambda: touched.append("config"))
+    monkeypatch.setattr(cli, "replay", lambda request, config: touched.append("replay"))
+
+    with pytest.raises(SystemExit):
+        cli.main([SKELETON, *WINDOW])
+
+    assert touched == []
+
+
+def test_parse_request_of_a_publish_only_experiment_with_a_scenario_takes_it(
+    catalogue, publish_only
+):
+    request = parse_request([publish_only, "--scenario", "2021-03-12-01"])
+
+    assert (request.scenario, request.window) == (SCENARIO, SCENARIO.window)

@@ -1,13 +1,13 @@
 {
   "regenerate": "PYTHONPATH=pipelines/src uv run --project pipelines python service-anomaly-detector/tests/fixtures/generate_replay_messages.py",
   "sources_sha256": {
-    "pipelines/src/replayer/replay_message.avsc": "1f71c94ec1ef6fe39a791ffcbf498ca6b9aaa55fa0a4a9251b9727523e0a1190",
-    "pipelines/src/replayer/contract.py": "8d410cf1d942faeebd1734e949294b420c5dcb8c46ccac058b611a24b0a8d6f4"
+    "pipelines/src/replayer/replay_message.avsc": "b7f9ae1e8f406c23a87967f6b24e39d0a65c8c00fe38fc275f4b39df55ac9816",
+    "pipelines/src/replayer/contract.py": "77c3c30c95597574bac7f64684ad85b683ef21db31386d2370252eac09e1fd17"
   },
   "messages": [
     {
       "name": "replay_start",
-      "value_hex": "0000000007203837303465646239393161356566323440346639633261376531623364346335653866366137623863396430653166326180d4b4afff5d80d4b4afff5d080e666978747572656c7b226465746563746f72223a7b22616c676f726974686d223a22736b656c65746f6e227d2c226e616d65223a2266697874757265227d80d4b4afff5dc0a3d9afff5d",
+      "value_hex": "0000000007203837303465646239393161356566323440346639633261376531623364346335653866366137623863396430653166326180d4b4afff5d80d4b4afff5d080e666978747572656c7b226465746563746f72223a7b22616c676f726974686d223a22736b656c65746f6e227d2c226e616d65223a2266697874757265227d80d4b4afff5d",
       "schema_id": 7,
       "decoded": {
         "experiment_id": "8704edb991a5ef24",
@@ -18,8 +18,7 @@
         "fields": {
           "experiment_name": "fixture",
           "experiment_config": "{\"detector\":{\"algorithm\":\"skeleton\"},\"name\":\"fixture\"}",
-          "window_start": 1614823200000,
-          "window_end": 1614823500000
+          "window_start": 1614823200000
         }
       }
     },

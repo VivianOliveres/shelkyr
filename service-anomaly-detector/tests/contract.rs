@@ -76,7 +76,7 @@ fn fields_as_python_decodes(payload: &Payload) -> Json {
         Payload::Start(start) => json!({
             "experiment_name": start.experiment_name,
             "experiment_config": start.experiment_config,
-            "window_start": start.window_start_ms, "window_end": start.window_end_ms,
+            "window_start": start.window_start_ms,
         }),
         Payload::End(end) => json!({"counts": serde_json::to_value(end.counts).unwrap()}),
     }
@@ -218,6 +218,41 @@ fn signals_are_the_schema_s_signal_counts_in_order() {
         .map(|field| field["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, Signal::ALL.map(Signal::name));
+}
+
+/// The fields of the payload record `name` in the compiled schema, in order.
+fn payload_record_fields(name: &str) -> Vec<String> {
+    let schema: Json = serde_json::from_str(SCHEMA_TEXT).unwrap();
+    let payload = schema["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|field| field["name"] == "payload")
+        .unwrap();
+    let record = payload["type"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|branch| branch["name"] == name)
+        .unwrap();
+    record["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| field["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn start_message_does_not_carry_the_window_s_end() {
+    // A scenario's end is derived from the labels: a service learns it from the end marker
+    // only (`.claude/decisions/evaluation.md`, 2026-11-30). The decoder reads fields by name
+    // and would silently skip one added back, so the schema itself is pinned.
+    let fields = payload_record_fields("ReplayStart");
+    assert_eq!(
+        fields,
+        ["experiment_name", "experiment_config", "window_start"]
+    );
 }
 
 /// The text of a Python assignment `NAME = <value>` at the start of a line.

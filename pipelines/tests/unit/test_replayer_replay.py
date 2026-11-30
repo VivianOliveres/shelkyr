@@ -22,7 +22,13 @@ from replayer import broker, publish, replay, wait
 from replayer.broker import DeliveryError
 from replayer.contract import SIGNALS, TOPIC, decode, schema_sha256
 from replayer.experiment import Experiment
-from replayer.replay import MLFLOW_EXPERIMENT, ReplayRequest, Stack, run_replay
+from replayer.replay import (
+    MLFLOW_EXPERIMENT,
+    ReplayRequest,
+    ScoredRunWithoutScenarioError,
+    Stack,
+    run_replay,
+)
 from replayer.run_registry import ExperimentConflictError, RunStatus
 from replayer.wait import (
     DETECTOR,
@@ -187,14 +193,12 @@ class FakeScorer:
     each call with the last status the run row was given at that moment."""
 
     db: FakeConnection
-    calls: list[tuple[str, ReplayWindow, int | None, tuple]] = field(default_factory=list)
+    calls: list[tuple[str, ReplayWindow, int, tuple]] = field(default_factory=list)
     fail: BaseException | None = None
     # Called on each call, after it is recorded.
     on_score: Callable[[], None] = lambda: None
 
-    def __call__(
-        self, replay_run_id: str, window: ReplayWindow, expected: int | None
-    ) -> DetectionScore:
+    def __call__(self, replay_run_id: str, window: ReplayWindow, expected: int) -> DetectionScore:
         statuses = [params for sql, params in self.db.executed if "SET status" in sql]
         self.calls.append((replay_run_id, window, expected, statuses[-1]))
         self.on_score()
@@ -209,10 +213,10 @@ class FakeCheck:
     records each window with what the admin client had done by then."""
 
     admin: FakeAdmin
-    checked: list[tuple[ReplayWindow, int | None, int]] = field(default_factory=list)
+    checked: list[tuple[ReplayWindow, int, int]] = field(default_factory=list)
     fail: BaseException | None = None
 
-    def __call__(self, window: ReplayWindow, expected: int | None) -> None:
+    def __call__(self, window: ReplayWindow, expected: int) -> None:
         self.checked.append((window, expected, len(self.admin.calls)))
         if self.fail is not None:
             raise self.fail
@@ -277,10 +281,24 @@ def fake_detector(stack: Stack) -> FakeDetector:
     return fetch
 
 
+def fixture_scenario(expected: int = 2, window: ReplayWindow | None = None) -> Scenario:
+    """A scenario over `window` (the window of `write_window` by default), its day the 4th."""
+    window = window or fixture_window()
+    return Scenario(
+        "2021-03-04-day", ScenarioKind.DAY, D04, window.start, window.end, expected, False
+    )
+
+
 def replay_request(
     speed: float | None = None, experiment: Experiment = EXPERIMENT, wait_timeout_s: float = 60.0
 ) -> ReplayRequest:
-    return ReplayRequest(experiment, fixture_window(), speed, wait_timeout_s)
+    """A replay of `fixture_scenario()`: a run with a service under test replays a scenario."""
+    return ReplayRequest(experiment, fixture_window(), speed, wait_timeout_s, fixture_scenario())
+
+
+def by_hand() -> ReplayRequest:
+    """A publish-only replay of the fixture window given by hand, not as a scenario."""
+    return ReplayRequest(PUBLISH_ONLY, fixture_window(), None, 60.0)
 
 
 def decoded(stack: Stack) -> list[dict]:
@@ -298,7 +316,8 @@ def test_run_replay_publishes_start_then_the_window_then_end(stack, mlflow):
     assert messages[0]["fields"]["experiment_config"] == EXPERIMENT.config_json
     assert messages[0]["fields"]["experiment_name"] == "skeleton"
     assert messages[0]["fields"]["window_start"] == fixture_window().start_ms
-    assert messages[0]["fields"]["window_end"] == fixture_window().end_ms
+    # The end is not sent: a service learns it from the end marker only.
+    assert set(messages[0]["fields"]) == {"experiment_config", "experiment_name", "window_start"}
     assert messages[-1]["fields"]["counts"] == WINDOW_COUNTS
     assert {(m["experiment_id"], m["replay_run_id"]) for m in messages} == {
         (EXPERIMENT.experiment_id, RUN_ID)
@@ -474,7 +493,9 @@ def test_run_replay_with_a_missing_partition_touches_nothing(stack, mlflow):
     window = ReplayWindow(at(5, 23), at(6, 0, 30))
 
     with pytest.raises(MissingPartitionError):
-        run_replay(ReplayRequest(EXPERIMENT, window, None), stack)
+        run_replay(
+            ReplayRequest(EXPERIMENT, window, None, 60.0, fixture_scenario(2, window)), stack
+        )
 
     assert stack.admin.calls == []
     assert stack.db.executed == []
@@ -569,9 +590,7 @@ def test_run_replay_with_a_detector_scores_the_run_after_the_wait_then_marks_it_
     result = run_replay(replay_request(), stack)
 
     # Scored once, its row still `published` and its service versions already recorded.
-    assert fake_scorer(stack).calls == [
-        (RUN_ID, fixture_window(), None, ("published", False, RUN_ID))
-    ]
+    assert fake_scorer(stack).calls == [(RUN_ID, fixture_window(), 2, ("published", False, RUN_ID))]
     statements = [sql for sql, _ in stack.db.executed]
     assert "service_versions" in statements[-2]
     assert stack.db.executed[-1][1] == ("done", True, RUN_ID)
@@ -898,18 +917,10 @@ def test_termination_raises_once_however_many_signals_follow():
     assert termination.raised
 
 
-def fixture_scenario(expected: int = 2) -> Scenario:
-    """A scenario over the window of `write_window`, its day the 4th."""
-    window = fixture_window()
-    return Scenario(
-        "2021-03-04-day", ScenarioKind.DAY, D04, window.start, window.end, expected, False
-    )
-
-
 def test_run_replay_to_be_scored_checks_its_window_before_touching_anything(stack, mlflow):
     run_replay(replay_request(), stack)
 
-    assert fake_check(stack).checked == [(fixture_window(), None, 0)]
+    assert fake_check(stack).checked == [(fixture_window(), 2, 0)]
 
 
 def test_run_replay_with_a_window_cutting_a_detection_window_touches_nothing(stack, mlflow):
@@ -948,17 +959,17 @@ def test_run_replay_of_a_scenario_logs_it_and_scores_against_its_expected_count(
 
 
 def test_run_replay_of_a_scenario_publishes_what_the_same_window_by_hand_does(stack, mlflow):
-    run_replay(ReplayRequest(EXPERIMENT, fixture_window(), None, 60.0, fixture_scenario()), stack)
+    run_replay(replay_request(experiment=PUBLISH_ONLY), stack)
     with_scenario = decoded(stack)
     stack.producer.sent.clear()
 
-    run_replay(replay_request(), stack)
+    run_replay(by_hand(), stack)
 
     assert decoded(stack) == with_scenario
 
 
 def test_run_replay_by_hand_logs_no_scenario(stack, mlflow):
-    run_replay(replay_request(), stack)
+    run_replay(by_hand(), stack)
 
     assert not any(name.startswith("scenario") for name in mlflow.params)
 
@@ -968,3 +979,29 @@ def test_replay_request_with_a_scenario_of_another_window_raises():
 
     with pytest.raises(ValueError, match="Scenario 2021-03-04-day is .* the request's window"):
         ReplayRequest(EXPERIMENT, other, None, 60.0, fixture_scenario())
+
+
+def test_replay_request_of_an_experiment_under_test_without_a_scenario_raises_naming_it():
+    with pytest.raises(
+        ScoredRunWithoutScenarioError,
+        match=r"^Experiment skeleton has a \[detector\] section: its run is scored, and a scored "
+        r"run replays a scenario\. Pass --scenario NAME instead of --start and --end$",
+    ):
+        ReplayRequest(EXPERIMENT, fixture_window(), None)
+
+
+def test_replay_request_of_an_experiment_under_test_is_scored_on_its_scenario():
+    assert replay_request().scored == fixture_scenario()
+
+
+@pytest.mark.parametrize("request_of", [by_hand, lambda: replay_request(experiment=PUBLISH_ONLY)])
+def test_replay_request_publish_only_is_not_scored_with_or_without_a_scenario(request_of):
+    assert request_of().scored is None
+
+
+def test_run_replay_publish_only_of_a_scenario_logs_it_and_scores_nothing(stack, mlflow):
+    result = run_replay(replay_request(experiment=PUBLISH_ONLY), stack)
+
+    assert mlflow.params["scenario"] == "2021-03-04-day"
+    assert (result.status, result.score) == (RunStatus.PUBLISHED, None)
+    assert fake_check(stack).checked == fake_scorer(stack).calls == []

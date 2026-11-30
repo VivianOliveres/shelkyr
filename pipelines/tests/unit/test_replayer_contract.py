@@ -137,7 +137,7 @@ def test_decode_without_confluent_header_raises(value):
         decode(value)
 
 
-def test_start_message_with_window_carries_config_and_window_as_its_times():
+def test_start_message_carries_config_and_window_start_but_never_the_window_end():
     experiment = Experiment("skeleton", {"name": "skeleton"}, '{"name":"skeleton"}', "0" * 16)
     message = start_message(("exp-1", "run-1"), experiment, a_window())
 
@@ -145,11 +145,11 @@ def test_start_message_with_window_carries_config_and_window_as_its_times():
 
     assert decoded["kind"] == "replay_start"
     assert (decoded["event_time"], decoded["available_time"]) == (T0, T0)
+    # No end: a scenario's end tells when its last incident is.
     assert decoded["fields"] == {
         "experiment_name": "skeleton",
         "experiment_config": '{"name":"skeleton"}',
         "window_start": T0,
-        "window_end": T0 + 60_000,
     }
 
 

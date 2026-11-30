@@ -26,7 +26,6 @@ pub struct Run {
     /// The offset of its start message on the replay topic.
     pub start_offset: i64,
     pub window_start_ms: i64,
-    pub window_end_ms: i64,
     pub counts: SignalCounts,
     pub latest_available_time_ms: i64,
     /// The counts of the end marker, once it has been processed.
@@ -41,7 +40,6 @@ impl Run {
             replay_run_id: message.replay_run_id.clone(),
             start_offset: offset,
             window_start_ms: start.window_start_ms,
-            window_end_ms: start.window_end_ms,
             counts: SignalCounts::default(),
             latest_available_time_ms: message.available_time_ms,
             expected: None,
@@ -263,7 +261,6 @@ mod tests {
             experiment_name: "skeleton".into(),
             experiment_config: r#"{"detector":{"algorithm":"skeleton"},"name":"skeleton"}"#.into(),
             window_start_ms: WINDOW_START,
-            window_end_ms: WINDOW_END,
         };
         envelope(run, WINDOW_START, Payload::Start(start))
     }
@@ -340,10 +337,7 @@ mod tests {
         assert!(!status.done);
         let run = tracker.run().unwrap();
         assert_eq!(run.experiment_name, "skeleton");
-        assert_eq!(
-            (run.window_start_ms, run.window_end_ms),
-            (WINDOW_START, WINDOW_END)
-        );
+        assert_eq!(run.window_start_ms, WINDOW_START);
     }
 
     #[test]

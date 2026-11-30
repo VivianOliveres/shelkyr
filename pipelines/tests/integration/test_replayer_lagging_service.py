@@ -5,16 +5,19 @@ replay done (the reason the reset deletes records instead of the topic,
 Needs what `test_replayer_detector.py` needs. The module starts its own detector process and
 signals only that PID: SIGSTOP freezes it, SIGCONT resumes it, SIGTERM stops it at the end.
 
-1. Run N, a large window, with a short wait. Once the detector has started reading run N
+1. Run N, a scenario of 50 minutes, with a short wait. Once the detector has started reading run N
    (its status shows run N's start offset and some messages, not done), the publication
    pauses, the detector is stopped, and the publication goes on. Run N fails: the stopped
    detector never answers its status.
-2. Run N+1, a short window. The detector must answer the ready check, which comes after the
+2. Run N+1, another scenario. The detector must answer the ready check, which comes after the
    bronze read: it is resumed just before it. Its status is read again just before the
    reset deletes the records: still run N, not done, far behind what was published. That
    is the case under test: a consumer positioned inside records that the reset deletes.
 3. Run N+1 must end done: the detector got "offset out of range", resumed at run N+1's start
    message, logged run N superseded, and reports run N+1 done at the offset of its start.
+
+Both runs put the detector under test, so both are scored runs and replay scenarios of the
+catalogue (`.claude/decisions/evaluation.md`, 2026-11-30).
 
 No fixed sleep: each step waits for an observable condition (the replayer's own calls, the
 detector's status), under a deadline. Everything the replays created is removed, the failed
@@ -37,6 +40,8 @@ from test_replayer_detector import (
     REPO,
     build_detector,
     free_ports,
+    scenario_named,
+    scored_request,
     stop,
     stored_experiment,
     wait_ready,
@@ -51,19 +56,15 @@ from replayer.experiment import Experiment, load_experiment
 from replayer.replay import ReplayRequest, ReplayResult
 from replayer.run_registry import RunStatus, insert_replay_run
 from replayer.wait import FetchError, ServiceWaitTimeout, fetch_json
-from replayer.window import ReplayWindow, parse_instant
 
 pytestmark = pytest.mark.integration
 
 LAG_LOG = LOG.with_name("itest-lagging-service-anomaly-detector.log")
-# About 931,000 messages: far more than the detector reads between its resumption and the
-# reset, which the status read at the reset checks.
-RUN_N = ReplayWindow(
-    parse_instant("2021-03-04T10:00:00+08:00"), parse_instant("2021-03-04T11:00:00+08:00")
-)
-RUN_N1 = ReplayWindow(
-    parse_instant("2021-03-04T10:00:00+08:00"), parse_instant("2021-03-04T10:05:00+08:00")
-)
+# Scenarios of the catalogue, among the shortest (50 minutes). Run N, in the day, is far
+# more messages than the detector reads between its resumption and the reset, which the
+# status read at the reset checks.
+RUN_N = "2021-03-04-04"
+RUN_N1 = "2021-03-04-02"
 # Run N's wait: the detector is stopped, so any wait ends in a timeout; a short one suffices.
 STOPPED_WAIT_S = 5.0
 # Run N pauses after this many messages, to let the detector start reading it.
@@ -168,7 +169,9 @@ def run_n(patch: pytest.MonkeyPatch, process: subprocess.Popen, own: Config, see
     with patch.context() as during_run_n:
         during_run_n.setattr(replayer_main, "ReplayProducer", PausingProducer)
         with pytest.raises(ServiceWaitTimeout) as raised:
-            replay(ReplayRequest(skeleton(), RUN_N, None, STOPPED_WAIT_S), own)
+            scenario = scenario_named(RUN_N)
+            request = ReplayRequest(skeleton(), scenario.window, None, STOPPED_WAIT_S, scenario)
+            replay(request, own)
     seen.run_n_error = str(raised.value)
 
 
@@ -181,7 +184,7 @@ def run_n1(patch: pytest.MonkeyPatch, process: subprocess.Popen, own: Config, se
         real_ready(service)  # type: ignore[arg-type]
 
     patch.setattr(replay_module, "require_ready", resume_then_check)
-    seen.result = replay(ReplayRequest(skeleton(), RUN_N1, None), own)
+    seen.result = replay(scored_request(skeleton(), scenario_named(RUN_N1)), own)
     seen.final = status_of(own.anomaly_detector_url)
 
 
@@ -229,7 +232,7 @@ def test_run_n_fails_on_the_wait_for_the_frozen_detector(lagged):
 
 
 def test_the_detector_is_behind_run_n_when_the_next_reset_deletes_it(config, lagged):
-    published = sum(bronze_counts(config, RUN_N).values())
+    published = sum(bronze_counts(config, scenario_named(RUN_N).window).values())
     behind = published - sum(lagged.at_reset["counts"].values())
 
     assert lagged.at_reset["replay_run_id"] == lagged.before_stop["replay_run_id"]
@@ -242,7 +245,7 @@ def test_the_detector_is_behind_run_n_when_the_next_reset_deletes_it(config, lag
 def test_the_next_run_ends_done_from_its_own_start_message(config, lagged):
     assert lagged.result is not None
     assert lagged.result.status is RunStatus.DONE
-    assert lagged.result.counts == bronze_counts(config, RUN_N1)
+    assert lagged.result.counts == bronze_counts(config, scenario_named(RUN_N1).window)
     assert lagged.final["replay_run_id"] == lagged.result.replay_run_id
     assert lagged.final["start_offset"] == lagged.resets[1]
     assert lagged.rows == [("failed", True), ("done", True)]

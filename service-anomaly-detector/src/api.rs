@@ -167,7 +167,6 @@ mod tests {
                 experiment_name: "skeleton".into(),
                 experiment_config: "{}".into(),
                 window_start_ms: 1_614_823_200_000,
-                window_end_ms: 1_614_823_500_000,
             }),
         };
         state.tracker.lock().unwrap().apply(1_661_054, &start);
