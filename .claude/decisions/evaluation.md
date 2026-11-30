@@ -123,3 +123,28 @@ Claude and accepted by the owner):
   owner's call).
 - A scenario whose lead would start before the dataset's first telemetry (the incident of
   2021-03-23 at 00:03) has a shorter lead; the catalogue marks it.
+
+## 2026-11-30: The start-of-replay message no longer carries the window's end; a scored run names a scenario
+
+**Problem**: the start-of-replay message gave the detector `window_end` before any
+telemetry. Since a scenario's bounds are derived from the labels (previous entry), the end
+says when the last incident is: `window_end - 20 min` in an incident scenario, and in the
+three day scenarios whose end was pushed past a straddling scenario. A detector could fire
+there and get a match for free. Found by the reviewer of the scenarios delivery; nothing
+used the field yet (the skeleton logged it).
+**Decided** (by the owner, on Claude's recommendation):
+- `window_end` is removed from `ReplayStart` (the Avro schema of the replay topic, the
+  replayer, the detector). A service learns the end of a replay from the end-of-replay
+  marker only. `window_start` stays: it is the time of the first message anyway.
+- A scored run (an experiment with a service under test) requires `--scenario`.
+  `--start/--end` remain for publish-only runs. Every scored number in MLflow then names
+  the scenario it was measured on.
+**Rejected**:
+- Keeping the field and forbidding detection logic to read it: discipline, not
+  construction.
+- Scored runs on a hand-given window that happens to cut no detection window: valid, but
+  with no expected incident count and no name to compare runs by.
+**Open**: the start of an incident scenario cannot be hidden (the first incident comes one
+lead after the first message). Accepted: incident scenarios are for developing, the
+reported numbers come from the day scenarios, and the fixed-rate baseline shows what
+firing on a schedule is worth.
