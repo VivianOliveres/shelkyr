@@ -145,6 +145,7 @@ class FakeDetector:
     start_offset: int = TOPIC_HIGH
     ready: bool = True
     stale_polls: int = 0
+    detections: int = 0  # rows it reports committed for the run
     changes: dict = field(default_factory=dict)
     urls: list[str] = field(default_factory=list)
     # Called on each status poll, after it is recorded.
@@ -183,6 +184,8 @@ class FakeDetector:
             "ignored": 0,
             "start_offset": self.start_offset,
             "schema_sha256": schema_sha256(),
+            "detections": self.detections,
+            "error": None,
         }
         return body | self.changes
 
@@ -193,14 +196,16 @@ class FakeScorer:
     each call with the last status the run row was given at that moment."""
 
     db: FakeConnection
-    calls: list[tuple[str, ReplayWindow, int, tuple]] = field(default_factory=list)
+    calls: list[tuple[str, ReplayWindow, int, int, tuple]] = field(default_factory=list)
     fail: BaseException | None = None
     # Called on each call, after it is recorded.
     on_score: Callable[[], None] = lambda: None
 
-    def __call__(self, replay_run_id: str, window: ReplayWindow, expected: int) -> DetectionScore:
+    def __call__(
+        self, replay_run_id: str, window: ReplayWindow, expected: int, reported: int
+    ) -> DetectionScore:
         statuses = [params for sql, params in self.db.executed if "SET status" in sql]
-        self.calls.append((replay_run_id, window, expected, statuses[-1]))
+        self.calls.append((replay_run_id, window, expected, reported, statuses[-1]))
         self.on_score()
         if self.fail is not None:
             raise self.fail
@@ -590,11 +595,32 @@ def test_run_replay_with_a_detector_scores_the_run_after_the_wait_then_marks_it_
     result = run_replay(replay_request(), stack)
 
     # Scored once, its row still `published` and its service versions already recorded.
-    assert fake_scorer(stack).calls == [(RUN_ID, fixture_window(), 2, ("published", False, RUN_ID))]
+    assert fake_scorer(stack).calls == [
+        (RUN_ID, fixture_window(), 2, 0, ("published", False, RUN_ID))
+    ]
     statements = [sql for sql, _ in stack.db.executed]
     assert "service_versions" in statements[-2]
     assert stack.db.executed[-1][1] == ("done", True, RUN_ID)
     assert result.score == score_detections([], [], fixture_window())
+
+
+def test_run_replay_scores_against_the_detections_the_service_reported_and_logs_them(stack, mlflow):
+    fake_detector(stack).detections = 4
+
+    run_replay(replay_request(), stack)
+
+    assert [call[3] for call in fake_scorer(stack).calls] == [4]
+    assert mlflow.metrics[f"{DETECTOR}.detections"] == 4
+
+
+def test_run_replay_with_the_detector_reporting_the_run_in_error_fails_it_at_once(stack, mlflow):
+    fake_detector(stack).changes = {"done": False, "error": "configuration: invented"}
+
+    with pytest.raises(ServiceRunError, match="in error: configuration: invented$"):
+        run_replay(replay_request(), stack)
+
+    assert fake_scorer(stack).calls == []
+    assert stack.db.executed[-1][1] == ("failed", True, RUN_ID)
 
 
 def test_run_replay_with_a_scoring_failure_marks_the_run_failed_and_raises(stack, mlflow):

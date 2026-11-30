@@ -1,6 +1,9 @@
 """Step 6 of a replay, the score: the detections a replay run wrote, scored against the labels
 with `scoring.detection`, and logged to the run's own MLflow run (`rca-evaluation` rule 14;
-the replay run id is the MLflow run id). Also the check the replayer runs before anything is
+the replay run id is the MLflow run id). The rows read must be exactly the ones the services
+under test reported committed (`detections` of their status, `replayer.wait`): another
+count means a second writer on the run or rows not yet committed, and the run fails before
+anything is scored. Also the check the replayer runs before anything is
 touched (`check_replay_window`): a scored window must not cut a detection window, and a
 scenario's window must hold the scenario's expected incident count, or the catalogue and the
 labels disagree (regenerate it with `just scenarios`).
@@ -52,6 +55,10 @@ class ExpectedIncidentsError(RuntimeError):
     """A scenario's run holds another number of incidents than the catalogue says."""
 
 
+class DetectionCountError(RuntimeError):
+    """The `detection` rows of a run are not the ones its services reported committed."""
+
+
 def check_replay_window(s3: S3Client, window: ReplayWindow, expected_incidents: int) -> None:
     """Read only, run before the reset of a scored run, on its scenario's window and expected
     incident count. Raises:
@@ -79,9 +86,12 @@ def score_replay_run(  # noqa: PLR0913 - the clients are bound once by the repla
     replay_run_id: str,
     window: ReplayWindow,
     expected_incidents: int,
+    reported_detections: int,
 ) -> DetectionScore:
     """Score one replay run and log it to its MLflow run, which must be the active one.
-    `window` and `expected_incidents`: those of the run's scenario (a scored run replays one)."""
+    `window` and `expected_incidents`: those of the run's scenario (a scored run replays one).
+    `reported_detections`: the rows its services reported committed, which must be the rows
+    read."""
     active = mlflow.active_run()
     if active is None or active.info.run_id != replay_run_id:
         found = None if active is None else active.info.run_id
@@ -91,6 +101,13 @@ def score_replay_run(  # noqa: PLR0913 - the clients are bound once by the repla
         )
     incidents, missing_days = read_incidents(s3, window)
     detections = read_detections(db, replay_run_id)
+    if len(detections) != reported_detections:
+        raise DetectionCountError(
+            f"{len(detections)} detection row(s) for replay run {replay_run_id}, its services "
+            f"reported {reported_detections} committed. Expected the same rows: another "
+            "writer on this run, or rows not committed "  # pragma: no mutate - error wording
+            "when the run was reported done"  # pragma: no mutate - error wording
+        )
     score = score_detections(incidents, detections, window)
     # Checked before the reset too: here it catches labels rewritten during the replay.
     _require_expected(int(score.metrics["detection.incidents"]), expected_incidents, window)

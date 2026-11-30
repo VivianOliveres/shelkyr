@@ -14,6 +14,13 @@ the run from its first message) and the same schema. Every check is on exact JSO
 count is an integer, never `1.0` or `true`. The contract is the Rust source: `Status` in
 `service-anomaly-detector/src/tracker.rs`, the routes in `src/api.rs`.
 
+Two fields tell what a service wrote. `error` is null while the run is well, else a message
+for a human (its configuration was refused, a write of its detections failed); a service
+never reports a run in error done, so the wait fails at once, with that message, when this
+run's status shows one, instead of waiting for the timeout. `detections` is the number of
+`detection` rows the service committed for the run: an integer, returned with the run done
+so that the score can check it read exactly those rows (`scoring.replay_run`).
+
 The HTTP client speaks plain HTTP to a loopback port of Shelkyr's range and nothing else:
 no proxy, no redirect followed, no other scheme, and the whole exchange of one request is
 bounded in time, however slowly the peer answers. The fetch and the clock are arguments, so
@@ -26,7 +33,7 @@ import socket
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, TypeGuard, cast
 from urllib.parse import urlsplit
 
 from replayer.contract import schema_sha256
@@ -68,7 +75,8 @@ class ServiceWaitTimeout(RuntimeError):
 
 
 class ServiceRunError(RuntimeError):
-    """A service reported the run done, but not as the replayer published it."""
+    """A service reported the run done, but not as the replayer published it, or reported it
+    in error."""
 
 
 class Clock(Protocol):
@@ -200,6 +208,7 @@ class ServiceDone:
     build_version: str
     counts: dict[str, int]
     wait_seconds: float
+    detections: int  # `detection` rows the service committed for the run
 
     @property
     def build_committed(self) -> bool:
@@ -220,7 +229,7 @@ def services_under_test(experiment: Experiment, detector: Service) -> list[Servi
     return [detector] if DETECTOR_SECTION in sections_under_test(experiment) else []
 
 
-def _is_count(value: object) -> bool:
+def _is_count(value: object) -> TypeGuard[int]:
     """A JSON integer: `true` and `1.0` compare equal to 1 in Python, and are refused."""
     return type(value) is int
 
@@ -276,7 +285,7 @@ def wait_until_done(
         except FetchError as error:  # a restart, a slow or malformed answer: the deadline decides
             last = f"no answer ({error})"
         else:
-            if status.get("replay_run_id") == run and status.get("done") is True:
+            if _shows_done(service, run, status):
                 return _accepted(service, published, status, ticks.monotonic() - started)
             last = json.dumps(status)
         if ticks.monotonic() - started >= timeout_s:
@@ -285,6 +294,19 @@ def wait_until_done(
                 f"Its status last showed: {last}"
             )
         ticks.sleep(POLL_EVERY_S)
+
+
+def _shows_done(service: Service, run: str, status: dict[str, Any]) -> bool:
+    """Whether `status` shows run `run` done. Raises ServiceRunError when it shows that run in
+    error, done or not: such a run is never done, so its message is the answer, not the
+    timeout. Another run's status, in error or not, is waited past."""
+    if status.get("replay_run_id") != run:
+        return False
+    if status.get("error") is not None:
+        raise ServiceRunError(
+            f"{service.name} reports replay run {run} in error: {status['error']}"
+        )
+    return status.get("done") is True
 
 
 def _problems(published: Published, status: dict[str, Any]) -> list[str]:
@@ -307,6 +329,9 @@ def _problems(published: Published, status: dict[str, Any]) -> list[str]:
         )
     if problem := _schema_problem(status):
         problems.append(problem)
+    detections = status.get("detections")
+    if not _is_count(detections) or detections < 0:
+        problems.append(f"detections is {detections!r}, expected a count of rows")
     version = status.get("build_version")
     if not isinstance(version, str) or not version:
         problems.append(f"build_version is {version!r}")
@@ -331,4 +356,4 @@ def _accepted(
         status["counts"],
     )
     # The counts the service reported: checked equal to the published ones above.
-    return ServiceDone(service.name, version, dict(published.counts), seconds)
+    return ServiceDone(service.name, version, dict(published.counts), seconds, status["detections"])

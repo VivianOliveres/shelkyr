@@ -65,7 +65,12 @@ from replayer.wait import (
 from replayer.window import ReplayWindow, parse_instant
 from scoring.catalogue import catalogue_path, find_scenario
 from scoring.detection import CutWindowError, DetectionOutsideReplayError
-from scoring.replay_run import ExpectedIncidentsError, check_replay_window, score_replay_run
+from scoring.replay_run import (
+    DetectionCountError,
+    ExpectedIncidentsError,
+    check_replay_window,
+    score_replay_run,
+)
 from scoring.scenarios import Scenario
 from storage.frames import ControlTotalError
 from storage.locks import LockHeldError
@@ -95,6 +100,7 @@ EXPECTED_ERRORS: tuple[type[Exception], ...] = (
     ServiceWaitTimeout,  # a service did not report the run done in time
     ServiceRunError,  # a service reported the run done with a problem
     DetectionOutsideReplayError,  # a service stored a detection the replay clock never reached
+    DetectionCountError,  # the rows read are not the ones the services reported committed
 )
 
 

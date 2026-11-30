@@ -2,8 +2,9 @@
 replay done (the reason the reset deletes records instead of the topic,
 `.claude/decisions/architecture.md`, 2026-11-28).
 
-Needs what `test_replayer_detector.py` needs. The module starts its own detector process and
-signals only that PID: SIGSTOP freezes it, SIGCONT resumes it, SIGTERM stops it at the end.
+Needs what `test_replayer_detector.py` needs, and refuses to start, as it does, while another
+detector answers. The module starts its own detector process and signals only that PID:
+SIGSTOP freezes it, SIGCONT resumes it, SIGTERM stops it at the end.
 
 1. Run N, a scenario of 50 minutes, with a short wait. Once the detector has started reading run N
    (its status shows run N's start offset and some messages, not done), the publication
@@ -39,7 +40,9 @@ from test_replayer_detector import (
     LOG,
     REPO,
     build_detector,
+    detector_env,
     free_ports,
+    require_no_detector_answering,
     scenario_named,
     scored_request,
     stop,
@@ -131,17 +134,15 @@ def config() -> Config:
 @pytest.fixture(scope="module")
 def detector(config) -> Iterator[tuple[subprocess.Popen, Config]]:
     """A detector of this module's own: frozen and resumed by it, so never shared."""
+    require_no_detector_answering(config)
     build_detector()
     (port,) = free_ports(1)
     own = dataclasses.replace(config, anomaly_detector_port=port)
-    env = {
-        "SHELKYR_KAFKA_BOOTSTRAP_SERVERS": config.kafka_bootstrap_servers,
-        "SHELKYR_ANOMALY_DETECTOR_PORT": port,
-        "SHELKYR_ANOMALY_DETECTOR_LOG": "info",
-    }
     LAG_LOG.parent.mkdir(parents=True, exist_ok=True)
     with LAG_LOG.open("a", encoding="utf-8") as log:
-        process = subprocess.Popen([BINARY], env=env, stdout=log, stderr=subprocess.STDOUT)
+        process = subprocess.Popen(
+            [BINARY], env=detector_env(config, port), stdout=log, stderr=subprocess.STDOUT
+        )
     try:
         wait_ready(process, own.anomaly_detector_url)
         yield process, own

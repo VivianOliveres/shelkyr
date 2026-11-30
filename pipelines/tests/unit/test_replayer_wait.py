@@ -61,6 +61,8 @@ def status(run: str | None = RUN, done: bool = True, **changes: object) -> dict:
         "counts_match": True if finished else None,
         "decode_errors": 0,
         "ignored": 0,
+        "detections": 0,
+        "error": None,
     }
     return body | changes
 
@@ -192,7 +194,7 @@ def test_wait_until_done_with_the_run_done_at_once_returns_its_version_and_count
 
     done = wait_for(service, clock=clock)
 
-    assert done == ServiceDone(DETECTOR, "0.1.0+394f1df78fb6", COUNTS, 0.0)
+    assert done == ServiceDone(DETECTOR, "0.1.0+394f1df78fb6", COUNTS, 0.0, 0)
     assert api.urls == [f"{URL}/status"]
     assert clock.slept == []
 
@@ -320,6 +322,11 @@ def test_wait_until_done_with_no_time_left_polls_once():
         ({"start_offset": START_OFFSET + 1}, f"start_offset is {START_OFFSET + 1}, the run's"),
         ({"start_offset": float(START_OFFSET)}, f"start_offset is {float(START_OFFSET)}, the"),
         ({"start_offset": None}, "start_offset is None, the run's start message is at"),
+        ({"detections": -1}, "detections is -1, expected a count of rows"),
+        ({"detections": True}, "detections is True, expected a count of rows"),
+        ({"detections": 2.0}, "detections is 2.0, expected a count of rows"),
+        ({"detections": "2"}, "detections is '2', expected a count of rows"),
+        ({"detections": None}, "detections is None, expected a count of rows"),
     ],
 )
 def test_wait_until_done_with_a_run_done_badly_fails_naming_the_problem(changes, problem):
@@ -329,6 +336,43 @@ def test_wait_until_done_with_a_run_done_badly_fails_naming_the_problem(changes,
         wait_for(service)
 
     assert str(raised.value).startswith(f"{DETECTOR} finished replay run {RUN} with: {problem}")
+
+
+def test_wait_until_done_returns_the_detections_the_service_reported_committed():
+    service, _ = detector(status(detections=3))
+
+    assert wait_for(service).detections == 3
+
+
+def test_wait_until_done_with_a_status_without_detections_fails_naming_the_field():
+    older = status()
+    del older["detections"]
+    service, _ = detector(older)
+
+    with pytest.raises(ServiceRunError, match="detections is None, expected a count of rows"):
+        wait_for(service)
+
+
+ERROR = "detection 0 was not written: no answer from the database within 10 s"
+
+
+@pytest.mark.parametrize("done", [False, True])
+def test_wait_until_done_with_this_run_in_error_fails_at_once_with_its_message(done):
+    service, api = detector(status(done=done, error=ERROR), status())
+    clock = FakeClock()
+
+    with pytest.raises(ServiceRunError) as raised:
+        wait_for(service, clock=clock)
+
+    assert str(raised.value) == f"{DETECTOR} reports replay run {RUN} in error: {ERROR}"
+    assert (len(api.urls), clock.slept) == (1, [])
+
+
+def test_wait_until_done_with_the_previous_run_in_error_waits_for_this_one():
+    service, api = detector(status(PREVIOUS_RUN, done=False, error=ERROR), status())
+
+    assert wait_for(service).build_version == "0.1.0+394f1df78fb6"
+    assert len(api.urls) == 2
 
 
 def test_wait_until_done_with_another_start_offset_says_the_run_was_not_read_from_its_start():
@@ -440,7 +484,7 @@ def test_wait_until_done_without_a_clock_uses_the_time_module(monkeypatch):
     ],
 )
 def test_service_done_build_committed_only_for_a_commit_s_clean_build(version, committed):
-    assert ServiceDone(DETECTOR, version, COUNTS, 0.0).build_committed is committed
+    assert ServiceDone(DETECTOR, version, COUNTS, 0.0, 0).build_committed is committed
 
 
 # Below: fetch_json end to end, against a peer the test holds. Nothing waits on a real

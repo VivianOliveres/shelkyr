@@ -159,9 +159,10 @@ class Stack:
     # when the window cuts a detection window or the count differs
     # (scoring.replay_run.check_replay_window).
     check: Callable[[ReplayWindow, int], None]
-    # Step 6: scores a run (its id, its scenario's window and expected incidents) and logs it
-    # to the active MLflow run (scoring.replay_run).
-    score: Callable[[str, ReplayWindow, int], "DetectionScore"]
+    # Step 6: scores a run (its id, its scenario's window and expected incidents, the
+    # detections its services reported committed) and logs it to the active MLflow run;
+    # raises when the rows read are not the ones reported (scoring.replay_run).
+    score: Callable[[str, ReplayWindow, int, int], "DetectionScore"]
 
 
 def run_replay(request: ReplayRequest, stack: Stack) -> ReplayResult:
@@ -237,22 +238,25 @@ def _steps(
     if scored is None:  # no service under test wrote anything to score
         return ReplayResult(replay_run_id, counts, seconds, RunStatus.PUBLISHED, {}, None)
     published = Published(replay_run_id, counts, prepared.start_offset)
-    versions = _wait(request, stack, prepared.waited, published)
-    # Step 6: what the services wrote for this run; `done` only once it is scored.
-    score = stack.score(replay_run_id, request.window, scored.expected_incidents)
+    finished = _wait(request, stack, prepared.waited, published)
+    versions = {done.name: done.build_version for done in finished}
+    # Step 6: what the services wrote for this run, exactly the rows they reported committed;
+    # `done` only once it is scored.
+    reported = sum(done.detections for done in finished)
+    score = stack.score(replay_run_id, request.window, scored.expected_incidents, reported)
     set_status(stack.db, replay_run_id, RunStatus.DONE)
     return ReplayResult(replay_run_id, counts, seconds, RunStatus.DONE, versions, score)
 
 
 def _wait(
     request: ReplayRequest, stack: Stack, waited: list[Service], published: Published
-) -> dict[str, str]:
-    """Step 5: every service under test reports the run done. Returns their build versions."""
+) -> list[ServiceDone]:
+    """Step 5: every service under test reports the run done, as it reported it."""
     finished = [wait_until_done(s, published, request.wait_timeout_s) for s in waited]
     versions = {done.name: done.build_version for done in finished}
     set_service_versions(stack.db, published.replay_run_id, versions)
     _log_services(finished)
-    return versions
+    return finished
 
 
 @dataclass
@@ -408,4 +412,5 @@ def _log_services(finished: list[ServiceDone]) -> None:
             )
         mlflow.log_metrics(
             {f"{done.name}.messages_{signal}": count for signal, count in done.counts.items()}
+            | {f"{done.name}.detections": done.detections}
         )
