@@ -28,6 +28,12 @@ experiment without one (`experiments/publish-only.toml`). The catalogue
 is never edited by hand: `just scenarios` writes it, and a test holds that it equals what
 the labels give.
 
+Exit codes (`replayer/__main__.py`): 0 the run is `done` or `published`; 1 the replay
+stopped, with a one-line message and no traceback when the stop is one the replayer raises
+on purpose (a refusal before the reset, a wait timeout: `EXPECTED_ERRORS`) and with a
+traceback when it is a bug; 2 a usage error, which includes a scored run without
+`--scenario` and an experiment file holding a window, a scenario or an instant; 143 SIGTERM.
+
 The window is `[start, end)` on available time; both bounds need a UTC offset (a naive
 value is refused). Without `--speed` the replay goes as fast as the broker accepts. The
 code is `pipelines/src/replayer/`; its entry point is `__main__.py`.
