@@ -119,7 +119,7 @@ class S3Client:
         ordered.write_parquet(buffer, compression="snappy")
         self._fs.pipe_file(self._path(key), buffer.getvalue())  # one PUT: no partial object
         logger.info(
-            "Wrote %d rows to %s",  # pragma: no mutate - log wording
+            "Wrote %d rows to %s",
             len(ordered),
             key,
         )
@@ -174,7 +174,7 @@ class S3Client:
             raise MissingPartitionError(_missing_message(dataset, missing))
         if missing:
             logger.warning(
-                "%s: reading without %d missing partition(s)",  # pragma: no mutate - log wording
+                "%s: reading without %d missing partition(s)",
                 dataset,
                 len(missing),
             )

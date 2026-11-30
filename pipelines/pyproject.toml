@@ -21,7 +21,7 @@ dev = [
     "ruff>=0.14",
     "pytest>=8",
     "pyrefly>=0.48",
-    "mutmut>=3.8,<4",
+    "mutmut>=3.9,<4",
 ]
 
 [tool.uv]
@@ -38,8 +38,12 @@ source_paths = ["src/"]
 pytest_add_cli_args_test_selection = ["tests/unit"]
 # mutmut copies only Python files; the replayer reads its schema file next to its code.
 also_copy = ["src/replayer/replay_message.avsc"]
+# Polars cannot be forked once imported: the workers fork from a server that imports nothing.
 process_isolation = "forkserver"
 forkserver_warmup = "none"
+# A log call has nothing to assert. Matched per line, but a call starting on a matched line
+# is skipped whole, its arguments on the following lines included.
+do_not_mutate_patterns = ['^\s*_?logger\.(debug|info|warning|error|exception|critical)\(']
 
 [tool.pyrefly]
 project-includes = ["src/"]

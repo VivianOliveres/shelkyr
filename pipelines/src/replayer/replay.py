@@ -115,7 +115,7 @@ def run_replay(request: ReplayRequest, stack: Stack) -> ReplayResult:
     plan = plan_window(stack.s3, window)
     expected = window_counts(stack.s3, plan, window)
     logger.info(
-        "Replay of %s to %s: %s rows in bronze",  # pragma: no mutate - log wording
+        "Replay of %s to %s: %s rows in bronze",
         window.start,
         window.end,
         expected,
@@ -135,7 +135,7 @@ def run_replay(request: ReplayRequest, stack: Stack) -> ReplayResult:
         prepared = _Prepared(schema_id, start_offset, plan, expected, waited)
         result = _run(request, stack, prepared, termination)
     logger.info(
-        "Replay run %s %s: %s published in %.1f s",  # pragma: no mutate - log wording
+        "Replay run %s %s: %s published in %.1f s",
         result.replay_run_id,
         result.status.value,
         result.counts,
@@ -244,8 +244,7 @@ def _sigterm_unwinds() -> Generator[_Termination]:
         signal.signal(signal.SIGTERM, previous)
         if termination.pending is not None and not termination.raised:
             logger.warning(
-                "Signal %d arrived after the last step it could "  # pragma: no mutate - wording
-                "stop: the run keeps its status",  # pragma: no mutate - log wording
+                "Signal %d arrived after the last step it could stop: the run keeps its status",
                 termination.pending,
             )
 
@@ -331,9 +330,9 @@ def _log_services(finished: list[ServiceDone]) -> None:
         mlflow.set_tag(f"{done.name}.build_committed", str(done.build_committed).lower())
         if not done.build_committed:
             logger.warning(
-                "%s %s is not a commit's build (uncommitted "  # pragma: no mutate - wording
-                "changes, or built without git): this run is "  # pragma: no mutate - wording
-                "not reproducible from a commit",  # pragma: no mutate - log wording
+                "%s %s is not a commit's build (uncommitted "
+                "changes, or built without git): this run is "
+                "not reproducible from a commit",
                 done.name,
                 done.build_version,
             )

@@ -181,7 +181,7 @@ def _list_directories(s3: S3Client) -> list[date]:
     names = [key.removeprefix(prefix) for key in s3.glob(f"{prefix}*")]
     directories = sorted(raw_bank_directory_day(n) for n in names if n not in IGNORED_ENTRIES)
     logger.info(
-        "%s: %d telemetry directories",  # pragma: no mutate - log wording
+        "%s: %d telemetry directories",
         RAW_BANK_TELEMETRY,
         len(directories),
     )
@@ -220,7 +220,7 @@ def _profile(s3: S3Client, key: str, dataset: str) -> SourceFile:
     first = _epoch_to_instant(int(stats["low"]), unit)
     last = _epoch_to_instant(int(stats["high"]), unit)
     logger.info(
-        "%s: %d rows, unit %s, from %s to %s",  # pragma: no mutate - log wording
+        "%s: %d rows, unit %s, from %s to %s",
         key,
         stats["rows"],
         unit,
@@ -273,7 +273,7 @@ def _available_range(
     first = _epoch_ms_to_instant(stats[f"first_{unit}"])
     last = _epoch_ms_to_instant(stats[f"last_{unit}"])
     logger.info(
-        "%s: availability delay from %s to %s, %s from %s to %s",  # pragma: no mutate - log wording
+        "%s: availability delay from %s to %s, %s from %s to %s",
         key,
         stats["delay_first"],
         stats["delay_last"],
@@ -327,7 +327,7 @@ def read_telemetry_day(raw: RawBank, dataset: str, day: date) -> pl.DataFrame:
         _require_near_directory(source, directory)
         part = scan_day(raw.s3, source, dataset, day).collect()
         logger.info(
-            "%s %s: %d of %d rows of %s",  # pragma: no mutate - log wording
+            "%s %s: %d of %d rows of %s",
             dataset,
             day,
             len(part),
@@ -344,7 +344,7 @@ def read_labels_day(raw: RawBank, day: date) -> pl.DataFrame:
     source = raw.source_file(RAW_BANK_RECORD, LABELS)
     part = scan_day(raw.s3, source, LABELS, day).collect()
     logger.info(
-        "%s %s: %d of %d rows of %s",  # pragma: no mutate - log wording
+        "%s %s: %d of %d rows of %s",
         LABELS,
         day,
         len(part),
@@ -380,7 +380,7 @@ def replace_partition(s3: S3Client, dataset: str, day: date, df: pl.DataFrame) -
     with s3.backup_and_rollback(existing):
         if existing:
             logger.info(
-                "%s %s: deleting %d file(s) of a prior run",  # pragma: no mutate - log wording
+                "%s %s: deleting %d file(s) of a prior run",
                 dataset,
                 day,
                 len(existing),
@@ -432,8 +432,7 @@ def _verify_written(s3: S3Client, dataset: str, day: date, *, expected_rows: int
             f"Expected {column} at or after {BANK_EVENT_TIME}"
         )
     logger.info(
-        "%s: %d rows from %s to %s, %d of them with an event "  # pragma: no mutate - log wording
-        "time in an earlier day",  # pragma: no mutate - log wording
+        "%s: %d rows from %s to %s, %d of them with an event time in an earlier day",
         key,
         found["rows"],
         found["first"],
@@ -453,8 +452,7 @@ def normalize_day(raw: RawBank, dataset: str, day: date, *, dry_run: bool) -> Da
     if dry_run:
         n_prior = len(raw.s3.glob(get_spec(dataset).glob(day, BACKFILL_GLOB)))
         logger.info(
-            "%s: dry run, would delete %d file(s) "  # pragma: no mutate - log wording
-            "and write %d rows",  # pragma: no mutate - log wording
+            "%s: dry run, would delete %d file(s) and write %d rows",
             label,
             n_prior,
             len(df),
@@ -463,7 +461,7 @@ def normalize_day(raw: RawBank, dataset: str, day: date, *, dry_run: bool) -> Da
     with step_lock(STEP, f"{dataset}__{day.isoformat()}"):
         replace_partition(raw.s3, dataset, day, df)
     logger.info(
-        "%s: partition replaced, %d rows written",  # pragma: no mutate - log wording
+        "%s: partition replaced, %d rows written",
         label,
         len(df),
     )
@@ -484,8 +482,7 @@ def run(s3: S3Client, start: date, end: date, *, dry_run: bool) -> dict[str, Day
             )
     for dataset, total in totals.items():
         logger.info(
-            "%s %s to %s: %d rows in range, "  # pragma: no mutate - log wording
-            "%d duplicates removed, %d rows written",  # pragma: no mutate - log wording
+            "%s %s to %s: %d rows in range, %d duplicates removed, %d rows written",
             dataset,
             start,
             end,

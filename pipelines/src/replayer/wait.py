@@ -317,7 +317,7 @@ def _accepted(
         )
     version = str(status["build_version"])
     logger.info(
-        "%s %s reports replay run %s done after %.1f s of wait: %s",  # pragma: no mutate - wording
+        "%s %s reports replay run %s done after %.1f s of wait: %s",
         service.name,
         version,
         published.replay_run_id,

@@ -144,7 +144,7 @@ def publish_rows(
         counts[signal] += 1
         if sent % PROGRESS_EVERY == 0:
             logger.info(
-                "%d messages published, replay clock at %s",  # pragma: no mutate - log wording
+                "%d messages published, replay clock at %s",
                 sent,
                 datetime.fromtimestamp(available_ms / 1000, UTC),
             )

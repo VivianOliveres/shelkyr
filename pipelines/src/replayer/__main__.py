@@ -147,12 +147,12 @@ def main(argv: list[str] | None = None) -> int:
         result = replay(parse_request(argv), get_config())
     except ReplayTerminated as stop:
         logger.error(
-            "%s. The replay run is marked failed",  # pragma: no mutate - log wording
+            "%s. The replay run is marked failed",
             stop,
         )
         return EXIT_TERMINATED
     logger.info(
-        "Replay run id: %s, status %s",  # pragma: no mutate - log wording
+        "Replay run id: %s, status %s",
         result.replay_run_id,
         result.status.value,
     )

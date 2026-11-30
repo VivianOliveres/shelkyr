@@ -122,7 +122,7 @@ def reset_topic(
             "reset. Expected none"  # pragma: no mutate - error wording
         )
     logger.info(
-        "Reset: topic %s emptied, one partition, next offset %d",  # pragma: no mutate - log wording
+        "Reset: topic %s emptied, one partition, next offset %d",
         TOPIC,
         high,
     )
@@ -152,7 +152,7 @@ def _create(admin: Any) -> None:
             raise
         return
     logger.info(
-        "Reset: topic %s created",  # pragma: no mutate - log wording
+        "Reset: topic %s created",
         TOPIC,
     )
 
@@ -255,7 +255,7 @@ class ReplayProducer:
             self._errors.append(str(error))
         else:  # librdkafka retries a transient error itself, until message.timeout.ms
             logger.warning(
-                "Broker client: %s",  # pragma: no mutate - log wording
+                "Broker client: %s",
                 error,
             )
 
