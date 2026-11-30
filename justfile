@@ -27,7 +27,7 @@ test:
 step name *args:
     cd pipelines/src && uv run python -m steps.{{name}} {{args}}
 
-# Replay a scenario, or a window given by hand: `just replay experiments/skeleton.toml --scenario 2021-03-12-01 [--speed 60]`, or `--start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00`
+# Replay a scenario: `just replay experiments/skeleton.toml --scenario 2021-03-12-01 [--speed 60]`. A window by hand, publish-only: `just replay experiments/publish-only.toml --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00`
 replay experiment *args:
     experiment="$(realpath -- {{quote(experiment)}})" && cd pipelines/src && uv run python -m replayer "$experiment" {{args}}
 

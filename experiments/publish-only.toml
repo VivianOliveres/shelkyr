@@ -1,0 +1,6 @@
+# No service under test: the replay publishes its window, closes it and stops at
+# `published`, unscored. It is the experiment for a window given by hand with --start and
+# --end, which a scored run refuses (.claude/decisions/evaluation.md, 2026-11-30).
+#
+# An experiment is this file: its name is the file name and its id a hash of its content
+# (pipelines/src/replayer/experiment.py).

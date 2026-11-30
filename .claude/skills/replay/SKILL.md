@@ -13,7 +13,7 @@ under test). Root causes are not scored yet: there is no explainer.
 ```
 just detector    # in another terminal, when the experiment has a [detector] section
 just replay experiments/skeleton.toml --scenario 2021-03-04-02 [--speed 60] [--wait-timeout 600]
-just replay experiments/skeleton.toml \
+just replay experiments/publish-only.toml \
     --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00
 just scenarios   # regenerate scenarios/bank.toml from the labels
 ```
@@ -22,7 +22,9 @@ A replay runs on a **scenario**, a named window of the catalogue `scenarios/bank
 cuts no incident's detection window (`.claude/decisions/evaluation.md`, 2026-11-30;
 derivation and constants in `pipelines/src/scoring/scenarios.py`). Incident scenarios
 (`<day>-NN`) are for developing and for reading misses; day scenarios (`<day>-day`) give
-the reported numbers. `--scenario` and `--start/--end` exclude each other. The catalogue
+the reported numbers. `--scenario` and `--start/--end` exclude each other, and a run with
+a service under test is scored and requires `--scenario`: a window given by hand is for an
+experiment without one (`experiments/publish-only.toml`). The catalogue
 is never edited by hand: `just scenarios` writes it, and a test holds that it equals what
 the labels give.
 
@@ -89,7 +91,9 @@ A result is compared across experiments and aggregated over the replay runs of o
 2. **Start** (`replayer/replay.py`, `replayer/run_registry.py`). Register the schema, write
    the `experiment` row (once per id), open the MLflow run, write the `replay_run` row as
    `started`, and publish the start-of-replay message: the two ids, the experiment's name
-   and canonical configuration, the window.
+   and canonical configuration, and the window's start. Never its end: a scenario's end is
+   derived from the labels, so a service learns it from the end marker only. For the same
+   reason an experiment file holds no window and no scenario name.
 3. **Publish** (`replayer/publish.py`). Read the window from `bronze/Bank/` slice by slice
    (`SLICE_WIDTH` of available time each) and publish one message per row in the order of
    the stream: available time, then the signal (the order of `contract.SIGNALS`), then the
