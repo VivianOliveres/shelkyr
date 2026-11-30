@@ -22,7 +22,8 @@
 //!   fetching without an error (the reason for the decision above): restart the service.
 //!
 //! A thread, not an async task: decoding and tracking every message is CPU work, and the
-//! blocking poll keeps it off the runtime that serves the API.
+//! blocking poll keeps it off the runtime that serves the API. The thread also writes the
+//! detections, synchronously (`store.rs` says why).
 //!
 //! The wall clock is read here for poll timeouts and pauses (I/O timeouts) and for a run's
 //! throughput (a log of the service itself); the tracker, which holds the logic, never sees
@@ -41,9 +42,10 @@ use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
-use crate::config::{Config, advertised_problem};
+use crate::config::{Config, DATABASE_URL_VAR, advertised_problem};
 use crate::message::{DecodeError, Decoder, Payload, ReplayMessage};
-use crate::tracker::{IgnoreReason, Mismatch, Outcome, Started, Tracker};
+use crate::store::{DetectionStore, RunState};
+use crate::tracker::{Detection, IgnoreReason, Mismatch, Outcome, Started, Tracker};
 
 /// Python's copy: `TOPIC` in `pipelines/src/replayer/contract.py`; a test holds them equal.
 pub const TOPIC: &str = "shelkyr.replay";
@@ -285,19 +287,26 @@ fn wait_for_topic(
     }
 }
 
-/// Decodes each message, hands it to the tracker and logs what it did.
+/// Decodes each message, hands it to the tracker, writes what its detector decided and logs
+/// what it did.
 pub struct Reader {
     decoder: Arc<Decoder>,
     tracker: Arc<Mutex<Tracker>>,
+    store: Box<dyn DetectionStore>,
     /// Wall time of the current run's start message, for its throughput only.
     run_started: Option<Instant>,
 }
 
 impl Reader {
-    pub fn new(decoder: Arc<Decoder>, tracker: Arc<Mutex<Tracker>>) -> Self {
+    pub fn new(
+        decoder: Arc<Decoder>,
+        tracker: Arc<Mutex<Tracker>>,
+        store: Box<dyn DetectionStore>,
+    ) -> Self {
         Self {
             decoder,
             tracker,
+            store,
             run_started: None,
         }
     }
@@ -317,19 +326,16 @@ impl Reader {
         }
     }
 
-    /// `at` is (offset, schema id).
-    fn process(&mut self, message: &ReplayMessage, at: (i64, u32)) {
+    /// `at` is (offset, schema id). The tracker's lock is never held across a write: the
+    /// status stays readable while the thread waits for the database.
+    pub(crate) fn process(&mut self, message: &ReplayMessage, at: (i64, u32)) {
         log_message(message, at.0);
         let outcome = lock(&self.tracker).apply(at.0, message);
         match &outcome {
-            Outcome::Started(started) => {
-                self.run_started = Some(Instant::now());
-                log_start(started, &lock(&self.tracker), at);
-            }
-            Outcome::Counted { total, .. } if total % PROGRESS_EVERY == 0 => {
-                log_progress(&lock(&self.tracker));
-            }
-            Outcome::Counted { .. } => {}
+            Outcome::Started(started) => self.start(started, &message.replay_run_id, at),
+            Outcome::Counted {
+                total, detection, ..
+            } => self.counted(*total, detection.as_ref()),
             Outcome::Ended { mismatches } => {
                 let seconds = self.run_started.map(|start| start.elapsed().as_secs_f64());
                 log_end(mismatches, &lock(&self.tracker), seconds);
@@ -337,6 +343,84 @@ impl Reader {
             Outcome::Ignored(reason) => log_ignored(*reason, message, at.0, &self.tracker),
         }
     }
+
+    /// A row of the current run: what its detector decided is committed before the next
+    /// message is processed.
+    fn counted(&self, total: u64, detection: Option<&Detection>) {
+        if let Some(detection) = detection {
+            self.write(detection);
+        }
+        if total % PROGRESS_EVERY == 0 {
+            log_progress(&lock(&self.tracker));
+        }
+    }
+
+    /// A run starts, or is read again from its start: its earlier rows go first, unless it
+    /// is finished (`store.rs` says why).
+    fn start(&mut self, started: &Started, replay_run_id: &str, at: (i64, u32)) {
+        self.run_started = Some(Instant::now());
+        log_start(started, &lock(&self.tracker), at);
+        match self.store.open_run(replay_run_id) {
+            Ok(RunState::Open { deleted: 0 }) => {}
+            Ok(RunState::Open { deleted }) => {
+                info!(
+                    replay_run_id,
+                    deleted, "detections of an earlier reading of this run deleted"
+                );
+            }
+            Ok(RunState::Finished) => self.read_only(replay_run_id),
+            Ok(RunState::Unknown) => self.fail(replay_run_id, unknown_run(replay_run_id), None),
+            Err(error) => self.fail(
+                replay_run_id,
+                format!("the run could not be opened in the database: {error}"),
+                error.detail(),
+            ),
+        }
+    }
+
+    fn read_only(&self, replay_run_id: &str) {
+        info!(
+            replay_run_id,
+            "replay run finished in the database: read again without writing"
+        );
+        lock(&self.tracker).record_read_only(replay_run_id);
+    }
+
+    fn write(&self, detection: &Detection) {
+        match self.store.insert(detection) {
+            Ok(()) => {
+                lock(&self.tracker).record_committed(&detection.replay_run_id);
+                info!(
+                    replay_run_id = %detection.replay_run_id,
+                    sequence = detection.sequence,
+                    stage = detection.stage,
+                    detected_at = %rfc3339(detection.detected_at_ms),
+                    "detection written"
+                );
+            }
+            Err(error) => self.fail(
+                &detection.replay_run_id,
+                format!("detection {} was not written: {error}", detection.sequence),
+                error.detail(),
+            ),
+        }
+    }
+
+    /// `error` goes to the status, `detail` (the driver's message) to the log only.
+    fn fail(&self, replay_run_id: &str, error: String, detail: Option<String>) {
+        error!(replay_run_id, %error, detail, "the run is in error: it will not be reported done");
+        lock(&self.tracker).record_failure(replay_run_id, error);
+    }
+}
+
+/// The error of a run whose `replay_run` row the service's database does not hold. It names
+/// the variable, never its value.
+fn unknown_run(replay_run_id: &str) -> String {
+    format!(
+        "replay run {replay_run_id} is unknown to the service's database: the replayer writes \
+         its replay_run row before it publishes, so the service is not on the replayer's \
+         database (check {DATABASE_URL_VAR})"
+    )
 }
 
 /// One line per message, at debug level only: a day is about 14 million messages.
@@ -407,8 +491,12 @@ fn log_start(started: &Started, tracker: &Tracker, at: (i64, u32)) {
         experiment_name = %run.experiment_name,
         replay_run_id = %run.replay_run_id,
         window_start = %rfc3339(run.window_start_ms),
+        stage = run.detector.stage(),
         "replay run started"
     );
+    if let Some(error) = &run.error {
+        error!(replay_run_id = %run.replay_run_id, %error, "the run is in error: it will not be reported done");
+    }
 }
 
 fn log_progress(tracker: &Tracker) {
@@ -443,6 +531,8 @@ fn log_end(mismatches: &[Mismatch], tracker: &Tracker, seconds: Option<f64>) {
         log_service = run.counts.log_service,
         trace_span = run.counts.trace_span,
         counts_match = run.expected == Some(run.counts),
+        detections = run.detections,
+        error = run.error.as_deref(),
         decode_errors = tracker.decode_errors(),
         ignored = tracker.ignored(),
         latest_available_time = %rfc3339(run.latest_available_time_ms),
@@ -500,10 +590,56 @@ mod tests {
         )
     }
 
+    /// What the reader asked of the store.
+    #[derive(Debug, Default)]
+    struct Calls {
+        opened: Vec<String>,
+        /// Each detection, with whether the status showed its run done when it was written.
+        inserted: Vec<(Detection, bool)>,
+    }
+
+    /// A store in memory that can refuse, and that reads the status at each write.
+    struct FakeStore {
+        calls: Arc<Mutex<Calls>>,
+        tracker: Arc<Mutex<Tracker>>,
+        refuse_clear: bool,
+        refuse_insert: bool,
+        /// What `open_run` answers when it does not refuse.
+        state: RunState,
+    }
+
+    fn refused() -> crate::store::StoreError {
+        crate::store::StoreError::Database(sqlx::Error::PoolTimedOut)
+    }
+
+    fn refuse_if(refuse: bool) -> Result<(), crate::store::StoreError> {
+        (!refuse).then_some(()).ok_or_else(refused)
+    }
+
+    impl DetectionStore for FakeStore {
+        fn open_run(&self, replay_run_id: &str) -> Result<RunState, crate::store::StoreError> {
+            refuse_if(self.refuse_clear)?;
+            self.calls.lock().unwrap().opened.push(replay_run_id.into());
+            Ok(self.state)
+        }
+
+        fn insert(&self, detection: &Detection) -> Result<(), crate::store::StoreError> {
+            refuse_if(self.refuse_insert)?;
+            let done = self.tracker.lock().unwrap().status("v").done;
+            self.calls
+                .lock()
+                .unwrap()
+                .inserted
+                .push((detection.clone(), done));
+            Ok(())
+        }
+    }
+
     struct Harness {
         decoder: Arc<Decoder>,
         tracker: Arc<Mutex<Tracker>>,
         values: Vec<Vec<u8>>,
+        calls: Arc<Mutex<Calls>>,
     }
 
     impl Harness {
@@ -512,11 +648,31 @@ mod tests {
                 decoder: Arc::new(Decoder::new().unwrap()),
                 tracker: Arc::new(Mutex::new(Tracker::default())),
                 values: fixture_values(),
+                calls: Arc::default(),
             }
         }
 
         fn reader(&self) -> Reader {
-            Reader::new(Arc::clone(&self.decoder), Arc::clone(&self.tracker))
+            self.reader_refusing(false, false)
+        }
+
+        fn reader_refusing(&self, refuse_clear: bool, refuse_insert: bool) -> Reader {
+            self.reader_with(refuse_clear, refuse_insert, RunState::Open { deleted: 0 })
+        }
+
+        fn reader_with(&self, refuse_clear: bool, refuse_insert: bool, state: RunState) -> Reader {
+            let store = FakeStore {
+                calls: Arc::clone(&self.calls),
+                tracker: Arc::clone(&self.tracker),
+                refuse_clear,
+                refuse_insert,
+                state,
+            };
+            Reader::new(
+                Arc::clone(&self.decoder),
+                Arc::clone(&self.tracker),
+                Box::new(store),
+            )
         }
 
         /// Hands the fixture messages `kinds` to a reader, at offsets from 0.
@@ -1013,6 +1169,222 @@ mod tests {
     #[test]
     fn rfc3339_of_an_out_of_range_instant_shows_the_number() {
         assert_eq!(rfc3339(i64::MAX), format!("{} ms (out of range)", i64::MAX));
+    }
+
+    const RUN: &str = "run-fixed-rate";
+    /// 2021-03-04T02:00:00Z.
+    const WINDOW_START: i64 = 1_614_823_200_000;
+    const EVERY_MINUTE: &str =
+        r#"{"detector":{"algorithm":"fixed_rate","anchor":"epoch","period_s":60},"name":"x"}"#;
+
+    fn envelope(available_ms: i64, payload: Payload) -> ReplayMessage {
+        ReplayMessage {
+            experiment_id: "8704edb991a5ef24".into(),
+            replay_run_id: RUN.into(),
+            event_time_ms: available_ms,
+            available_time_ms: available_ms,
+            payload,
+        }
+    }
+
+    fn start_of(experiment_config: &str) -> ReplayMessage {
+        let start = crate::message::ReplayStart {
+            experiment_name: "x".into(),
+            experiment_config: experiment_config.into(),
+            window_start_ms: WINDOW_START,
+        };
+        envelope(WINDOW_START, Payload::Start(start))
+    }
+
+    fn metric_at(available_ms: i64) -> ReplayMessage {
+        let row = crate::message::MetricContainer {
+            timestamp: available_ms / 1000,
+            cmdb_id: "Tomcat01".into(),
+            kpi_name: "OSLinux-CPU_CPU_CPUCpuUtil".into(),
+            value: 37.5,
+        };
+        envelope(
+            available_ms,
+            Payload::Row(crate::message::Row::MetricContainer(row)),
+        )
+    }
+
+    fn end_after(metric_container: u64) -> ReplayMessage {
+        let counts = crate::message::SignalCounts {
+            metric_container,
+            ..Default::default()
+        };
+        envelope(
+            WINDOW_START + 300_000,
+            Payload::End(crate::message::ReplayEnd { counts }),
+        )
+    }
+
+    /// A fixed-rate run of one detection a minute: rows at 0:30, 1:00, 2:30 and 2:40, then
+    /// the end marker at 5:00.
+    fn fixed_rate_run(reader: &mut Reader) {
+        let messages = [
+            start_of(EVERY_MINUTE),
+            metric_at(WINDOW_START + 30_000),
+            metric_at(WINDOW_START + 60_000),
+            metric_at(WINDOW_START + 150_000),
+            metric_at(WINDOW_START + 160_000),
+            end_after(4),
+        ];
+        for (message, offset) in messages.iter().zip(0_i64..) {
+            reader.process(message, (offset, 7));
+        }
+    }
+
+    #[test]
+    fn detections_are_written_in_sequence_before_the_run_is_done() {
+        let harness = Harness::new();
+        let mut reader = harness.reader();
+        fixed_rate_run(&mut reader);
+        let calls = harness.calls.lock().unwrap();
+        let written: Vec<(i64, i64, bool)> = calls
+            .inserted
+            .iter()
+            .map(|(detection, done)| (detection.sequence, detection.detected_at_ms, *done))
+            .collect();
+        assert_eq!(
+            written,
+            [
+                (0, WINDOW_START + 60_000, false),
+                (1, WINDOW_START + 150_000, false)
+            ]
+        );
+        let status = harness.tracker.lock().unwrap().status("v");
+        assert!(status.done);
+        assert_eq!((status.detections, status.error), (2, None));
+    }
+
+    #[test]
+    fn start_of_a_run_opens_it_in_the_store() {
+        let harness = Harness::new();
+        let mut reader = harness.reader();
+        harness.feed(&mut reader, &[START]);
+        let opened = harness.calls.lock().unwrap().opened.clone();
+        assert_eq!(opened, [FIXTURE_RUN]);
+    }
+
+    #[test]
+    fn finished_run_read_again_writes_nothing_and_logs_why() {
+        let harness = Harness::new();
+        let mut reader = harness.reader_with(false, false, RunState::Finished);
+        let logs = captured(Level::INFO, || fixed_rate_run(&mut reader));
+        assert!(harness.calls.lock().unwrap().inserted.is_empty());
+        let status = harness.tracker.lock().unwrap().status("v");
+        assert!(status.done);
+        assert_eq!(status.error, None);
+        let why = "replay run finished in the database: read again without writing";
+        assert_eq!(lines(&logs, why).len(), 1);
+    }
+
+    #[test]
+    fn unknown_run_is_an_error_naming_it_and_the_variable() {
+        let harness = Harness::new();
+        let mut reader = harness.reader_with(false, false, RunState::Unknown);
+        fixed_rate_run(&mut reader);
+        assert!(harness.calls.lock().unwrap().inserted.is_empty());
+        let status = harness.tracker.lock().unwrap().status("v");
+        let error = status.error.unwrap();
+        let expected = format!("replay run {RUN} is unknown to the service's database");
+        assert!(error.starts_with(&expected), "{error}");
+        assert!(error.contains("check SHELKYR_DATABASE_URL"), "{error}");
+        assert!(!status.done);
+    }
+
+    #[test]
+    fn refused_write_logs_the_driver_s_detail_apart_from_the_status() {
+        let harness = Harness::new();
+        let mut reader = harness.reader_refusing(false, true);
+        let logs = captured(Level::INFO, || fixed_rate_run(&mut reader));
+        let line = lines(&logs, "the run is in error: it will not be reported done")[0];
+        assert_eq!(
+            line["detail"],
+            "pool timed out while waiting for an open connection"
+        );
+        let status = harness.tracker.lock().unwrap().status("v");
+        assert_eq!(
+            status.error.as_deref(),
+            Some("detection 0 was not written: no database connection was free in time")
+        );
+    }
+
+    #[test]
+    fn skeleton_run_writes_nothing() {
+        let harness = Harness::new();
+        let mut reader = harness.reader();
+        harness.feed(&mut reader, &[START, 1, 2, 3, TRACE_SPAN, END]);
+        assert!(harness.calls.lock().unwrap().inserted.is_empty());
+        let status = harness.tracker.lock().unwrap().status("v");
+        assert!(status.done);
+        assert_eq!(status.detections, 0);
+    }
+
+    #[test]
+    fn refused_write_puts_the_run_in_error_and_logs_it() {
+        let harness = Harness::new();
+        let mut reader = harness.reader_refusing(false, true);
+        let logs = captured(Level::INFO, || fixed_rate_run(&mut reader));
+        let status = harness.tracker.lock().unwrap().status("v");
+        let error = status.error.unwrap();
+        assert!(
+            error.starts_with("detection 0 was not written: "),
+            "{error}"
+        );
+        assert!(!status.done);
+        assert_eq!(status.detections, 0);
+        let lines = lines(&logs, "the run is in error: it will not be reported done");
+        assert_eq!(lines.len(), 1, "the detector stops after the first failure");
+        assert_eq!(lines[0]["level"], "ERROR");
+    }
+
+    #[test]
+    fn refused_clear_puts_the_run_in_error_and_writes_nothing() {
+        let harness = Harness::new();
+        let mut reader = harness.reader_refusing(true, false);
+        fixed_rate_run(&mut reader);
+        let status = harness.tracker.lock().unwrap().status("v");
+        let error = status.error.unwrap();
+        assert!(
+            error.starts_with("the run could not be opened in the database: "),
+            "{error}"
+        );
+        assert!(harness.calls.lock().unwrap().inserted.is_empty());
+        assert!(!status.done);
+    }
+
+    #[test]
+    fn each_detection_written_is_logged() {
+        let harness = Harness::new();
+        let mut reader = harness.reader();
+        let logs = captured(Level::INFO, || fixed_rate_run(&mut reader));
+        let written = lines(&logs, "detection written");
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[1]["sequence"], 1);
+        assert_eq!(written[1]["detected_at"], "2021-03-04T02:02:30.000Z");
+        assert_eq!(written[1]["stage"], "fixed_rate");
+        let end = lines(&logs, "replay run done");
+        assert_eq!(end[0]["detections"], 2);
+    }
+
+    #[test]
+    fn configuration_error_is_logged_at_the_start() {
+        let harness = Harness::new();
+        let mut reader = harness.reader();
+        let logs = captured(Level::INFO, || {
+            reader.process(&start_of(r#"{"detector":{"algorithm":"nope"}}"#), (0, 7));
+        });
+        let errors = lines(&logs, "the run is in error: it will not be reported done");
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown variant `nope`")
+        );
     }
 
     #[test]

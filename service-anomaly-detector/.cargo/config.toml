@@ -1,0 +1,14 @@
+# The shell of this machine exports another project's DATABASE_URL, and sqlx reads that
+# unprefixed name twice: its query macros at compile time, `#[sqlx::test]` at test time. Both
+# are forced here, so no build or test of this crate can reach a database that is not
+# Shelkyr's ("Isolation by design", .claude/rules/core/agent-conduct.md). It applies to cargo
+# run from this directory, which every recipe and script does.
+#
+# - SQLX_OFFLINE: the macros check the queries against the committed .sqlx/ and connect to
+#   nothing. `just test-rust` checks .sqlx/ against the stack's schema with
+#   `cargo sqlx prepare --check`, lifting the force for that one command.
+# - DATABASE_URL: the test cluster of .claude/rules/lang/rust.md ("Database tests"), where
+#   `#[sqlx::test]` creates its ephemeral databases. Its password is that throwaway cluster's.
+[env]
+SQLX_OFFLINE = { value = "true", force = true }
+DATABASE_URL = { value = "postgres://postgres:test@127.0.0.1:25433/postgres", force = true }

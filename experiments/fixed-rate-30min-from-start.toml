@@ -1,0 +1,20 @@
+# DELIBERATELY EXPLOITS A KNOWN LEAK: not a baseline to report as one.
+#
+# The fixed rate, every 30 minutes counted from the replay's first message (anchor "start":
+# ticks at window start + k * 30 min, k >= 1). An incident scenario starts one lead
+# (`SCENARIO_LEAD` in pipelines/src/scoring/scenarios.py, 30 minutes when this was written)
+# before its first incident, so where the lead is whole its first tick lands on that
+# incident's t0 and is matched for free. The start of a scenario cannot be hidden from a service: it is
+# the time of the first message (.claude/decisions/evaluation.md, 2026-11-30, the entry on
+# the start-of-replay message, "Open"). This experiment measures how much that leak is
+# worth on incident scenarios; the reported numbers come from day scenarios, where it is
+# worth nothing.
+#
+# An experiment is this file: its name is the file name and its id a hash of its content
+# (pipelines/src/replayer/experiment.py). A changed value is a new experiment; add a new
+# file rather than editing one that has replay runs.
+
+[detector]
+algorithm = "fixed_rate"
+period_s = 1800
+anchor = "start"

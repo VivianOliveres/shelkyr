@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO detection (replay_run_id, sequence, experiment_id, stage, detected_at, component, score, evidence) SELECT $1::text, $2::bigint, $3::text, $4::text, $5::timestamptz, $6::text, $7::float8, $8::jsonb WHERE EXISTS (SELECT 1 FROM replay_run WHERE replay_run_id = $1 AND finished_at IS NULL FOR SHARE)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Float8",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a0d8217e29f42c281726b42505a128755b425d4056543eb0d409c6c498aa66f2"
+}

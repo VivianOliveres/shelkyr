@@ -1,0 +1,13 @@
+# The fixed-rate baseline of rca-evaluation, rule 11, at one detection an hour: fewer false
+# positives than every 15 minutes, and more incidents missed. The ticks are the multiples of
+# an hour on the UTC epoch (anchor "epoch"), whatever the replay's start
+# (service-anomaly-detector/src/detector.rs).
+#
+# An experiment is this file: its name is the file name and its id a hash of its content
+# (pipelines/src/replayer/experiment.py). A changed value is a new experiment; add a new
+# file rather than editing one that has replay runs.
+
+[detector]
+algorithm = "fixed_rate"
+period_s = 3600
+anchor = "epoch"

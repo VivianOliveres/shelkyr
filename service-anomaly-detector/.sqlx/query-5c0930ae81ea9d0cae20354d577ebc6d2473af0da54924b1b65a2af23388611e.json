@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO experiment (experiment_id, name, config) VALUES ($1, 'x', '{}') ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5c0930ae81ea9d0cae20354d577ebc6d2473af0da54924b1b65a2af23388611e"
+}

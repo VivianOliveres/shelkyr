@@ -5,6 +5,7 @@
 //! no secret. A route that changes state, or a bind beyond loopback, needs authentication
 //! first (`.claude/rules/core/security.md`).
 
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::extract::{DefaultBodyLimit, State};
@@ -26,12 +27,15 @@ const BODY_LIMIT_BYTES: usize = 1024;
 
 /// Does the broker answer? Blocking: called on the blocking pool.
 pub type BrokerProbe = Arc<dyn Fn() -> bool + Send + Sync>;
+/// Does the database answer? Bounded in time by the probe itself (`store::answers`).
+pub type DatabaseProbe = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct AppState {
     pub tracker: Arc<Mutex<Tracker>>,
     pub build_version: &'static str,
     pub broker_probe: BrokerProbe,
+    pub database_probe: DatabaseProbe,
     /// The consumer thread: once it has ended, nothing more is read.
     pub consumer: Liveness,
 }
@@ -59,24 +63,33 @@ async fn health() -> Response {
     Json(json!({"status": "ok"})).into_response()
 }
 
-/// The consumer task is running and the broker answers a metadata request. A replay asks
-/// this before its reset: a service whose consumer has ended would never report it done.
+/// The consumer task is running, the broker answers a metadata request and the database a
+/// ping. A replay asks this before its reset: a service whose consumer has ended would never
+/// report it done, and one without its database could not write its detections.
 async fn ready(State(state): State<AppState>) -> Response {
     if !state.consumer.is_running() {
-        return unavailable("stopped", "not checked");
+        return unavailable("stopped", "not checked", "not checked");
     }
     let probe = state.broker_probe.clone();
-    let answers = tokio::task::spawn_blocking(move || probe()).await;
-    match answers {
-        Ok(true) => {
-            Json(json!({"status": "ready", "consumer": "running", "broker": "ok"})).into_response()
-        }
-        Ok(false) => unavailable("running", "unreachable"),
+    let (broker, database) = tokio::join!(
+        tokio::task::spawn_blocking(move || probe()),
+        (state.database_probe)()
+    );
+    let broker = match broker {
+        Ok(true) => "ok",
+        Ok(false) => "unreachable",
         Err(error) => {
             tracing::error!(%error, "the broker probe did not complete");
-            unavailable("running", "unknown")
+            "unknown"
         }
+    };
+    let database = if database { "ok" } else { "unreachable" };
+    if (broker, database) == ("ok", "ok") {
+        let body =
+            json!({"status": "ready", "consumer": "running", "broker": "ok", "database": "ok"});
+        return Json(body).into_response();
     }
+    unavailable("running", broker, database)
 }
 
 /// `serving` until it ends, or `grace` after `stopped` turns true, whichever comes first;
@@ -98,8 +111,10 @@ pub async fn bounded<F: Future>(
     }
 }
 
-fn unavailable(consumer: &str, broker: &str) -> Response {
-    let body = Json(json!({"status": "not ready", "consumer": consumer, "broker": broker}));
+fn unavailable(consumer: &str, broker: &str, database: &str) -> Response {
+    let body = Json(json!({
+        "status": "not ready", "consumer": consumer, "broker": broker, "database": database
+    }));
     (StatusCode::SERVICE_UNAVAILABLE, body).into_response()
 }
 
@@ -117,8 +132,13 @@ mod tests {
             tracker: Arc::new(Mutex::new(Tracker::default())),
             build_version: "0.1.0+test",
             broker_probe: Arc::new(move || broker_answers),
+            database_probe: database_answering(true),
             consumer,
         }
+    }
+
+    fn database_answering(answers: bool) -> DatabaseProbe {
+        Arc::new(move || Box::pin(std::future::ready(answers)))
     }
 
     /// A consumer thread that runs until the test ends.
@@ -204,6 +224,91 @@ mod tests {
         let (code, body) = call(state_with(true, liveness), Method::GET, "/ready").await;
         assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["consumer"], "stopped");
+    }
+
+    #[tokio::test]
+    async fn ready_follows_the_database() {
+        let (code, body) = call(state(true), Method::GET, "/ready").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({"status": "ready", "consumer": "running", "broker": "ok", "database": "ok"})
+        );
+        let mut without_database = state(true);
+        without_database.database_probe = database_answering(false);
+        let (code, body) = call(without_database, Method::GET, "/ready").await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body,
+            json!({
+                "status": "not ready", "consumer": "running", "broker": "ok",
+                "database": "unreachable"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn ready_reports_the_broker_and_the_database_both_down() {
+        let mut state = state(false);
+        state.database_probe = database_answering(false);
+        let (code, body) = call(state, Method::GET, "/ready").await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            (&body["broker"], &body["database"]),
+            (&json!("unreachable"), &json!("unreachable"))
+        );
+    }
+
+    #[tokio::test]
+    async fn ready_checks_nothing_once_the_consumer_has_ended() {
+        let liveness = Liveness::default();
+        drop(liveness.start());
+        let (_, body) = call(state_with(true, liveness), Method::GET, "/ready").await;
+        assert_eq!(body["database"], "not checked");
+        assert_eq!(body["broker"], "not checked");
+    }
+
+    const RUN: &str = "4f9c2a7e1b3d4c5e8f6a7b8c9d0e1f2a";
+
+    /// The tracker of `state` after the start of a fixed-rate run and one committed detection.
+    fn fixed_rate_run_with_one_detection(state: &AppState) {
+        let start = ReplayMessage {
+            experiment_id: "8704edb991a5ef24".into(),
+            replay_run_id: RUN.into(),
+            event_time_ms: 1_614_823_200_000,
+            available_time_ms: 1_614_823_200_000,
+            payload: Payload::Start(ReplayStart {
+                experiment_name: "fixed-rate".into(),
+                experiment_config:
+                    r#"{"detector":{"algorithm":"fixed_rate","anchor":"epoch","period_s":60}}"#
+                        .into(),
+                window_start_ms: 1_614_823_200_000,
+            }),
+        };
+        let mut tracker = state.tracker.lock().unwrap();
+        tracker.apply(0, &start);
+        tracker.record_committed(RUN);
+    }
+
+    #[tokio::test]
+    async fn status_reports_the_detections_and_the_error_of_the_run() {
+        let state = state(true);
+        fixed_rate_run_with_one_detection(&state);
+        let (code, body) = call(state.clone(), Method::GET, "/status").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(
+            (&body["detections"], &body["error"]),
+            (&json!(1), &json!(null))
+        );
+        let failure = "detection 1 was not written: refused";
+        let recorded = state
+            .tracker
+            .lock()
+            .map(|mut tracker| tracker.record_failure(RUN, failure.into()));
+        recorded.unwrap();
+        let (_, body) = call(state, Method::GET, "/status").await;
+        assert_eq!(body["error"], failure);
+        assert_eq!(body["done"], false);
     }
 
     #[tokio::test]

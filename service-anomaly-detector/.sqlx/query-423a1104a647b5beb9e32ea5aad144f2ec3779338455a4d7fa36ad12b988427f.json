@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO replay_run (replay_run_id, experiment_id, window_start, window_end) VALUES ($1, $2, '2021-03-04T02:00:00Z', '2021-03-04T02:05:00Z')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "423a1104a647b5beb9e32ea5aad144f2ec3779338455a4d7fa36ad12b988427f"
+}

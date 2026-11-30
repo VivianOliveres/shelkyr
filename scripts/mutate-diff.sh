@@ -59,6 +59,24 @@ copy_repository() {
     xargs -0 -r cp -a --parents -t "$into"
 }
 
+# One `cargo test` at a time on this host: every Rust crate's database tests share the test
+# Postgres cluster, where sqlx names each test database after the test, so two runs at once
+# drop each other's databases (and a mutant looks killed by mistake). Waits, saying so. The
+# lock is released when the script exits; cargo is run with the descriptor closed, so no
+# process it leaves behind keeps it. Its twin is in the other script that runs cargo tests
+# (scripts/cargo-each.sh, scripts/mutate-diff.sh); tests/contract.rs of service-anomaly-detector
+# holds the two equal.
+take_rust_test_lock() {
+  local dir=${SHELKYR_PIPELINE_LOCK_DIR:-$HOME/.local/state/shelkyr/locks}
+  command -v flock >/dev/null || { echo "flock is missing (util-linux)" >&2; return 1; }
+  mkdir -p "$dir" || return 1
+  exec {rust_test_lock_fd}>"$dir/rust-test-database.lock" || return 1
+  if ! flock -n "$rust_test_lock_fd"; then
+    echo "waiting for $dir/rust-test-database.lock: another cargo test or mutation run holds it" >&2
+    flock "$rust_test_lock_fd" || return 1
+  fi
+}
+
 # A heading and the lines of a cargo-mutants list file, when it has any.
 list() { [[ -s "$2" ]] || return 0; echo "$1"; sed 's/^/  /' "$2"; }
 
@@ -79,6 +97,7 @@ else
   trap 'rm -rf "$scratch"' EXIT
   workspaces=$(while IFS= read -r file; do workspace_of "$file"; done <<<"$rust_files" | sort -u)
   copy_repository "$scratch/tree" || status=2
+  take_rust_test_lock || exit 2
   while IFS= read -r workspace; do
     [[ -n "$workspace" ]] || continue
     echo "mutate-diff (rust): $workspace"
@@ -86,7 +105,7 @@ else
     # mutants.out goes outside the workspace so the working tree stays as it was.
     rm -rf "$scratch/out"
     copied="$scratch/tree/${workspace#"$root"}"
-    (cd "$copied" && cargo mutants --in-place --in-diff "$scratch/changes.diff" --output "$scratch/out")
+    (cd "$copied" && cargo mutants --in-place --in-diff "$scratch/changes.diff" --output "$scratch/out" {rust_test_lock_fd}>&-)
     # Exit codes, from the cargo-mutants documentation: 0 all caught, 2 mutants missed,
     # 3 timeouts, 1 usage, 4 baseline tests failing, 5 and 6 unusable diff, 70 internal.
     case $? in

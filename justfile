@@ -56,9 +56,16 @@ lint:
     cd pipelines && uv run python src/devtools/secret_hygiene_lint.py
     cd pipelines && uv run python src/devtools/dataset_io_lint.py
 
-# Tests of every Rust crate (a database-backed suite needs the bootstrapped test database)
+# Tests of every Rust crate (a database-backed suite needs the bootstrapped test database), then the committed sqlx query cache checked against the stack's schema (needs `just up`)
 test-rust:
     {{rust_manifests}} | xargs -r scripts/cargo-each.sh "test"
+    @# The crate's .cargo/config.toml forces sqlx offline and onto the test cluster; the check
+    @# lifts both for this one command and gives it the stack's URL on the command, never exported.
+    cd service-anomaly-detector && DATABASE_URL="$SHELKYR_DATABASE_URL" cargo sqlx prepare --check -- --all-targets --config env.SQLX_OFFLINE.force=false --config env.DATABASE_URL.force=false
+
+# Regenerate service-anomaly-detector/.sqlx after a query or a migration changes (needs `just up`, migrations applied); commit the result
+sqlx-prepare:
+    cd service-anomaly-detector && DATABASE_URL="$SHELKYR_DATABASE_URL" cargo sqlx prepare -- --all-targets --config env.SQLX_OFFLINE.force=false --config env.DATABASE_URL.force=false
 
 # fmt and clippy (warnings denied) on every Rust crate
 lint-rust:

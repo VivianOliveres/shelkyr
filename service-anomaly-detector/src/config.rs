@@ -1,20 +1,21 @@
 //! The configuration, read once from `SHELKYR_*` variables, and the refusal of any endpoint
-//! that is not Shelkyr's own: a loopback host with a port in Shelkyr's range ("Isolation by
-//! design", `.claude/rules/core/agent-conduct.md`). The replayer applies the same rule
-//! (`pipelines/src/replayer/isolation.py`); a test holds the two copies of the range and of
-//! the loopback names equal.
+//! that is not Shelkyr's own: a loopback host with a port in Shelkyr's range (the rule and
+//! its one definition are in `isolation.rs`).
 
 use std::env::VarError;
-use std::ops::RangeInclusive;
+use std::str::FromStr;
 
-/// Shelkyr's ports. Python's copy: `SHELKYR_PORTS` in `pipelines/src/replayer/isolation.py`.
-pub const SHELKYR_PORTS: RangeInclusive<u16> = 20000..=29999;
-/// Python's copy: `LOOPBACK_HOSTS` in `pipelines/src/replayer/isolation.py`.
-pub const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
+use secrecy::{ExposeSecret, SecretString};
+use sqlx::postgres::PgConnectOptions;
+
+pub use crate::isolation::{LOOPBACK_HOSTS, SHELKYR_PORTS, host_port_problem};
 
 pub const BOOTSTRAP_SERVERS_VAR: &str = "SHELKYR_KAFKA_BOOTSTRAP_SERVERS";
 pub const LISTEN_PORT_VAR: &str = "SHELKYR_ANOMALY_DETECTOR_PORT";
 pub const LOG_FILTER_VAR: &str = "SHELKYR_ANOMALY_DETECTOR_LOG";
+/// The stack's Postgres, as the replayer and `just migrate` read it. Holds a password: a
+/// message names this variable, never its value.
+pub const DATABASE_URL_VAR: &str = "SHELKYR_DATABASE_URL";
 /// Used when the variable is unset; `infra-local/.env.example` holds the same value, and a
 /// test holds the two equal.
 pub const DEFAULT_LISTEN_PORT: u16 = 28090;
@@ -88,19 +89,6 @@ fn parse_port(value: &str) -> Option<u16> {
         .filter(|port| SHELKYR_PORTS.contains(port))
 }
 
-/// None when `host:port` is Shelkyr's, else what is wrong with it.
-pub fn host_port_problem(host: &str, port: i64) -> Option<String> {
-    let ours = LOOPBACK_HOSTS.contains(&host)
-        && u16::try_from(port).is_ok_and(|port| SHELKYR_PORTS.contains(&port));
-    (!ours).then(|| {
-        format!(
-            "{host}:{port} is not a loopback host with a port in {}-{}",
-            SHELKYR_PORTS.start(),
-            SHELKYR_PORTS.end()
-        )
-    })
-}
-
 fn server_problem(server: &str) -> Option<String> {
     let Some((host, port)) = split_host_port(server) else {
         return Some(format!("'{server}' is not host:port"));
@@ -141,6 +129,68 @@ pub fn advertised_problem(brokers: &[(String, i64)]) -> Option<String> {
         .filter_map(|(host, port)| host_port_problem(host, *port))
         .collect();
     (!problems.is_empty()).then(|| problems.join("; "))
+}
+
+/// The database the service writes its detections to. Its URL holds a password: `Debug`
+/// shows it redacted, and no error carries any part of it.
+#[derive(Clone, Debug)]
+pub struct DatabaseConfig {
+    url: SecretString,
+}
+
+/// The database variable stops the start. The messages name the variable, never a value.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DatabaseConfigError {
+    #[error("{DATABASE_URL_VAR} is not set: expected it in infra-local/.env (names: .env.example)")]
+    Missing,
+    #[error("{DATABASE_URL_VAR} is not valid Unicode")]
+    NotUnicode,
+    #[error(
+        "{DATABASE_URL_VAR} does not parse: expected postgresql://user:password@host:port/database"
+    )]
+    Unparsable,
+    #[error(
+        "{DATABASE_URL_VAR}: its host and port, as the client resolves them (PGHOST and PGPORT \
+         included), are not a loopback host with a port in {}-{}. Refusing an endpoint that is \
+         not Shelkyr's",
+        SHELKYR_PORTS.start(),
+        SHELKYR_PORTS.end()
+    )]
+    Foreign,
+}
+
+impl DatabaseConfig {
+    pub fn from_env() -> Result<Self, DatabaseConfigError> {
+        Self::from_lookup(|name| std::env::var(name))
+    }
+
+    /// `lookup` is `std::env::var` in the service, a map in the tests.
+    pub fn from_lookup(
+        lookup: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<Self, DatabaseConfigError> {
+        let url = match lookup(DATABASE_URL_VAR) {
+            Ok(url) => SecretString::from(url),
+            Err(VarError::NotPresent) => return Err(DatabaseConfigError::Missing),
+            Err(VarError::NotUnicode(_)) => return Err(DatabaseConfigError::NotUnicode),
+        };
+        let config = Self { url };
+        let options = config.connect_options()?;
+        let ours = options.get_socket().is_none()
+            && host_port_problem(options.get_host(), i64::from(options.get_port())).is_none();
+        if ours {
+            Ok(config)
+        } else {
+            Err(DatabaseConfigError::Foreign)
+        }
+    }
+
+    /// The client's options. sqlx fills what the URL leaves out from libpq's `PG*` variables,
+    /// so the host and port are checked on this result, not on the URL.
+    pub fn connect_options(&self) -> Result<PgConnectOptions, DatabaseConfigError> {
+        // The parser's error is dropped: it may quote a part of the URL.
+        PgConnectOptions::from_str(self.url.expose_secret())
+            .map_err(|_| DatabaseConfigError::Unparsable)
+    }
 }
 
 #[cfg(test)]
@@ -297,5 +347,90 @@ mod tests {
         );
         assert!(advertised_problem(&[]).unwrap().contains("no broker"));
         assert!(advertised_problem(&[("localhost".into(), -1)]).is_some());
+    }
+
+    /// A synthetic password, to look for in every output.
+    const PASSWORD: &str = "s3cr3t-synthetic";
+
+    fn database_of(url: Option<&str>) -> Result<DatabaseConfig, DatabaseConfigError> {
+        DatabaseConfig::from_lookup(|name| {
+            assert_eq!(name, DATABASE_URL_VAR, "only the prefixed variable is read");
+            url.map(str::to_owned).ok_or(VarError::NotPresent)
+        })
+    }
+
+    fn url_at(host_port: &str) -> String {
+        format!("postgresql://shelkyr_admin:{PASSWORD}@{host_port}/shelkyr?sslmode=disable")
+    }
+
+    #[test]
+    fn database_url_of_shelkyr_s_postgres_is_accepted() {
+        let config = database_of(Some(&url_at("127.0.0.1:25432"))).unwrap();
+        let options = config.connect_options().unwrap();
+        assert_eq!(
+            (options.get_host(), options.get_port()),
+            ("127.0.0.1", 25432)
+        );
+        assert_eq!(options.get_database(), Some("shelkyr"));
+    }
+
+    #[test]
+    fn missing_database_url_names_the_variable() {
+        let error = database_of(None).unwrap_err();
+        assert_eq!(error, DatabaseConfigError::Missing);
+        assert!(error.to_string().contains(DATABASE_URL_VAR), "{error}");
+    }
+
+    #[test]
+    fn database_url_that_is_not_unicode_names_the_variable() {
+        let error = DatabaseConfig::from_lookup(|_| Err(VarError::NotUnicode("\u{fffd}".into())));
+        assert_eq!(error.unwrap_err(), DatabaseConfigError::NotUnicode);
+    }
+
+    #[test]
+    fn foreign_database_is_refused_without_showing_the_url() {
+        for host_port in [
+            "127.0.0.1:5432",
+            "10.0.0.5:25432",
+            "db.example.com:25432",
+            "127.0.0.1:30000",
+            "127.0.0.1:19999",
+        ] {
+            let error = database_of(Some(&url_at(host_port))).unwrap_err();
+            assert_eq!(error, DatabaseConfigError::Foreign, "{host_port}");
+            let message = error.to_string();
+            assert!(message.contains(DATABASE_URL_VAR), "{message}");
+            assert!(
+                !message.contains(PASSWORD) && !message.contains(host_port),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn database_through_a_unix_socket_is_refused() {
+        let url = format!(
+            "postgresql://shelkyr_admin:{PASSWORD}@%2Fvar%2Frun%2Fpostgresql:25432/shelkyr"
+        );
+        assert_eq!(
+            database_of(Some(&url)).unwrap_err(),
+            DatabaseConfigError::Foreign
+        );
+    }
+
+    #[test]
+    fn unparsable_database_url_is_refused_without_showing_it() {
+        let url = format!("not a url {PASSWORD}");
+        let error = database_of(Some(&url)).unwrap_err();
+        assert_eq!(error, DatabaseConfigError::Unparsable);
+        assert!(!error.to_string().contains(PASSWORD));
+    }
+
+    #[test]
+    fn database_config_debug_does_not_show_the_password() {
+        let config = database_of(Some(&url_at("127.0.0.1:25432"))).unwrap();
+        let shown = format!("{config:?}");
+        assert!(!shown.contains(PASSWORD), "{shown}");
+        assert!(shown.contains("REDACTED"), "{shown}");
     }
 }

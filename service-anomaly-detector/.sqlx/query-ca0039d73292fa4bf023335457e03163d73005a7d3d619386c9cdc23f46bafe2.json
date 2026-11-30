@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE replay_run SET status = 'failed', finished_at = now() WHERE replay_run_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ca0039d73292fa4bf023335457e03163d73005a7d3d619386c9cdc23f46bafe2"
+}

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE replay_run SET status = $2, finished_at = now() WHERE replay_run_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f52ae9bd75231453851940432c10a3f6f91959c172a59797644e33cd1043e571"
+}

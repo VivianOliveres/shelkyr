@@ -1,8 +1,9 @@
 //! The replay protocol (the `replay` skill): which run is current, what it has received,
-//! whether it is done.
+//! whether it is done, and what its detector decided.
 //!
-//! The tracker is a pure function of the messages it is given, in their order: no clock, no
-//! I/O. The service's clock is the latest `available_time` of the current run.
+//! The tracker is a pure function of the messages it is given, in their order, and of the
+//! outcome of the writes it is told about: no clock, no I/O. The service's clock is the latest
+//! `available_time` of the current run; the run's detector sees it after each telemetry row.
 //!
 //! The topic holds one replay run at a time: the replayer's reset deletes its records, and a
 //! run's start message is the first one after it (`pipelines/src/replayer/broker.py`). Only
@@ -10,12 +11,34 @@
 //! is ignored and counted: one of another run (its start message did not decode, or it was
 //! read before any start) and one of the current run after its end marker. Neither happens in
 //! a correct replay, so the replayer's wait step fails a run whose `ignored` is not 0.
+//!
+//! A run is in error when its experiment configures no detector this service knows, or when
+//! a write of its detections failed. Its detector then stops, and it is never reported done:
+//! its rows are not all committed, or it detected nothing because it could not.
 
 use serde::Serialize;
+use serde_json::Value as Json;
 
+use crate::detector::{Detector, parse_config};
 use crate::message::{
     Payload, ReplayEnd, ReplayMessage, ReplayStart, SCHEMA_SHA256, Signal, SignalCounts,
 };
+
+/// One row of the `detection` table (`infra-local/migrations/000003_detection.up.sql`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Detection {
+    pub replay_run_id: String,
+    pub experiment_id: String,
+    /// Order of emission within the run, from 0.
+    pub sequence: i64,
+    pub stage: &'static str,
+    /// The replay clock when the detector decided: epoch ms UTC.
+    pub detected_at_ms: i64,
+    /// None for a system-level detection.
+    pub component: Option<String>,
+    pub score: Option<f64>,
+    pub evidence: Json,
+}
 
 /// The current replay run: the last start message processed.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,10 +53,25 @@ pub struct Run {
     pub latest_available_time_ms: i64,
     /// The counts of the end marker, once it has been processed.
     pub expected: Option<SignalCounts>,
+    pub detector: Detector,
+    /// The sequence of the next detection.
+    next_sequence: i64,
+    /// Detections the store reported committed.
+    pub detections: u64,
+    /// The first error of the run: a configuration refused or a write failed.
+    pub error: Option<String>,
+    /// Finished in the database before this reading: followed, never written.
+    pub read_only: bool,
 }
 
 impl Run {
     fn new(offset: i64, message: &ReplayMessage, start: &ReplayStart) -> Self {
+        let config = parse_config(&start.experiment_config);
+        let error = config
+            .as_ref()
+            .err()
+            .map(|error| format!("configuration: {error}"));
+        let config = config.ok().flatten();
         Self {
             experiment_id: message.experiment_id.clone(),
             experiment_name: start.experiment_name.clone(),
@@ -43,9 +81,15 @@ impl Run {
             counts: SignalCounts::default(),
             latest_available_time_ms: message.available_time_ms,
             expected: None,
+            detector: Detector::new(config.as_ref(), start.window_start_ms),
+            next_sequence: 0,
+            detections: 0,
+            error,
+            read_only: false,
         }
     }
 
+    /// The end marker and every message before it are processed.
     pub fn done(&self) -> bool {
         self.expected.is_some()
     }
@@ -54,6 +98,27 @@ impl Run {
         // The stream never goes back in available time; the clock does not either.
         self.latest_available_time_ms =
             self.latest_available_time_ms.max(message.available_time_ms);
+    }
+
+    /// The detector's decision at the current clock; nothing once the run is in error, nor
+    /// for a run read without writing.
+    fn detect(&mut self) -> Option<Detection> {
+        if self.error.is_some() || self.read_only {
+            return None;
+        }
+        let fired = self.detector.observe(self.latest_available_time_ms)?;
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        Some(Detection {
+            replay_run_id: self.replay_run_id.clone(),
+            experiment_id: self.experiment_id.clone(),
+            sequence,
+            stage: self.detector.stage(),
+            detected_at_ms: fired.detected_at_ms,
+            component: None,
+            score: None,
+            evidence: fired.evidence,
+        })
     }
 }
 
@@ -91,6 +156,8 @@ pub enum Outcome {
         signal: Signal,
         /// Rows of the current run so far, every signal.
         total: u64,
+        /// To write before the next message is processed.
+        detection: Option<Detection>,
     },
     Ended {
         mismatches: Vec<Mismatch>,
@@ -117,12 +184,41 @@ impl Tracker {
                 Outcome::Counted {
                     signal: row.signal(),
                     total: run.counts.total(),
+                    detection: run.detect(),
                 }
             }),
             Payload::End(end) => self.on_current_run(message, |run| Outcome::Ended {
                 mismatches: close(run, end),
             }),
         }
+    }
+
+    /// A detection of run `replay_run_id` is committed.
+    pub fn record_committed(&mut self, replay_run_id: &str) {
+        if let Some(run) = self.current_mut(replay_run_id) {
+            run.detections += 1;
+        }
+    }
+
+    /// Run `replay_run_id` was finished in the database before this reading:
+    /// its rows stay as they are, and its detector writes nothing.
+    pub fn record_read_only(&mut self, replay_run_id: &str) {
+        if let Some(run) = self.current_mut(replay_run_id) {
+            run.read_only = true;
+        }
+    }
+
+    /// A write for run `replay_run_id` failed: the run is in error. The first error is kept.
+    pub fn record_failure(&mut self, replay_run_id: &str, error: String) {
+        if let Some(run) = self.current_mut(replay_run_id) {
+            run.error.get_or_insert(error);
+        }
+    }
+
+    fn current_mut(&mut self, replay_run_id: &str) -> Option<&mut Run> {
+        self.run
+            .as_mut()
+            .filter(|run| run.replay_run_id == replay_run_id)
     }
 
     /// An undecodable message. Returns the count since the current run started.
@@ -149,7 +245,7 @@ impl Tracker {
             build_version,
             experiment_id: run.map(|run| run.experiment_id.clone()),
             replay_run_id: run.map(|run| run.replay_run_id.clone()),
-            done: run.is_some_and(Run::done),
+            done: run.is_some_and(|run| run.done() && run.error.is_none()),
             latest_available_time_ms: run.map(|run| run.latest_available_time_ms),
             start_offset: run.map(|run| run.start_offset),
             schema_sha256: SCHEMA_SHA256.as_str(),
@@ -158,6 +254,8 @@ impl Tracker {
             counts_match: run.and_then(|run| run.expected.map(|expected| expected == run.counts)),
             decode_errors: self.decode_errors,
             ignored: self.ignored,
+            detections: run.map_or(0, |run| run.detections),
+            error: run.and_then(|run| run.error.clone()),
         }
     }
 
@@ -219,7 +317,8 @@ pub struct Status {
     /// Null until the first start message.
     pub experiment_id: Option<String>,
     pub replay_run_id: Option<String>,
-    /// True once the end marker of this run and every message before it are processed.
+    /// True once the end marker of this run and every message before it are processed, and
+    /// every detection of the run is committed. Never true while `error` is set.
     pub done: bool,
     /// The service's clock: epoch milliseconds, UTC.
     pub latest_available_time_ms: Option<i64>,
@@ -236,6 +335,11 @@ pub struct Status {
     pub counts_match: Option<bool>,
     pub decode_errors: u64,
     pub ignored: u64,
+    /// `detection` rows of this run committed so far; 0 before the first start message.
+    pub detections: u64,
+    /// Null while the run is well; else what went wrong, for a human: its configuration was
+    /// refused or a write failed. Set once and kept until the next start message.
+    pub error: Option<String>,
 }
 
 #[cfg(test)]
@@ -322,6 +426,8 @@ mod tests {
                 counts_match: None,
                 decode_errors: 0,
                 ignored: 0,
+                detections: 0,
+                error: None,
             }
         );
     }
@@ -359,7 +465,8 @@ mod tests {
             first,
             Outcome::Counted {
                 signal: Signal::MetricContainer,
-                total: 1
+                total: 1,
+                detection: None,
             }
         );
         tracker.apply(0, &span("run-a", WINDOW_START + 2_000));
@@ -368,7 +475,8 @@ mod tests {
             last,
             Outcome::Counted {
                 signal: Signal::TraceSpan,
-                total: 3
+                total: 3,
+                detection: None,
             }
         );
         let status = tracker.status("v");
@@ -582,7 +690,193 @@ mod tests {
                 "counts_match": true,
                 "decode_errors": 0,
                 "ignored": 0,
+                "detections": 0,
+                "error": null,
             })
         );
+    }
+
+    const EVERY_MINUTE: &str =
+        r#"{"detector":{"algorithm":"fixed_rate","anchor":"epoch","period_s":60},"name":"x"}"#;
+
+    fn start_with(run: &str, experiment_config: &str) -> ReplayMessage {
+        let start = ReplayStart {
+            experiment_name: "x".into(),
+            experiment_config: experiment_config.into(),
+            window_start_ms: WINDOW_START,
+        };
+        envelope(run, WINDOW_START, Payload::Start(start))
+    }
+
+    fn detection_of(outcome: Outcome) -> Option<Detection> {
+        match outcome {
+            Outcome::Counted { detection, .. } => detection,
+            other => panic!("expected Counted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fixed_rate_run_detects_with_the_run_s_ids_in_sequence() {
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", EVERY_MINUTE));
+        assert_eq!(
+            detection_of(tracker.apply(1, &span("run-a", WINDOW_START + 59_999))),
+            None
+        );
+        let first = detection_of(tracker.apply(2, &span("run-a", WINDOW_START + 60_000))).unwrap();
+        assert_eq!(
+            first,
+            Detection {
+                replay_run_id: "run-a".into(),
+                experiment_id: "8704edb991a5ef24".into(),
+                sequence: 0,
+                stage: "fixed_rate",
+                detected_at_ms: WINDOW_START + 60_000,
+                component: None,
+                score: None,
+                evidence: serde_json::json!({
+                    "tick": "2021-03-04T02:01:00.000Z", "period_s": 60, "anchor": "epoch"
+                }),
+            }
+        );
+        let second = detection_of(tracker.apply(3, &metric("run-a", WINDOW_START + 200_000)));
+        let second = second.unwrap();
+        assert_eq!(
+            (second.sequence, second.detected_at_ms),
+            (1, WINDOW_START + 200_000)
+        );
+    }
+
+    #[test]
+    fn detector_sees_the_replay_clock_not_a_late_message_s_time() {
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", EVERY_MINUTE));
+        tracker.apply(1, &span("run-a", WINDOW_START + 30_000));
+        // Out of order: the clock stays at its maximum, and that is when it fires.
+        tracker.apply(2, &span("run-a", WINDOW_START + 70_000));
+        let late = tracker.apply(3, &span("run-a", WINDOW_START + 20_000));
+        assert_eq!(detection_of(late), None);
+    }
+
+    #[test]
+    fn detection_is_never_emitted_on_the_start_or_the_end_marker() {
+        let mut tracker = Tracker::default();
+        // The window starts on a tick, the end marker is five ticks later.
+        assert_eq!(
+            tracker.apply(0, &start_with("run-a", EVERY_MINUTE)),
+            started()
+        );
+        let ended = tracker.apply(1, &end("run-a", 0, 0));
+        assert_eq!(ended, Outcome::Ended { mismatches: vec![] });
+        assert_eq!(tracker.status("v").detections, 0);
+    }
+
+    #[test]
+    fn a_new_start_resets_the_sequence_and_the_schedule() {
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", EVERY_MINUTE));
+        tracker.apply(1, &span("run-a", WINDOW_START + 60_000));
+        tracker.record_committed("run-a");
+        tracker.apply(2, &start_with("run-a", EVERY_MINUTE));
+        assert_eq!(tracker.status("v").detections, 0);
+        let again = detection_of(tracker.apply(3, &span("run-a", WINDOW_START + 60_000)));
+        assert_eq!(again.map(|detection| detection.sequence), Some(0));
+    }
+
+    #[test]
+    fn committed_detections_are_counted_in_the_status_of_their_run_only() {
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", EVERY_MINUTE));
+        tracker.record_committed("run-a");
+        tracker.record_committed("run-a");
+        tracker.record_committed("run-old");
+        assert_eq!(tracker.status("v").detections, 2);
+    }
+
+    #[test]
+    fn unknown_algorithm_puts_the_run_in_error_and_never_done() {
+        let mut tracker = Tracker::default();
+        let config = r#"{"detector":{"algorithm":"fixed_rte"},"name":"x"}"#;
+        tracker.apply(0, &start_with("run-a", config));
+        let detection = detection_of(tracker.apply(1, &span("run-a", WINDOW_START + 600_000)));
+        assert_eq!(detection, None);
+        tracker.apply(2, &end("run-a", 0, 1));
+        let status = tracker.status("v");
+        let error = status.error.unwrap();
+        assert!(error.starts_with("configuration: "), "{error}");
+        assert!(error.contains("unknown variant `fixed_rte`"), "{error}");
+        assert!(!status.done, "a run in error is never done");
+        assert_eq!(
+            status.counts_match,
+            Some(true),
+            "the counts are still reported as they are"
+        );
+    }
+
+    #[test]
+    fn experiment_without_a_detector_section_is_not_an_error() {
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", r#"{"name":"publish-only"}"#));
+        tracker.apply(1, &span("run-a", WINDOW_START + 600_000));
+        tracker.apply(2, &end("run-a", 0, 1));
+        let status = tracker.status("v");
+        assert_eq!(status.error, None);
+        assert!(status.done);
+    }
+
+    #[test]
+    fn failed_write_puts_the_run_in_error_stops_its_detector_and_keeps_the_first_error() {
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", EVERY_MINUTE));
+        tracker.record_failure("run-a", "detection 0 not written: refused".into());
+        tracker.record_failure("run-a", "a later failure".into());
+        tracker.record_failure("run-old", "of another run".into());
+        let detection = detection_of(tracker.apply(1, &span("run-a", WINDOW_START + 60_000)));
+        assert_eq!(detection, None, "a run in error writes nothing more");
+        tracker.apply(2, &end("run-a", 0, 1));
+        let status = tracker.status("v");
+        assert_eq!(
+            status.error.as_deref(),
+            Some("detection 0 not written: refused")
+        );
+        assert!(!status.done);
+    }
+
+    #[test]
+    fn read_only_run_detects_nothing_and_is_done_at_its_end() {
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", EVERY_MINUTE));
+        tracker.record_read_only("run-old");
+        let still = detection_of(tracker.apply(1, &span("run-a", WINDOW_START + 60_000)));
+        assert!(still.is_some(), "another run's state changes nothing here");
+        tracker.record_read_only("run-a");
+        let detection = detection_of(tracker.apply(2, &span("run-a", WINDOW_START + 120_000)));
+        assert_eq!(detection, None);
+        tracker.apply(3, &end("run-a", 0, 2));
+        let status = tracker.status("v");
+        assert!(status.done);
+        assert_eq!(status.error, None);
+    }
+
+    #[test]
+    fn a_new_start_clears_the_error_of_the_previous_run() {
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", EVERY_MINUTE));
+        tracker.record_failure("run-a", "refused".into());
+        tracker.apply(1, &start_with("run-b", EVERY_MINUTE));
+        assert_eq!(tracker.status("v").error, None);
+    }
+
+    #[test]
+    fn status_of_a_run_in_error_serialises_its_message() {
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", EVERY_MINUTE));
+        tracker.record_committed("run-a");
+        tracker.record_failure("run-a", "detection 1 not written: refused".into());
+        tracker.apply(1, &end("run-a", 0, 0));
+        let json = serde_json::to_value(tracker.status("v")).unwrap();
+        assert_eq!(json["error"], "detection 1 not written: refused");
+        assert_eq!(json["detections"], 1);
+        assert_eq!(json["done"], false);
     }
 }

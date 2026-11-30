@@ -1,0 +1,852 @@
+//! The service's Postgres: one pool, the writes of the `detection` table and the probe of
+//! `/ready`.
+//!
+//! The consumer thread writes synchronously: a detection is committed before the next message
+//! is processed, so every row of a run is committed before its end marker makes it done (the
+//! `replay` skill, "Contract of a service under replay"). The writes block that thread on the
+//! runtime's handle; it is not a runtime thread, so blocking there is allowed.
+//!
+//! A run read again from its start (a service restarted, or reset to the start of a run)
+//! writes its detections again. Its start message first deletes the rows the run already has,
+//! as a step deletes before it writes: the run then ends with exactly the rows of its last
+//! reading, none duplicated and none stale. An upsert on (run, sequence) would leave stale
+//! rows behind whenever the second reading emits fewer detections than the first.
+//!
+//! What the code guarantees about the run's `replay_run` row (the replayer sets `finished_at`
+//! when the run becomes `done` or `failed`, `pipelines/src/replayer/run_registry.py`):
+//! - Every write, the delete at the start and each insert, is one statement that also checks
+//!   that row exists with `finished_at` null, under a share lock on it. The replayer's UPDATE
+//!   that finishes the run waits for a write in progress, and a write that waited for that
+//!   UPDATE sees the row finished and writes nothing. So no row of a run is deleted or
+//!   inserted once the run is finished in the database.
+//! - A run finished at its start message (the topic keeps the last run after it is scored,
+//!   and every restart of the service reads it again) is followed without writing: its rows
+//!   stay what it was scored on.
+//! - A run found finished at an insert (the replayer gave up: its wait timed out, or it was
+//!   stopped) puts the run in error: what it detected after that point is in no row.
+//! - A run unknown at its start is an error of the run: the replayer writes the row before it
+//!   publishes, so the service is not on the replayer's database.
+//!
+//! Not guaranteed here: a service restarted after the replayer read the rows to score them
+//! and before it marked the run done deletes and writes them again (with the owner: it needs
+//! a change on the replayer's side).
+//!
+//! An error shown on `/status` says what failed in fixed words, the SQLSTATE and the
+//! constraint name at most: a server message can quote the role or the database name, parts
+//! of the URL. The driver's own message goes to the service's log only (`StoreError::detail`).
+
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use sqlx::Connection;
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use tokio::runtime::Handle;
+
+use crate::tracker::Detection;
+
+/// The consumer thread is the only writer; the second connection serves `/ready`.
+const MAX_CONNECTIONS: u32 = 2;
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+/// One statement of the consumer thread, acquisition included.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What failed. The message says it without quoting the database: it reaches `/status`.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("{}", database_summary(.0))]
+    Database(#[source] sqlx::Error),
+    #[error("no answer from the database within {} s", WRITE_TIMEOUT.as_secs())]
+    Timeout,
+    #[error("detected_at of {0} ms is not a representable instant")]
+    InstantOutOfRange(i64),
+    #[error(
+        "replay run {0} is no longer open in the service's database (finished, or its row is \
+         gone): its detections can no longer be written"
+    )]
+    RunNotOpen(String),
+}
+
+impl From<sqlx::Error> for StoreError {
+    fn from(error: sqlx::Error) -> Self {
+        StoreError::Database(error)
+    }
+}
+
+impl StoreError {
+    /// The driver's message, for the service's log only. It never holds the password: sqlx
+    /// formats none into an error, and the server does not echo it.
+    pub fn detail(&self) -> Option<String> {
+        match self {
+            StoreError::Database(error) => Some(error.to_string()),
+            _ => None,
+        }
+    }
+}
+
+/// A database error in fixed words: the SQLSTATE and the constraint are the schema's, the
+/// server's message is not shown.
+fn database_summary(error: &sqlx::Error) -> String {
+    match error {
+        sqlx::Error::Database(refusal) => {
+            let code = refusal
+                .code()
+                .map_or_else(String::new, |code| format!(", SQLSTATE {code}"));
+            let constraint = refusal
+                .constraint()
+                .map_or_else(String::new, |name| format!(", constraint {name}"));
+            format!("the database refused the statement{code}{constraint}")
+        }
+        sqlx::Error::Io(_) => "the connection to the database failed".into(),
+        sqlx::Error::PoolTimedOut => "no database connection was free in time".into(),
+        sqlx::Error::PoolClosed => "the database pool is closed".into(),
+        _ => "a database error (its message is in the service's log)".into(),
+    }
+}
+
+/// The pool, connected once: the start fails when the database does not answer.
+pub async fn connect(options: PgConnectOptions) -> Result<PgPool, sqlx::Error> {
+    PgPoolOptions::new()
+        .max_connections(MAX_CONNECTIONS)
+        .acquire_timeout(ACQUIRE_TIMEOUT)
+        .connect_with(options)
+        .await
+}
+
+/// The probe of `/ready`: a connection answers a ping in time.
+pub async fn answers(pool: &PgPool) -> bool {
+    let ping = async {
+        let mut connection = pool.acquire().await?;
+        connection.ping().await
+    };
+    matches!(tokio::time::timeout(PROBE_TIMEOUT, ping).await, Ok(Ok(())))
+}
+
+/// A run's `replay_run` row, at its start message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunState {
+    /// Being replayed: the rows an earlier reading wrote are deleted, this many.
+    Open { deleted: u64 },
+    /// `done` or `failed`: followed, never written.
+    Finished,
+    /// No row: the service is not on the replayer's database.
+    Unknown,
+}
+
+/// The state of a run at its start, and the delete of an open run's earlier rows, in one
+/// statement under a share lock on its `replay_run` row.
+pub async fn open_run(pool: &PgPool, replay_run_id: &str) -> Result<RunState, StoreError> {
+    let found = sqlx::query!(
+        r#"WITH run AS (
+               SELECT finished_at IS NULL AS open FROM replay_run
+               WHERE replay_run_id = $1
+               FOR SHARE
+           ), deleted AS (
+               DELETE FROM detection
+               WHERE replay_run_id = $1 AND EXISTS (SELECT 1 FROM run WHERE open)
+               RETURNING 1
+           )
+           SELECT (SELECT open FROM run) AS "open?",
+                  (SELECT count(*) FROM deleted) AS "deleted!""#,
+        replay_run_id
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(match found.open {
+        Some(true) => RunState::Open {
+            deleted: found.deleted.unsigned_abs(),
+        },
+        Some(false) => RunState::Finished,
+        None => RunState::Unknown,
+    })
+}
+
+/// Inserts a detection while its run is open; `RunNotOpen` when the run is finished.
+pub async fn insert_detection(pool: &PgPool, detection: &Detection) -> Result<(), StoreError> {
+    let detected_at = DateTime::<Utc>::from_timestamp_millis(detection.detected_at_ms)
+        .ok_or(StoreError::InstantOutOfRange(detection.detected_at_ms))?;
+    let inserted = sqlx::query!(
+        "INSERT INTO detection (replay_run_id, sequence, experiment_id, stage, detected_at, \
+         component, score, evidence) \
+         SELECT $1::text, $2::bigint, $3::text, $4::text, $5::timestamptz, $6::text, \
+                $7::float8, $8::jsonb \
+         WHERE EXISTS (SELECT 1 FROM replay_run \
+                       WHERE replay_run_id = $1 AND finished_at IS NULL FOR SHARE)",
+        detection.replay_run_id,
+        detection.sequence,
+        detection.experiment_id,
+        detection.stage,
+        detected_at,
+        detection.component,
+        detection.score,
+        detection.evidence,
+    )
+    .execute(pool)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        return Err(StoreError::RunNotOpen(detection.replay_run_id.clone()));
+    }
+    Ok(())
+}
+
+/// Where the consumer thread writes a run's detections. Blocking.
+pub trait DetectionStore: Send {
+    /// `open_run`, at the start message of a run.
+    fn open_run(&self, replay_run_id: &str) -> Result<RunState, StoreError>;
+    /// Returns once the row is committed.
+    fn insert(&self, detection: &Detection) -> Result<(), StoreError>;
+}
+
+/// The store of the service: Postgres, from the consumer thread.
+pub struct PgStore {
+    pool: PgPool,
+    runtime: Handle,
+}
+
+impl PgStore {
+    /// `runtime` drives the pool's I/O; the caller must not be one of its threads.
+    pub fn new(pool: PgPool, runtime: Handle) -> Self {
+        Self { pool, runtime }
+    }
+}
+
+/// `write`, or `Timeout` once it has taken `WRITE_TIMEOUT`.
+async fn within_write_timeout<T>(
+    write: impl Future<Output = Result<T, StoreError>>,
+) -> Result<T, StoreError> {
+    tokio::time::timeout(WRITE_TIMEOUT, write)
+        .await
+        .unwrap_or(Err(StoreError::Timeout))
+}
+
+impl DetectionStore for PgStore {
+    fn open_run(&self, replay_run_id: &str) -> Result<RunState, StoreError> {
+        self.runtime
+            .block_on(within_write_timeout(open_run(&self.pool, replay_run_id)))
+    }
+
+    fn insert(&self, detection: &Detection) -> Result<(), StoreError> {
+        self.runtime.block_on(within_write_timeout(insert_detection(
+            &self.pool, detection,
+        )))
+    }
+}
+
+/// Database tests: each gets an ephemeral database of the test cluster with every migration
+/// of `infra-local/migrations/` applied (`.claude/rules/lang/rust.md`, "Database tests").
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+    use sqlx::PgConnection;
+
+    use crate::consumer::Reader;
+    use crate::isolation::database_url_problem;
+    use crate::message::{
+        Decoder, MetricContainer, Payload, ReplayEnd, ReplayMessage, ReplayStart, Row, SignalCounts,
+    };
+    use crate::tracker::{Status, Tracker};
+
+    const MIGRATIONS: &str = "../infra-local/migrations";
+    /// The schema of the ephemeral databases: the stack's migrations, read in place.
+    static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../infra-local/migrations");
+
+    /// A database test. What `#[sqlx::test]` expands to (sqlx 0.8,
+    /// `sqlx-macros-core/src/test_attr.rs`), with one step first: the check of `DATABASE_URL`
+    /// before sqlx's harness connects to it. A test binary run by hand with another
+    /// project's `DATABASE_URL` then refuses before any connection, whatever it was built
+    /// with (`build.rs` covers the builds).
+    macro_rules! database_test {
+        (async fn $name:ident($pool:ident: PgPool $(,)?) $body:block) => {
+            #[test]
+            fn $name() {
+                async fn $name($pool: PgPool) $body
+                run_database_test(concat!(module_path!(), "::", stringify!($name)), $name);
+            }
+        };
+    }
+
+    fn run_database_test<Fut: Future<Output = ()>>(
+        test_path: &'static str,
+        test: fn(PgPool) -> Fut,
+    ) {
+        require_test_database();
+        let mut args = sqlx::testing::TestArgs::new(test_path);
+        args.migrator(&MIGRATOR);
+        sqlx::testing::TestFn::run_test(test, args);
+    }
+
+    /// sqlx's harness reads `DATABASE_URL` and creates databases there: it must be the test
+    /// cluster, or at least a Shelkyr database. The message never quotes the URL.
+    fn require_test_database() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            panic!(
+                "DATABASE_URL is not set: run the database tests from service-anomaly-detector/ \
+                 (its .cargo/config.toml names the test cluster) or with `just test-rust`"
+            );
+        };
+        if let Some(problem) = database_url_problem(&url) {
+            panic!(
+                "refusing to run the database tests: DATABASE_URL is not a Shelkyr database \
+                 ({problem}). Run them from service-anomaly-detector/ or with `just test-rust`"
+            );
+        }
+    }
+    const EXPERIMENT: &str = "e1e2e3e4e5e6e7e8";
+    const OTHER_EXPERIMENT: &str = "f1f2f3f4f5f6f7f8";
+    const RUN: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+    const OTHER_RUN: &str = "9f8e7d6c5b4a39281706f5e4d3c2b1a0";
+    /// 2021-03-04T02:00:00Z.
+    const WINDOW_START: i64 = 1_614_823_200_000;
+    const EVERY_MINUTE: &str =
+        r#"{"detector":{"algorithm":"fixed_rate","anchor":"epoch","period_s":60},"name":"x"}"#;
+
+    /// The rows the replayer writes before it publishes a run's start message.
+    async fn register_run(pool: &PgPool, experiment_id: &str, replay_run_id: &str) {
+        sqlx::query!(
+            "INSERT INTO experiment (experiment_id, name, config) VALUES ($1, 'x', '{}') \
+             ON CONFLICT DO NOTHING",
+            experiment_id
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO replay_run (replay_run_id, experiment_id, window_start, window_end) \
+             VALUES ($1, $2, '2021-03-04T02:00:00Z', '2021-03-04T02:05:00Z')",
+            replay_run_id,
+            experiment_id
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn detection(replay_run_id: &str, experiment_id: &str, sequence: i64) -> Detection {
+        Detection {
+            replay_run_id: replay_run_id.into(),
+            experiment_id: experiment_id.into(),
+            sequence,
+            stage: "fixed_rate",
+            detected_at_ms: WINDOW_START + 60_000 * (sequence + 1) + 250,
+            component: None,
+            score: None,
+            evidence: json!({"tick": "t", "period_s": 60, "anchor": "epoch"}),
+        }
+    }
+
+    /// One stored row, as text where the database renders it: what must be the same, byte for
+    /// byte, from one reading of a run to the next.
+    #[derive(Debug, PartialEq)]
+    struct Stored {
+        replay_run_id: String,
+        sequence: i64,
+        experiment_id: String,
+        stage: String,
+        detected_at: String,
+        component: Option<String>,
+        score: Option<f64>,
+        evidence: String,
+    }
+
+    /// Read on a connection of its own: what another session, the scorer, sees committed.
+    async fn stored(pool: &PgPool, replay_run_id: &str) -> Vec<Stored> {
+        let mut own = PgConnection::connect_with(&pool.connect_options())
+            .await
+            .unwrap();
+        sqlx::query_as!(
+            Stored,
+            r#"SELECT replay_run_id, sequence, experiment_id, stage,
+                      to_char(detected_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "detected_at!",
+                      component, score, evidence::text AS "evidence!"
+               FROM detection WHERE replay_run_id = $1 ORDER BY sequence"#,
+            replay_run_id
+        )
+        .fetch_all(&mut own)
+        .await
+        .unwrap()
+    }
+
+    database_test! {
+    async fn inserted_detection_is_stored_with_its_ids_and_values(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        let mut first = detection(RUN, EXPERIMENT, 0);
+        first.component = Some("Tomcat01".into());
+        first.score = Some(0.75);
+        insert_detection(&pool, &first).await.unwrap();
+        insert_detection(&pool, &detection(RUN, EXPERIMENT, 1))
+            .await
+            .unwrap();
+        let rows = stored(&pool, RUN).await;
+        assert_eq!(
+            rows[0],
+            Stored {
+                replay_run_id: RUN.into(),
+                sequence: 0,
+                experiment_id: EXPERIMENT.into(),
+                stage: "fixed_rate".into(),
+                detected_at: "2021-03-04T02:01:00.250Z".into(),
+                component: Some("Tomcat01".into()),
+                score: Some(0.75),
+                evidence: r#"{"tick": "t", "anchor": "epoch", "period_s": 60}"#.into(),
+            }
+        );
+        assert_eq!((rows[1].sequence, rows[1].component.as_deref()), (1, None));
+        assert_eq!(rows.len(), 2);
+    }
+    }
+
+    database_test! {
+    async fn detection_under_another_experiment_than_its_run_s_is_refused(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        register_run(&pool, OTHER_EXPERIMENT, OTHER_RUN).await;
+        let error = insert_detection(&pool, &detection(RUN, OTHER_EXPERIMENT, 0))
+            .await
+            .unwrap_err();
+        let StoreError::Database(sqlx::Error::Database(refusal)) = &error else {
+            panic!("expected a refusal of the database, got {error}");
+        };
+        assert_eq!(
+            refusal.constraint(),
+            Some("detection_replay_run_id_experiment_id_fkey")
+        );
+        assert!(stored(&pool, RUN).await.is_empty());
+        // Shown on /status: fixed words, the SQLSTATE and the constraint, not the server's text.
+        assert_eq!(
+            error.to_string(),
+            "the database refused the statement, SQLSTATE 23503, constraint \
+             detection_replay_run_id_experiment_id_fkey"
+        );
+        let detail = error.detail().unwrap();
+        assert!(detail.contains("violates foreign key constraint"), "{detail}");
+    }
+    }
+
+    database_test! {
+    async fn detection_of_a_run_not_registered_is_refused(pool: PgPool) {
+        let error = insert_detection(&pool, &detection(RUN, EXPERIMENT, 0)).await;
+        assert!(matches!(&error, Err(StoreError::RunNotOpen(run)) if run == RUN), "{error:?}");
+    }
+    }
+
+    database_test! {
+    async fn detection_at_an_instant_postgres_cannot_hold_is_refused_before_the_query(
+        pool: PgPool,
+    ) {
+        let mut far = detection(RUN, EXPERIMENT, 0);
+        far.detected_at_ms = i64::MAX;
+        let error = insert_detection(&pool, &far).await.unwrap_err();
+        assert!(
+            matches!(error, StoreError::InstantOutOfRange(i64::MAX)),
+            "{error}"
+        );
+    }
+    }
+
+    database_test! {
+    async fn open_run_deletes_that_run_s_rows_only(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        register_run(&pool, EXPERIMENT, OTHER_RUN).await;
+        for sequence in 0..3 {
+            insert_detection(&pool, &detection(RUN, EXPERIMENT, sequence))
+                .await
+                .unwrap();
+        }
+        insert_detection(&pool, &detection(OTHER_RUN, EXPERIMENT, 0))
+            .await
+            .unwrap();
+        assert_eq!(open_run(&pool, RUN).await.unwrap(), RunState::Open { deleted: 3 });
+        assert!(stored(&pool, RUN).await.is_empty());
+        assert_eq!(stored(&pool, OTHER_RUN).await.len(), 1);
+        let other = open_run(&pool, OTHER_RUN).await.unwrap();
+        assert_eq!(other, RunState::Open { deleted: 1 });
+    }
+    }
+
+    database_test! {
+    async fn open_run_of_a_finished_or_unknown_run_touches_nothing(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        insert_detection(&pool, &detection(RUN, EXPERIMENT, 0))
+            .await
+            .unwrap();
+        finish(&pool, RUN, "failed").await;
+        assert_eq!(open_run(&pool, RUN).await.unwrap(), RunState::Finished);
+        assert_eq!(stored(&pool, RUN).await.len(), 1);
+        assert_eq!(open_run(&pool, OTHER_RUN).await.unwrap(), RunState::Unknown);
+    }
+    }
+
+    /// The replayer ends a run: `done` or `failed`, with its `finished_at`.
+    async fn finish(pool: &PgPool, replay_run_id: &str, status: &str) {
+        sqlx::query!(
+            "UPDATE replay_run SET status = $2, finished_at = now() WHERE replay_run_id = $1",
+            replay_run_id,
+            status
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    database_test! {
+    async fn store_insert_returns_once_the_row_is_committed(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        let store = PgStore::new(pool.clone(), Handle::current());
+        // From a thread that is not the runtime's, as the consumer thread.
+        tokio::task::spawn_blocking(move || store.insert(&detection(RUN, EXPERIMENT, 0)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored(&pool, RUN).await.len(), 1);
+    }
+    }
+
+    fn envelope(replay_run_id: &str, available_ms: i64, payload: Payload) -> ReplayMessage {
+        ReplayMessage {
+            experiment_id: EXPERIMENT.into(),
+            replay_run_id: replay_run_id.into(),
+            event_time_ms: available_ms,
+            available_time_ms: available_ms,
+            payload,
+        }
+    }
+
+    /// A run of one detection a minute: rows at 0:30, 1:00, 1:00, 3:10 and 3:59, the end
+    /// marker at 5:00. It detects at 1:00 and at 3:10, never at the marker.
+    fn fixed_rate_run(replay_run_id: &str) -> Vec<ReplayMessage> {
+        let start = ReplayStart {
+            experiment_name: "x".into(),
+            experiment_config: EVERY_MINUTE.into(),
+            window_start_ms: WINDOW_START,
+        };
+        let mut messages = vec![envelope(replay_run_id, WINDOW_START, Payload::Start(start))];
+        for at_s in [30, 60, 60, 190, 239] {
+            let row = MetricContainer {
+                timestamp: WINDOW_START / 1000 + at_s,
+                cmdb_id: "Tomcat01".into(),
+                kpi_name: "OSLinux-CPU_CPU_CPUCpuUtil".into(),
+                value: 37.5,
+            };
+            let payload = Payload::Row(Row::MetricContainer(row));
+            messages.push(envelope(replay_run_id, WINDOW_START + at_s * 1000, payload));
+        }
+        let counts = SignalCounts {
+            metric_container: 5,
+            ..SignalCounts::default()
+        };
+        let end = Payload::End(ReplayEnd { counts });
+        messages.push(envelope(replay_run_id, WINDOW_START + 300_000, end));
+        messages
+    }
+
+    /// Hands `messages` to a reader writing to `pool`, on a thread that is not the
+    /// runtime's, as the consumer thread does; returns the status after the last one.
+    async fn read(
+        pool: &PgPool,
+        tracker: &Arc<Mutex<Tracker>>,
+        messages: Vec<ReplayMessage>,
+    ) -> Status {
+        let store = PgStore::new(pool.clone(), Handle::current());
+        let mut reader = Reader::new(
+            Arc::new(Decoder::new().unwrap()),
+            Arc::clone(tracker),
+            Box::new(store),
+        );
+        let tracker = Arc::clone(tracker);
+        tokio::task::spawn_blocking(move || {
+            messages
+                .iter()
+                .zip(0_i64..)
+                .for_each(|(message, offset)| reader.process(message, (offset, 7)));
+            tracker.lock().unwrap().status("v")
+        })
+        .await
+        .unwrap()
+    }
+
+    database_test! {
+    async fn a_run_done_has_every_detection_committed(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        let tracker = Arc::new(Mutex::new(Tracker::default()));
+        let status = read(&pool, &tracker, fixed_rate_run(RUN)).await;
+        assert!(status.done);
+        assert_eq!((status.detections, status.error), (2, None));
+        // Read on another connection the moment the run is done: nothing is left to commit.
+        let rows = stored(&pool, RUN).await;
+        let summary: Vec<(i64, &str)> = rows
+            .iter()
+            .map(|row| (row.sequence, row.detected_at.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (0, "2021-03-04T02:01:00.000Z"),
+                (1, "2021-03-04T02:03:10.000Z")
+            ]
+        );
+        assert_eq!(
+            rows[1].evidence,
+            r#"{"tick": "2021-03-04T02:03:00.000Z", "anchor": "epoch", "period_s": 60}"#
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.experiment_id == EXPERIMENT && row.component.is_none())
+        );
+    }
+    }
+
+    database_test! {
+    async fn a_run_read_again_from_its_start_ends_with_the_same_rows_once(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        // A stale row an earlier reading could have left, beyond what this one writes.
+        insert_detection(&pool, &detection(RUN, EXPERIMENT, 7))
+            .await
+            .unwrap();
+        let tracker = Arc::new(Mutex::new(Tracker::default()));
+        let first = read(&pool, &tracker, fixed_rate_run(RUN)).await;
+        let once = stored(&pool, RUN).await;
+        // The consumer reset to the start of the run, half-way through or after its end.
+        let mut again = fixed_rate_run(RUN);
+        again.truncate(4);
+        read(&pool, &tracker, again).await;
+        let second = read(&pool, &tracker, fixed_rate_run(RUN)).await;
+        assert_eq!(
+            stored(&pool, RUN).await,
+            once,
+            "the same rows, byte for byte"
+        );
+        assert_eq!(
+            once.iter().map(|row| row.sequence).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_eq!((first.detections, second.detections), (2, 2));
+        assert!(second.done);
+    }
+    }
+
+    database_test! {
+    async fn a_failed_write_puts_the_run_in_error_and_never_done(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        // DDL with no parameter, in this test's own ephemeral database: the database refuses
+        // every detection, as a full disk or a lost connection would.
+        sqlx::raw_sql(
+            "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$; \
+             CREATE TRIGGER refuse BEFORE INSERT ON detection FOR EACH ROW EXECUTE FUNCTION refuse();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let tracker = Arc::new(Mutex::new(Tracker::default()));
+        let status = read(&pool, &tracker, fixed_rate_run(RUN)).await;
+        let error = status.error.unwrap();
+        assert!(
+            error.starts_with("detection 0 was not written: "),
+            "{error}"
+        );
+        // The server's message stays in the log: the status names the SQLSTATE only.
+        assert!(error.ends_with("the database refused the statement, SQLSTATE P0001"), "{error}");
+        assert!(!error.contains("refused by the test"), "{error}");
+        assert!(!status.done);
+        assert_eq!(status.counts_match, Some(true));
+        assert_eq!(status.detections, 0);
+    }
+    }
+
+    database_test! {
+    async fn a_finished_run_read_again_keeps_the_rows_it_was_scored_on(pool: PgPool) {
+        // A detector restarted after a run reads it again from its start: the topic still
+        // holds it. Its rows were scored; a new build must not replace them.
+        register_run(&pool, EXPERIMENT, RUN).await;
+        let scored = detection(RUN, EXPERIMENT, 0);
+        insert_detection(&pool, &scored).await.unwrap();
+        finish(&pool, RUN, "done").await;
+        let before = stored(&pool, RUN).await;
+        let tracker = Arc::new(Mutex::new(Tracker::default()));
+        let status = read(&pool, &tracker, fixed_rate_run(RUN)).await;
+        assert_eq!(stored(&pool, RUN).await, before);
+        assert!(status.done);
+        assert_eq!((status.detections, status.error), (0, None));
+    }
+    }
+
+    database_test! {
+    async fn a_run_unknown_to_the_database_is_an_error_of_the_run(pool: PgPool) {
+        // The replayer writes the row before it publishes: the service is on another database.
+        let tracker = Arc::new(Mutex::new(Tracker::default()));
+        let status = read(&pool, &tracker, fixed_rate_run(RUN)).await;
+        let error = status.error.unwrap();
+        assert!(error.starts_with(&format!("replay run {RUN} is unknown to the service's database")), "{error}");
+        assert!(!status.done);
+        assert_eq!(status.detections, 0);
+    }
+    }
+
+    database_test! {
+    async fn a_new_run_keeps_the_rows_of_the_previous_one(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        register_run(&pool, EXPERIMENT, OTHER_RUN).await;
+        let tracker = Arc::new(Mutex::new(Tracker::default()));
+        read(&pool, &tracker, fixed_rate_run(RUN)).await;
+        read(&pool, &tracker, fixed_rate_run(OTHER_RUN)).await;
+        assert_eq!(stored(&pool, RUN).await.len(), 2);
+        assert_eq!(stored(&pool, OTHER_RUN).await.len(), 2);
+    }
+    }
+
+    database_test! {
+    async fn answers_while_the_pool_is_open_only(pool: PgPool) {
+        assert!(answers(&pool).await);
+        pool.close().await;
+        assert!(!answers(&pool).await);
+    }
+    }
+
+    database_test! {
+    async fn insert_into_a_finished_run_is_refused_and_writes_nothing(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        finish(&pool, RUN, "failed").await;
+        let error = insert_detection(&pool, &detection(RUN, EXPERIMENT, 0)).await;
+        assert!(matches!(&error, Err(StoreError::RunNotOpen(run)) if run == RUN), "{error:?}");
+        assert!(stored(&pool, RUN).await.is_empty());
+    }
+    }
+
+    database_test! {
+    async fn a_run_finished_while_it_is_read_is_in_error_and_writes_no_more(pool: PgPool) {
+        // The replayer gave up (its wait timed out, or it was stopped) while the service was
+        // behind: what it detects after that is in no row, so the run cannot be scored.
+        register_run(&pool, EXPERIMENT, RUN).await;
+        let tracker = Arc::new(Mutex::new(Tracker::default()));
+        let mut messages = fixed_rate_run(RUN);
+        let rest = messages.split_off(3);
+        read(&pool, &tracker, messages).await;
+        finish(&pool, RUN, "failed").await;
+        let status = read(&pool, &tracker, rest).await;
+        let error = status.error.unwrap();
+        assert!(error.starts_with(&format!("detection 1 was not written: replay run {RUN} is no longer open")), "{error}");
+        assert!(!status.done);
+        assert_eq!(status.detections, 1);
+        let rows = stored(&pool, RUN).await;
+        assert_eq!(rows.iter().map(|row| row.sequence).collect::<Vec<_>>(), [0]);
+    }
+    }
+
+    /// The replayer's UPDATE that finishes a run, left uncommitted: its row lock is held.
+    async fn finishing(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut replayer = pool.begin().await.unwrap();
+        sqlx::query!(
+            "UPDATE replay_run SET status = 'failed', finished_at = now() WHERE replay_run_id = $1",
+            RUN
+        )
+        .execute(&mut *replayer)
+        .await
+        .unwrap();
+        replayer
+    }
+
+    /// Waits until a statement of this test's database waits for a lock, or `write` ends
+    /// first: then it did not wait for the replayer's UPDATE, and the test fails. A deadline,
+    /// not a fixed sleep, bounds the wait.
+    async fn wait_until_blocked<T>(pool: &PgPool, write: &tokio::task::JoinHandle<T>) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while lock_waiters(pool).await == 0 {
+            assert!(
+                !write.is_finished(),
+                "the write did not wait for the replayer's UPDATE"
+            );
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no write waits for a lock"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Sessions of this test's database waiting for a lock.
+    async fn lock_waiters(pool: &PgPool) -> i64 {
+        sqlx::query_scalar!(
+            r#"SELECT count(*) AS "waiting!" FROM pg_stat_activity
+               WHERE datname = current_database() AND wait_event_type = 'Lock'"#
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    database_test! {
+    async fn an_insert_racing_the_replayer_s_finish_waits_for_it_then_writes_nothing(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        let replayer = finishing(&pool).await;
+        let writer = pool.clone();
+        let insert = tokio::spawn(async move {
+            insert_detection(&writer, &detection(RUN, EXPERIMENT, 0)).await
+        });
+        wait_until_blocked(&pool, &insert).await;
+        replayer.commit().await.unwrap();
+        let error = insert.await.unwrap();
+        assert!(matches!(&error, Err(StoreError::RunNotOpen(_))), "{error:?}");
+        assert!(stored(&pool, RUN).await.is_empty());
+    }
+    }
+
+    database_test! {
+    async fn an_open_run_racing_the_replayer_s_finish_waits_for_it_then_deletes_nothing(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        insert_detection(&pool, &detection(RUN, EXPERIMENT, 0)).await.unwrap();
+        let replayer = finishing(&pool).await;
+        let writer = pool.clone();
+        let opened = tokio::spawn(async move { open_run(&writer, RUN).await });
+        wait_until_blocked(&pool, &opened).await;
+        replayer.commit().await.unwrap();
+        assert_eq!(opened.await.unwrap().unwrap(), RunState::Finished);
+        assert_eq!(stored(&pool, RUN).await.len(), 1);
+    }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_without_an_answer_times_out_after_the_write_timeout() {
+        let started = tokio::time::Instant::now();
+        let answer = within_write_timeout(std::future::pending::<Result<(), StoreError>>()).await;
+        assert!(matches!(answer, Err(StoreError::Timeout)), "{answer:?}");
+        assert_eq!(started.elapsed(), WRITE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_answers_in_time_gives_its_answer() {
+        let answer = within_write_timeout(std::future::ready(Ok::<u8, StoreError>(7))).await;
+        assert_eq!(answer.unwrap(), 7);
+    }
+
+    #[test]
+    fn errors_without_a_server_refusal_are_shown_in_fixed_words() {
+        let io = sqlx::Error::Io(std::io::Error::other("db.example.com:5432 refused"));
+        let shown = [
+            io,
+            sqlx::Error::PoolTimedOut,
+            sqlx::Error::PoolClosed,
+            sqlx::Error::RowNotFound,
+        ]
+        .map(|error| StoreError::Database(error).to_string());
+        assert_eq!(
+            shown,
+            [
+                "the connection to the database failed",
+                "no database connection was free in time",
+                "the database pool is closed",
+                "a database error (its message is in the service's log)",
+            ]
+        );
+        assert_eq!(StoreError::Timeout.detail(), None);
+    }
+
+    #[test]
+    fn migrations_are_the_stack_s() {
+        // The ephemeral databases get the schema of infra-local/migrations, the one directory
+        // `just migrate` applies: no copy of it lives in this crate.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(MIGRATIONS);
+        assert!(path.join("000003_detection.up.sql").is_file());
+    }
+}

@@ -1,12 +1,16 @@
-//! `service-anomaly-detector`, a skeleton: it consumes the replay topic, follows the replay
-//! protocol (start, rows, end) and reports what it received on its status endpoint. It
-//! detects nothing yet and writes nothing to Postgres
-//! (`.claude/decisions/architecture.md`, 2026-11-27, delivery C).
+//! `service-anomaly-detector`: it consumes the replay topic, follows the replay protocol
+//! (start, rows, end), runs the detector the experiment selects and writes its detections to
+//! Postgres, and reports the run on its status endpoint. Its detectors are the skeleton,
+//! which detects nothing (`.claude/decisions/architecture.md`, 2026-11-27, delivery C), and
+//! the fixed-rate baseline (`rca-evaluation`, rule 11).
 
 pub mod api;
 pub mod config;
 pub mod consumer;
+pub mod detector;
+pub mod isolation;
 pub mod message;
+pub mod store;
 pub mod tracker;
 
 /// Crate version and the git commit it was built from (`build.rs`): `0.1.0+<commit>`, with

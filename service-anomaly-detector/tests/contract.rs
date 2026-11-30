@@ -12,10 +12,11 @@ use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
 use service_anomaly_detector::config::{
-    BOOTSTRAP_SERVERS_VAR, DEFAULT_LISTEN_PORT, LISTEN_PORT_VAR, LOG_FILTER_VAR, LOOPBACK_HOSTS,
-    SHELKYR_PORTS,
+    BOOTSTRAP_SERVERS_VAR, DATABASE_URL_VAR, DEFAULT_LISTEN_PORT, LISTEN_PORT_VAR, LOG_FILTER_VAR,
+    LOOPBACK_HOSTS, SHELKYR_PORTS,
 };
 use service_anomaly_detector::consumer::TOPIC;
+use service_anomaly_detector::detector::{SECTION, parse_config};
 use service_anomaly_detector::message::{
     Decoder, Payload, ReplayMessage, Row, SCHEMA_PATH, SCHEMA_SHA256, SCHEMA_TEXT, Signal,
 };
@@ -318,4 +319,66 @@ fn env_example_names_every_variable_and_the_default_port() {
     assert!(!value_of(BOOTSTRAP_SERVERS_VAR).is_empty());
     assert_eq!(value_of(LISTEN_PORT_VAR), DEFAULT_LISTEN_PORT.to_string());
     assert!(!value_of(LOG_FILTER_VAR).is_empty());
+    assert!(value_of(DATABASE_URL_VAR).starts_with("postgresql://"));
+}
+
+/// Every experiment file of the repository, as (name, the configuration a start message
+/// carries): the parsed file plus its name, as `pipelines/src/replayer/experiment.py` builds it.
+fn experiments() -> Vec<(String, Json)> {
+    let mut found: Vec<(String, Json)> = std::fs::read_dir(repository().join("experiments"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "toml")
+        })
+        .map(|path| {
+            let name = path.file_stem().unwrap().to_str().unwrap().to_owned();
+            let parsed: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+            let mut config = serde_json::to_value(parsed).unwrap();
+            config["name"] = Json::from(name.clone());
+            (name, config)
+        })
+        .collect();
+    found.sort_by(|left, right| left.0.cmp(&right.0));
+    found
+}
+
+#[test]
+fn every_experiment_configures_a_detector_this_service_accepts() {
+    let experiments = experiments();
+    assert!(
+        experiments
+            .iter()
+            .any(|(name, _)| name == "fixed-rate-15min")
+    );
+    for (name, config) in experiments {
+        let parsed = parse_config(&config.to_string());
+        assert!(parsed.is_ok(), "experiments/{name}.toml: {parsed:?}");
+        assert_eq!(
+            parsed.unwrap().is_some(),
+            config.get(SECTION).is_some(),
+            "experiments/{name}.toml"
+        );
+    }
+}
+
+/// The lock function of a script: from its comment to the function's closing brace.
+fn test_lock_of(script: &str) -> String {
+    let text = read(script);
+    let start = text
+        .find("# One `cargo test` at a time on this host")
+        .unwrap_or_else(|| panic!("{script} has no test lock"));
+    let end = text[start..].find("\n}\n").unwrap() + start + 3;
+    text[start..end].to_owned()
+}
+
+#[test]
+fn the_scripts_that_run_cargo_tests_take_the_same_lock() {
+    // Both scripts run this crate's database tests against the one test cluster; the twin
+    // copies of the lock cannot be one file, since scripts/test-mutate-diff.sh copies
+    // mutate-diff.sh alone.
+    let each = test_lock_of("scripts/cargo-each.sh");
+    assert!(each.contains("rust-test-database.lock"), "{each}");
+    assert_eq!(each, test_lock_of("scripts/mutate-diff.sh"));
 }
