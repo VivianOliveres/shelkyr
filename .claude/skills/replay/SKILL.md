@@ -129,7 +129,11 @@ A result is compared across experiments and aggregated over the replay runs of o
    status has `counts_match` true, `decode_errors` and `ignored` at 0, `counts` equal to
    what the replayer published, `start_offset` equal to the offset the reset returned (MLflow
    param `topic_start_offset`: the service read this run from its first message) and the
-   same `schema_sha256`. Every value is compared with its JSON type: `true` is not `1`,
+   same `schema_sha256`. A status of this run showing an `error` (its configuration was
+   refused, a write failed, the run is unknown to the service's database or no longer open)
+   fails the wait at once with that message, whatever `done` shows; another run's error is
+   waited past. `detections`, the rows the service committed for the run, must be an
+   integer of at least 0. Every value is compared with its JSON type: `true` is not `1`,
    `0.0` is not `0`. A malformed or slow answer is retried like a missing one. The wait has
    a timeout per service (`--wait-timeout`, default `wait.WAIT_TIMEOUT_S`), which no single
    request outlasts by more than a poll period, and a timeout fails the replay with the
@@ -148,6 +152,10 @@ A result is compared across experiments and aggregated over the replay runs of o
    rate over no incident) is left out and named by a tag `undefined.<metric>`; a day of
    labels missing on the window's margin is named by the tag `scoring.label_days_missing`.
    A scenario's name, kind, day and expected number of incidents are params of the run.
+   The rows read must be exactly as many as the `detections` the services reported, or
+   the run fails before anything is scored or logged (`DetectionCountError`): another
+   writer on the run, or rows not committed when it was reported done. The reported count
+   is also the metric `<service>.detections`.
    The run becomes `done` only once scored, and `failed` if the score fails. The publishing
    code never imports the label reader (`tests/unit/test_replayer_labels_guard.py`).
 
@@ -182,7 +190,17 @@ registered under the topic's value subject (`contract.SUBJECT`). The key is empt
 - It exposes a status endpoint: both ids, its build version, latest available time processed,
   done or not, `start_offset` (the offset on the replay topic of the current run's start
   message, null before the first start) and `schema_sha256` (lowercase hex SHA-256 of the
-  raw bytes of `replay_message.avsc` as compiled in, always present).
+  raw bytes of `replay_message.avsc` as compiled in, always present), `detections` (the
+  rows it committed for the run) and `error` (null, or why the run cannot be valid). A run
+  in error is never done. `/ready` answers only when its consumer runs and the broker and
+  the database answer.
+- It writes a run only while that run's `replay_run` row has `finished_at` null, checked
+  on every write, and deletes the run's own rows when it processes the run's start
+  message: a run read again from its start ends with the same rows once. A finished run is
+  followed without writing; a run unknown to its database is an error (the service is not
+  on the replayer's database).
+- An algorithm and its parameters come from the `[detector]` section of the experiment;
+  an unknown algorithm or key is an error of the run, never a default.
 - A service that is behind when the next reset deletes the records it was reading resets
   to the topic's earliest offset, the next run's start message, and reports that run done:
   the previous run is superseded, never reported done
@@ -218,6 +236,14 @@ in `.claude/decisions/architecture.md`. The rules that shape it:
 - A normal state is fitted offline on train days and logged by version in each backtest.
   Anything recomputed during a replay comes from that run's stream: it is run state,
   written under the replay run id with its available time.
+
+## Running the tests
+
+The detector integration modules start their own detector and refuse to start while one
+answers on the default port or on the ports they pick from: two detectors on the topic
+would both write the same runs. Stop `just detector` first. The crate's database tests use
+the test cluster of `.claude/rules/lang/rust.md`, and one lock makes concurrent
+`cargo test` runs (pre-commit, `just test-rust`, `just mutate`) wait for each other.
 
 ## Before starting a replay
 
