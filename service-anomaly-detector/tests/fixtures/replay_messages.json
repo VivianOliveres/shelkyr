@@ -2,7 +2,7 @@
   "regenerate": "PYTHONPATH=pipelines/src uv run --project pipelines python service-anomaly-detector/tests/fixtures/generate_replay_messages.py",
   "sources_sha256": {
     "pipelines/src/replayer/replay_message.avsc": "1f71c94ec1ef6fe39a791ffcbf498ca6b9aaa55fa0a4a9251b9727523e0a1190",
-    "pipelines/src/replayer/contract.py": "b8e9b685d2e6efe377c88b9e0cfbbd1715104f05724f9671c726f26faec6deea"
+    "pipelines/src/replayer/contract.py": "8d410cf1d942faeebd1734e949294b420c5dcb8c46ccac058b611a24b0a8d6f4"
   },
   "messages": [
     {
