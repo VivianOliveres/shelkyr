@@ -9,9 +9,11 @@ The vocabulary is the glossary of `CLAUDE.md`. Splits, seeds, MLflow logging and
 reviewer brief are in `ml-experiments`; LLM calls are in `llm-inference`. This skill adds
 what is specific to detecting and explaining incidents on a replayed timeline.
 
-The metric definitions below are the reference until a scoring module exists. From then on
-that module is the ONE definition: the services, the backtest and every report import it,
-and this section is replaced by its path.
+The detection metrics (rules 6 to 8) have ONE definition, the scoring module
+`pipelines/src/scoring/detection.py`: the backtest and every report import it, nothing
+restates its constants, and where the text below and the module disagree, say so and stop.
+The root-cause metrics (rule 9) have no module yet: the text below is their reference
+until one exists.
 
 ## Replay integrity
 

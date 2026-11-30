@@ -5,10 +5,10 @@ description: How a replay runs - the replayer resets the environment, publishes 
 
 # Replay
 
-**Status: steps 1 to 5 are built** (deliveries A and C, `.claude/decisions/architecture.md`,
-2026-11-27): the replayer resets, starts, publishes, closes and waits for the services
-under test, then leaves the run `done` (or `published` when no service is under test).
-Step 6 is still specification: the scoring module does not exist yet.
+**Status: the six steps are built** (`.claude/decisions/architecture.md`, 2026-11-27): the
+replayer resets, starts, publishes, closes, waits for the services under test and scores
+their detections, then leaves the run `done` (or `published`, unscored, when no service is
+under test). Root causes are not scored yet: there is no explainer.
 
 ```
 just detector    # in another terminal, when the experiment has a [detector] section
@@ -88,7 +88,7 @@ A result is compared across experiments and aggregated over the replay runs of o
    per signal, flush it, set the run to `published` and log the counts to MLflow. On any
    error, Ctrl-C and SIGTERM included, the run becomes `failed` (exit code 143 on SIGTERM).
    A SIGTERM stops the replay only inside the steps it can interrupt (the reset, the
-   publication, the wait): one that arrives while the run's row is written (its insert, the
+   publication, the wait, the score): one that arrives while the run's row is written (its insert, the
    failure handler) waits for the next such step, and a second SIGTERM is ignored, so the
    row never stays `started` or `published` without `finished_at`.
 5. **Wait** (`replayer/wait.py`). The services under test come from the experiment file: a
@@ -118,8 +118,15 @@ A result is compared across experiments and aggregated over the replay runs of o
    is recorded, not refused, since development runs are dirty by nature); the run becomes
    `done` with its `finished_at`. The status contract is the service's
    source (`service-anomaly-detector/src/tracker.rs`, `Status`).
-6. **Score.** Read what the services produced for this replay run id, score it against
-   `record.csv` with the ONE scoring module, and log the MLflow run (`rca-evaluation`, rule 14).
+6. **Score** (`scoring/replay_run.py`, definitions in `scoring/detection.py`). Read the
+   `detection` rows of this replay run id, score them against the labelled incidents with
+   the ONE scoring module, and log to the replay's own MLflow run the `detection.*`
+   metrics, the `scoring.*` params and the matching as the artifact
+   `scoring/matching.json` (`rca-evaluation`, rule 14). A metric with no defined value (a
+   rate over no incident) is left out and named by a tag `undefined.<metric>`; a day of
+   labels missing on the window's margin is named by the tag `scoring.label_days_missing`.
+   The run becomes `done` only once scored, and `failed` if the score fails. The publishing
+   code never imports the label reader (`tests/unit/test_replayer_labels_guard.py`).
 
 ## The replay topic
 
@@ -143,6 +150,8 @@ registered under the topic's value subject (`contract.SUBJECT`). The key is empt
 - It configures itself from the start-of-replay message, selecting its algorithms by name
   from the experiment's configuration, and resets its in-memory state.
 - It processes messages of the current replay run id only.
+- Every row it stores for a run is committed before its status reports that run done: the
+  replayer scores the run as soon as it is done, and a row written later is never scored.
 - It writes the experiment id and the replay run id as columns of every row it stores for
   a run, and in every message it publishes.
 - It exposes a status endpoint: both ids, its build version, latest available time processed,
