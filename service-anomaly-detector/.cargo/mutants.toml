@@ -1,0 +1,9 @@
+# Code left out of the mutation run (.claude/decisions/testing.md): start-up and broker
+# wiring. It only runs against a broker, so no unit test can kill its mutants; the
+# end-to-end test of the replayer covers it. The decisions it calls are mutated and tested.
+exclude_re = [
+    # main.rs: wiring of the consumer thread and of the HTTP server.
+    'src/main\.rs:.* replace (run|serve) ',
+    # consumer.rs: the thread's body and the /ready probe, each one call to the broker.
+    'src/consumer\.rs:.* replace (consume|broker_answers) ',
+]

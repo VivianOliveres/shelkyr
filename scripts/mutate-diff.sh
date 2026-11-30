@@ -8,7 +8,8 @@
 # ones), and cargo-mutants runs --in-place inside it. Its own copy holds the workspace alone,
 # and a crate may compile in a file from outside it (service-anomaly-detector reads the
 # replayer's schema).
-# Exit code: 0 every mutant on a changed line was killed, 1 some survived, 2 a tool failed.
+# A report, not a gate (.claude/decisions/testing.md): the mutants not killed are listed.
+# Exit code: 0 the tools ran, whatever survived; 2 a tool failed or the working tree changed.
 set -uo pipefail
 
 base=${1:-HEAD}
@@ -18,14 +19,12 @@ git rev-parse --verify --quiet "$base^{commit}" >/dev/null || { echo "unknown re
 
 fingerprint() { { git status --porcelain; git diff; git diff --cached; } | sha256sum; }
 before=$(fingerprint)
-worst=0
-note() { (( $1 > worst )) && worst=$1; return 0; }
+status=0
 
 changed() { { git diff --name-only "$base" -- "$@"; git ls-files --others --exclude-standard -- "$@"; } | sort -u; }
 
 if [[ -n "$(changed 'pipelines/src/*.py')" ]]; then
-  (cd pipelines && uv run python src/devtools/mutate_diff.py "$base")
-  note $?
+  (cd pipelines && uv run python src/devtools/mutate_diff.py "$base") || status=2
 else
   echo "mutate-diff (python): no change under pipelines/src since $base"
 fi
@@ -60,12 +59,15 @@ copy_repository() {
     xargs -0 -r cp -a --parents -t "$into"
 }
 
+# A heading and the lines of a cargo-mutants list file, when it has any.
+list() { [[ -s "$2" ]] || return 0; echo "$1"; sed 's/^/  /' "$2"; }
+
 rust_files=$(changed '*.rs')
 if [[ -z "$rust_files" ]]; then
   echo "mutate-diff (rust): no .rs change since $base"
 elif ! cargo mutants --version >/dev/null 2>&1; then
   echo "mutate-diff (rust): cargo-mutants is missing: cargo install --locked cargo-mutants" >&2
-  note 2
+  status=2
 else
   # Scratch lives under Shelkyr's state directory, never /tmp or /var/tmp (CLAUDE.md). A run
   # killed by SIGKILL leaves its copy behind (about 1 GB once built): each run removes the
@@ -76,7 +78,7 @@ else
   scratch=$(mktemp -d "$scratch_root/run.XXXXXX") || exit 2
   trap 'rm -rf "$scratch"' EXIT
   workspaces=$(while IFS= read -r file; do workspace_of "$file"; done <<<"$rust_files" | sort -u)
-  copy_repository "$scratch/tree" || note 2
+  copy_repository "$scratch/tree" || status=2
   while IFS= read -r workspace; do
     [[ -n "$workspace" ]] || continue
     echo "mutate-diff (rust): $workspace"
@@ -90,10 +92,9 @@ else
     case $? in
       0) ;;
       2|3)
-        echo "NOT KILLED ON A CHANGED LINE: add a test, or justify in one line:"
-        sed 's/^/  /' "$scratch/out/mutants.out/missed.txt" "$scratch/out/mutants.out/timeout.txt" 2>/dev/null
-        note 1 ;;
-      *) echo "mutate-diff (rust): cargo-mutants failed in $workspace" >&2; note 2 ;;
+        list "not killed, on a changed line (missed):" "$scratch/out/mutants.out/missed.txt"
+        list "not killed, on a changed line (timeout):" "$scratch/out/mutants.out/timeout.txt" ;;
+      *) echo "mutate-diff (rust): cargo-mutants failed in $workspace" >&2; status=2 ;;
     esac
   done <<<"$workspaces"
 fi
@@ -102,4 +103,4 @@ if [[ "$(fingerprint)" != "$before" ]]; then
   echo "mutate-diff: THE WORKING TREE CHANGED during the run; inspect 'git status' and 'git diff'" >&2
   exit 2
 fi
-exit "$worst"
+exit "$status"

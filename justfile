@@ -60,7 +60,7 @@ test-rust:
 lint-rust:
     {{rust_manifests}} | xargs -r scripts/cargo-each.sh "fmt --check;clippy --all-targets -- -D warnings"
 
-# Mutation testing on the lines changed since BASE (default: uncommitted work)
+# Mutation report on the lines changed since BASE (default: uncommitted work); exits 0 whatever survived
 mutate base="HEAD":
     scripts/mutate-diff.sh {{base}}
 

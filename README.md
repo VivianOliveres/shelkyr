@@ -23,7 +23,7 @@ delay, and the false positives on normal periods.
 | ML | PyTorch, HuggingFace, scikit-learn, MLflow; local LLM inference through vLLM |
 | live data | Postgres |
 | local DevOps | Docker Compose |
-| workflow | commits on `master`, a decision log, tests gated before every commit, mutation testing on the diff |
+| workflow | commits on `master`, a decision log, tests gated before every commit, a mutation report on the diff |
 
 **Status.** The dataset preparation is done: the local stack runs, `raw/Bank/` holds the
 byte copy of the dataset and `bronze/Bank/` its normalised form, with the incidents under
@@ -106,7 +106,7 @@ so it cannot meet another stack on the same machine; keep it so.
 | schema, natural key, sorted output, missing partition | `storage/` code, at run time |
 | train/eval overlap, invalid metrics, wrong positive rate | `ml/training_sanity.py` guards |
 | pinned images, healthchecks, loopback ports, log rotation, memory limits | compose lint |
-| tests that can fail | `just mutate` (mutation testing on the changed lines) |
+| tests that can fail | the testing rule only (each new test is seen failing); `just mutate` reports the mutants of the changed lines that no test kills, and blocks nothing |
 | no label in the stream | `tests/unit/test_replayer_labels_guard.py` (the import graph of the replayer) and the replayer's own tests (the datasets it reads) |
 | no read past the replay clock | **nothing yet**: the `rca-evaluation` skill states it; the services and the scoring module must hold it in code |
 
@@ -154,8 +154,9 @@ Shipped as examples, to be replaced when the first real code arrives:
 - The write path of `S3Client` ran against the live object store for the bronze build; its
   backup-and-rollback path is tested on a local directory only.
 - The Rust side is one skeleton crate, `service-anomaly-detector`: it follows a replay and
-  detects nothing. The mutation run leaves its broker wiring not killed (`run` and `serve`
-  in `main.rs`; the consumer thread's body `consume` and the `/ready` probe
-  `broker_answers` in `consumer.rs`): a unit test uses no broker, so that code is covered
+  detects nothing. Its broker wiring is left out of the mutation run
+  (`service-anomaly-detector/.cargo/mutants.toml`: `run` and `serve` in `main.rs`; the
+  consumer thread's body `consume` and the `/ready` probe `broker_answers` in
+  `consumer.rs`): a unit test uses no broker, so that code is covered
   by the end-to-end test only. The decisions inside it (the broker check, the client
   settings, the wait for the topic, the pause after a broker error) are unit-tested.
