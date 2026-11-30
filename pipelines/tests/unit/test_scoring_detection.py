@@ -16,13 +16,16 @@ from scoring.detection import (
     BOOTSTRAP_CONFIDENCE,
     BOOTSTRAP_RESAMPLES,
     BOOTSTRAP_SEED,
+    CutWindowError,
     Detection,
     DetectionOutsideReplayError,
     Incident,
     Verdict,
+    _normal_period,
+    cut_incidents,
     match_detections,
     matching_record,
-    normal_period,
+    require_whole_detection_windows,
     score_detections,
     scoring_params,
 )
@@ -95,9 +98,6 @@ def test_score_detections_reports_every_metric_with_its_count():
         "detection.incidents": 2,
         "detection.incidents_detected": 1,
         "detection.incidents_missed": 1,
-        "detection.incidents_window_cut": 0,
-        "detection.edge_incidents": 0,
-        "detection.edge_incidents_matched": 0,
         "detection.detections": 3,
         "detection.matches": 1,
         "detection.duplicates": 1,
@@ -204,8 +204,8 @@ def test_zero_detections_give_a_defined_zero_rate_and_no_delay():
     assert score.metrics["detection.false_positives_per_hour"] == 0.0
     assert "detection.delay_median_s" not in score.metrics
     assert score.undefined == {
-        "detection.delay_median_s": "no scored incident is detected",
-        "detection.delay_p90_s": "no scored incident is detected",
+        "detection.delay_median_s": "no incident is detected",
+        "detection.delay_p90_s": "no incident is detected",
     }
 
 
@@ -221,98 +221,75 @@ def test_zero_incidents_leave_the_rate_undefined_and_count_every_detection_false
         "detection.rate": no_incident,
         "detection.rate_ci_low": no_incident,
         "detection.rate_ci_high": no_incident,
-        "detection.delay_median_s": "no scored incident is detected",
-        "detection.delay_p90_s": "no scored incident is detected",
+        "detection.delay_median_s": "no incident is detected",
+        "detection.delay_p90_s": "no incident is detected",
     }
     assert set(score.undefined).isdisjoint(score.metrics)
 
 
-def test_an_empty_normal_period_leaves_the_false_positive_rate_undefined():
-    # The window is exactly A's detection window, its last instant excluded.
-    window = ReplayWindow(A.window_start, A.window_end)
+def test_a_window_holding_one_detection_window_by_a_millisecond_has_a_normal_period():
+    window = ReplayWindow(A.window_start, A.window_end + MS)
 
     score = score_detections([A], [detection(0, 10, 13)], window)
 
-    assert score.metrics["detection.normal_period_hours"] == 0.0
-    assert score.metrics["detection.false_positives"] == 0
-    assert "detection.false_positives_per_hour" not in score.metrics
-    assert score.undefined == {
-        "detection.false_positives_per_hour": (
-            "empty normal period: detection windows cover the whole replayed window"
-        )
-    }
+    assert score.metrics["detection.normal_period_hours"] == pytest.approx(0.001 / 3600)
+    assert score.metrics["detection.false_positives_per_hour"] == 0.0
 
 
-def test_window_cut_counts_scored_incidents_whose_window_leaves_the_replay():
-    window = ReplayWindow(at(12, 10), at(12, 11))
-    cut_at_start = Incident(at(12, 10, 0, 30), "IG01", "high CPU usage")
-    inside = Incident(at(12, 10, 20), "IG02", "high CPU usage")  # 10:19 to 10:35
-    cut_at_end = Incident(at(12, 10, 45), "MG01", "high CPU usage")  # ends 11:00 = end
-    # A window ending one millisecond before the end is whole.
-    whole = Incident(at(12, 10, 45) - MS, "MG02", "high CPU usage")
+@pytest.mark.parametrize(
+    ("window", "bound", "at_bound"),
+    [
+        # The start inside A's window, 10:11 to 10:27.
+        (ReplayWindow(at(12, 10, 20), at(12, 11)), "start", "2021-03-12 02:20:00+00:00"),
+        # A's window ends at the start, included: that instant is shared.
+        (ReplayWindow(at(12, 10, 27), at(12, 11)), "start", "2021-03-12 02:27:00+00:00"),
+        # The end inside A's window.
+        (ReplayWindow(at(12, 9), at(12, 10, 20)), "end", "2021-03-12 02:20:00+00:00"),
+        # The start on A's first instant holds it; the end inside it cuts it.
+        (ReplayWindow(at(12, 10, 11), at(12, 10, 20)), "end", "2021-03-12 02:20:00+00:00"),
+        # The end, excluded, at A's last instant: that instant is not replayed.
+        (ReplayWindow(at(12, 9), at(12, 10, 27)), "end", "2021-03-12 02:27:00+00:00"),
+    ],
+)
+def test_a_window_cutting_a_detection_window_is_refused_naming_the_incident_and_bound(
+    window, bound, at_bound
+):
+    with pytest.raises(CutWindowError) as raised:
+        score_detections([A], [], window)
 
-    score = score_detections([cut_at_start, inside, cut_at_end, whole], [], window)
-
-    assert [o.window_cut for o in score.outcomes] == [True, False, False, True]
-    assert score.metrics["detection.incidents_window_cut"] == 2
-
-
-def test_an_edge_incident_explains_its_detections_but_is_not_counted():
-    window = ReplayWindow(at(12, 10), at(12, 11))
-    before = Incident(at(12, 9, 55), "Tomcat02", "high disk I/O read usage")  # to 10:10
-    after = Incident(at(12, 11, 0, 30), "Tomcat03", "high JVM CPU load")  # from 10:59:30
-    far = Incident(at(12, 12), "Tomcat04", "high disk space usage")
-
-    detections = [detection(0, 10, 2), detection(1, 10, 59, 45)]
-
-    score = score_detections([before, after, far], detections, window)
-
-    assert verdicts_of(score) == [(0, Verdict.MATCH, before), (1, Verdict.MATCH, after)]
-    assert [(o.incident, o.scored) for o in score.outcomes] == [(before, False), (after, False)]
-    metrics = score.metrics
-    assert (metrics["detection.edge_incidents"], metrics["detection.edge_incidents_matched"]) == (
-        2,
-        2,
-    )
-    assert (metrics["detection.incidents"], metrics["detection.false_positives"]) == (0, 0)
-    # An edge incident's window is always cut: it is not counted among the scored cuts.
-    assert metrics["detection.incidents_window_cut"] == 0
-    # 10:00-10:10 and 10:59:30-11:00 are not normal period.
-    assert metrics["detection.normal_period_hours"] == pytest.approx(49.5 / 60)
+    message = str(raised.value)
+    assert f"its {bound} {at_bound} falls inside" in message
+    assert "the incident at 2021-03-12 02:12:00+00:00 (Tomcat01)" in message
 
 
-def test_an_incident_at_the_window_start_is_scored_and_one_at_its_end_is_an_edge_incident():
-    window = ReplayWindow(at(12, 10), at(12, 11))
-    first = Incident(window.start, "apache01", "high CPU usage")
-    last = Incident(window.end, "apache02", "high CPU usage")
+def test_cut_incidents_lists_every_cut_one_earliest_first():
+    window = ReplayWindow(at(12, 10, 20), at(12, 10, 30))  # cuts A at its start, B at its end
 
-    score = score_detections([first, last], [], window)
-
-    assert [(o.incident, o.scored) for o in score.outcomes] == [(first, True), (last, False)]
+    assert cut_incidents([B, A], window) == [A, B]
 
 
-def test_a_window_starting_at_the_replay_start_is_whole():
-    window = ReplayWindow(at(12, 10), at(12, 11))
-    aligned = Incident(window.start + timedelta(minutes=1), "IG01", "high CPU usage")
+@pytest.mark.parametrize(
+    "window",
+    [
+        ReplayWindow(A.window_start, A.window_end + MS),  # whole, at both bounds
+        ReplayWindow(at(12, 10, 27) + MS, at(12, 10, 28)),  # just after A's window, before B's
+        ReplayWindow(at(12, 9), A.window_start),  # ends where A's window starts: excluded
+    ],
+)
+def test_a_window_holding_each_detection_window_whole_or_not_at_all_is_accepted(window):
+    assert cut_incidents([A], window) == []
+    require_whole_detection_windows([A], window)
 
-    assert not score_detections([aligned], [], window).outcomes[0].window_cut
 
+def test_incidents_outside_the_window_are_ignored():
+    window = ReplayWindow(at(12, 11), at(12, 12))
+    inside = Incident(at(12, 11, 30), "Redis01", "high CPU usage")
 
-def test_an_incident_whose_window_starts_at_the_replay_end_is_left_out():
-    window = ReplayWindow(at(12, 10), at(12, 11))
-    beyond = Incident(at(12, 11, 1), "Tomcat01", "high CPU usage")  # window from 11:00, excluded
+    score = score_detections([A, B, inside], [], window)
 
-    assert score_detections([beyond], [], window).outcomes == ()
-
-
-def test_an_incident_whose_window_ends_just_before_the_replay_is_left_out():
-    window = ReplayWindow(at(12, 10), at(12, 11))
-    gone = Incident(at(12, 9, 45) - MS, "Redis02", "high CPU usage")  # ends 9:59:59.999
-    touching = Incident(at(12, 9, 45), "Redis01", "high CPU usage")  # ends at 10:00, included
-
-    score = score_detections([gone, touching], [], window)
-
-    assert [o.incident for o in score.outcomes] == [touching]
+    assert [o.incident for o in score.outcomes] == [inside]
+    assert score.metrics["detection.incidents"] == 1
+    assert score.metrics["detection.normal_period_hours"] == pytest.approx(44 / 60)
 
 
 @pytest.mark.parametrize("moment", [at(12, 13), at(12, 10) - MS])
@@ -373,21 +350,21 @@ def test_match_detections_takes_unsorted_incidents_in_t0_order():
     assert verdicts[0].incident == A
 
 
-def test_normal_period_subtracts_the_union_of_windows_cut_to_the_replay():
+def test_normal_period_subtracts_the_union_of_overlapping_and_contained_windows():
     window = ReplayWindow(at(12, 10), at(12, 11))
-    early = Incident(at(12, 9, 50), "IG01", "high CPU usage")  # 9:49 to 10:05
-    overlapping = Incident(at(12, 10, 0, 30), "IG02", "high CPU usage")  # 9:59:30 to 10:15:30
-    contained = Incident(at(12, 10, 5), "MG01", "high CPU usage")  # 10:04 to 10:20
+    first = Incident(at(12, 10, 2), "IG01", "high CPU usage")  # 10:01 to 10:17
+    overlapping = Incident(at(12, 10, 10), "IG02", "high CPU usage")  # 10:09 to 10:25
+    contained = Incident(at(12, 10, 10, 30), "MG01", "high CPU usage")  # 10:09:30 to 10:25:30
     apart = Incident(at(12, 10, 40), "MG02", "high CPU usage")  # 10:39 to 10:55
 
-    left = normal_period([apart, contained, early, overlapping], window)
+    left = _normal_period([apart, contained, first, overlapping], window)
 
-    # Covered: 10:00-10:20 and 10:39-10:55, so 36 minutes of an hour.
-    assert left == timedelta(minutes=24)
+    # Covered: 10:01-10:25:30 and 10:39-10:55, so 40.5 minutes of an hour.
+    assert left == timedelta(minutes=19, seconds=30)
 
 
 def test_normal_period_of_no_incident_is_the_whole_window():
-    assert normal_period([], WINDOW) == timedelta(hours=3)
+    assert _normal_period([], WINDOW) == timedelta(hours=3)
 
 
 def test_scoring_params_name_the_detection_window_in_seconds():
@@ -434,16 +411,12 @@ def test_matching_record_lists_each_detection_with_its_verdict_and_each_incident
         "incidents": [
             a
             | {
-                "scored": True,
-                "window_cut": False,
                 "detected": True,
                 "matched_sequence": 0,
                 "delay_s": 60.0,
             },
             b
             | {
-                "scored": True,
-                "window_cut": False,
                 "detected": True,
                 "matched_sequence": 1,
                 "delay_s": 120.0,
@@ -459,8 +432,6 @@ def test_matching_record_of_a_miss_has_no_match_and_no_delay():
         "t0": None,
         "component": "Tomcat01",
         "reason": "high CPU usage",
-        "scored": True,
-        "window_cut": False,
         "detected": False,
         "matched_sequence": None,
         "delay_s": None,

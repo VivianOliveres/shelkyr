@@ -1,11 +1,17 @@
 """Replay one window of `bronze/Bank/` to the replay topic: reset, start, publish, close, wait
 for the services under test, and score the run against the labelled incidents.
 
+    just replay experiments/skeleton.toml --scenario 2021-03-12-01 [--speed 60]
     just replay experiments/skeleton.toml \\
-        --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00 [--speed 60]
+        --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00
 
-The window is `[start, end)` on available time. Both bounds are ISO 8601 instants WITH an
-offset: a naive one is refused, since the dataset's days are UTC+8 and its data UTC.
+A scenario (`scenarios/bank.toml`, written by `just scenarios`) is a window that cuts no
+incident's detection window, named after its day: `<day>-day` for a whole day, `<day>-NN`
+for a group of close incidents. Its name, kind, day and expected incident count go to the
+MLflow run, and the score must find that count. A window given by hand is `[start, end)` on
+available time, both bounds ISO 8601 instants WITH an offset: a naive one is refused, since
+the dataset's days are UTC+8 and its data UTC. A run to be scored is refused before anything
+is touched when its window cuts a detection window.
 `--speed` paces the replay against available time (60: one hour of data per minute); by
 default it goes as fast as the broker accepts. The speed never changes what is published.
 
@@ -39,7 +45,9 @@ from replayer.isolation import require_shelkyr_endpoints
 from replayer.replay import ReplayRequest, ReplayResult, ReplayTerminated, Stack, run_replay
 from replayer.wait import DETECTOR, WAIT_TIMEOUT_S, Service
 from replayer.window import ReplayWindow, parse_instant
-from scoring.replay_run import score_replay_run
+from scoring.catalogue import catalogue_path, find_scenario
+from scoring.replay_run import check_replay_window, score_replay_run
+from scoring.scenarios import Scenario
 from storage.s3_client import S3Client
 from utils.logging import get_logger
 
@@ -85,15 +93,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="The experiment file (experiments/*.toml)",  # pragma: no mutate - help wording
     )
     parser.add_argument(
+        "--scenario",
+        metavar="NAME",  # pragma: no mutate - help wording
+        help="A scenario of the catalogue (or --start and --end)",  # pragma: no mutate - help
+    )
+    parser.add_argument(
         "--start",
         type=parse_instant,
-        required=True,
         help="Window start, included",  # pragma: no mutate - help wording
     )
     parser.add_argument(
         "--end",
         type=parse_instant,
-        required=True,
         help="Window end, excluded",  # pragma: no mutate - help wording
     )
     parser.add_argument(
@@ -115,11 +126,23 @@ def parse_request(argv: list[str] | None = None) -> ReplayRequest:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        window = ReplayWindow(args.start, args.end)
+        window, scenario = _window(args)
         experiment = load_experiment(args.experiment)
-    except ValueError as error:  # ExperimentFileError included
+    except ValueError as error:  # ExperimentFileError and CatalogueError included
         parser.error(str(error))
-    return ReplayRequest(experiment, window, args.speed, args.wait_timeout)
+    return ReplayRequest(experiment, window, args.speed, args.wait_timeout, scenario)
+
+
+def _window(args: argparse.Namespace) -> tuple[ReplayWindow, Scenario | None]:
+    """The scenario's window, or the one given by hand. Raises ValueError for both or none."""
+    if args.scenario is not None:
+        if args.start is not None or args.end is not None:
+            raise ValueError(f"--scenario {args.scenario} gives the window: drop --start and --end")
+        scenario = find_scenario(args.scenario, catalogue_path())
+        return scenario.window, scenario
+    if args.start is None or args.end is None:
+        raise ValueError("No window: expected --scenario NAME, or both --start and --end")
+    return ReplayWindow(args.start, args.end), None
 
 
 @contextmanager
@@ -140,6 +163,7 @@ def open_stack(config: Config) -> Generator[Stack]:
             producer=ReplayProducer(config.kafka_bootstrap_servers),
             db=db,
             detector=Service(DETECTOR, config.anomaly_detector_url),
+            check=partial(check_replay_window, s3),
             score=partial(score_replay_run, db, s3),
         )
 

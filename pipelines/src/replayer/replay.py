@@ -2,9 +2,10 @@
 skill, steps 1-6).
 
 What can fail without a side effect runs first: the partitions of the window are listed (a
-missing one raises) and counted, the brokers the cluster advertises are checked, each
-service under test must answer `/ready` (`wait`), and the experiment id is checked against
-the `experiment` table. Then, holding the topic's lock (a second replay would empty the
+missing one raises) and counted, the brokers the cluster advertises are checked, a run that
+will be scored must have a window that cuts no incident's detection window (`Stack.check`),
+each service under test must answer `/ready` (`wait`), and the experiment id is checked
+against the `experiment` table. Then, holding the topic's lock (a second replay would empty the
 topic under this one), the topic is reset, the schema registered, the experiment row
 written, the MLflow run opened (its id is the replay run id) and the `replay_run` row
 written as `started`. Every message carries both ids. The rows are flushed before the end
@@ -18,8 +19,10 @@ arriving while the row is written waits, and a second one is ignored.
 Rows of earlier runs are kept.
 
 The labels never enter this module or anything it imports: a unit test holds it on the
-import graph of the package. The score is the one step that reads them, so it comes in as a
-function of the stack, bound by the caller (`replayer.__main__.open_stack`).
+import graph of the package. The window check and the score are the steps that read them, so
+they come in as functions of the stack, bound by the caller (`replayer.__main__.open_stack`).
+A scenario arrives resolved (`ReplayRequest.scenario`): its window, and its name, kind, day
+and expected count, which go to the MLflow run and to the score, never to the topic.
 """
 
 import signal
@@ -70,6 +73,7 @@ from utils.logging import get_logger
 
 if TYPE_CHECKING:  # the publishing code never loads the score, nor its numeric stack
     from scoring.detection import DetectionScore
+    from scoring.scenarios import Scenario
 
 logger = get_logger(__name__)
 
@@ -92,6 +96,14 @@ class ReplayRequest:
     window: ReplayWindow
     speed: float | None  # None: as fast as the broker accepts
     wait_timeout_s: float = WAIT_TIMEOUT_S  # per service under test, after the close
+    scenario: "Scenario | None" = None  # the scenario replayed; None: a window given by hand
+
+    def __post_init__(self) -> None:
+        if self.scenario is not None and self.scenario.window != self.window:
+            raise ValueError(
+                f"Scenario {self.scenario.name} is {self.scenario.window}, the request's window "
+                f"{self.window}. Expected the scenario's own window"
+            )
 
 
 @dataclass(frozen=True)
@@ -114,8 +126,13 @@ class Stack:
     producer: Any  # replayer.broker.ReplayProducer
     db: Any  # psycopg.Connection, in autocommit
     detector: Service  # waited for only when the experiment has a [detector] section
-    # Step 6: scores a run and logs it to the active MLflow run (scoring.replay_run).
-    score: Callable[[str, ReplayWindow], "DetectionScore"]
+    # Before the reset of a run to be scored (its window and expected incidents, None
+    # without a scenario): raises when the window cuts a detection window or the count
+    # differs (scoring.replay_run.check_replay_window).
+    check: Callable[[ReplayWindow, int | None], None]
+    # Step 6: scores a run (its id, window and expected incidents, None without a scenario)
+    # and logs it to the active MLflow run (scoring.replay_run).
+    score: Callable[[str, ReplayWindow, int | None], "DetectionScore"]
 
 
 def run_replay(request: ReplayRequest, stack: Stack) -> ReplayResult:
@@ -130,6 +147,8 @@ def run_replay(request: ReplayRequest, stack: Stack) -> ReplayResult:
     )
     require_shelkyr_brokers(advertised_brokers(stack.admin))
     waited = services_under_test(request.experiment, stack.detector)
+    if waited:  # the run will be scored
+        stack.check(window, _expected_incidents(request))
     for service in waited:
         require_ready(service)
     check_experiment(stack.db, request.experiment)
@@ -189,7 +208,7 @@ def _steps(
     published = Published(replay_run_id, counts, prepared.start_offset)
     versions = _wait(request, stack, prepared.waited, published)
     # Step 6: what the services wrote for this run; `done` only once it is scored.
-    score = stack.score(replay_run_id, request.window)
+    score = stack.score(replay_run_id, request.window, _expected_incidents(request))
     set_status(stack.db, replay_run_id, RunStatus.DONE)
     return ReplayResult(replay_run_id, counts, seconds, RunStatus.DONE, versions, score)
 
@@ -314,8 +333,24 @@ def _log_params(request: ReplayRequest, prepared: _Prepared) -> None:
             "slice_seconds": SLICE_WIDTH.total_seconds(),
         }
     )
+    if request.scenario is not None:
+        mlflow.log_params(_scenario_params(request.scenario))
     mlflow.log_text(experiment.config_json, "experiment.json")
     log_run_provenance(DATASET_VERSION)
+
+
+def _expected_incidents(request: ReplayRequest) -> int | None:
+    return None if request.scenario is None else request.scenario.expected_incidents
+
+
+def _scenario_params(scenario: "Scenario") -> dict[str, str | int]:
+    return {
+        "scenario": scenario.name,
+        "scenario_kind": scenario.kind.value,
+        "scenario_day": str(scenario.day),
+        "scenario_expected_incidents": scenario.expected_incidents,
+        "scenario_lead_shortened": str(scenario.lead_shortened).lower(),
+    }
 
 
 def _log_metrics(counts: dict[str, int], seconds: float) -> None:

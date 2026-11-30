@@ -11,7 +11,7 @@ from scoring_labels import D11, D12, D13, label, write_labels
 from replayer.window import ReplayWindow
 from scoring import labels
 from scoring.detection import Incident
-from scoring.labels import LABELS, label_days, read_incidents
+from scoring.labels import LABELS, label_days, read_dataset_incidents, read_incidents
 from storage.s3_client import MissingPartitionError, S3Client
 
 
@@ -110,3 +110,33 @@ def test_read_incidents_takes_t0_from_event_time_as_bronze_derived_it(s3):
     (incident,), _ = read_incidents(s3, ReplayWindow(at(12, 10), at(12, 11)))
 
     assert incident.t0 == at(12, 10, 12)
+
+
+def test_read_dataset_incidents_reads_every_day_between_the_first_and_the_last(s3):
+    write_labels(s3, D11, [label(at(11, 9), "IG01", "high CPU usage")])
+    # A day between them, not a dataset day: an incident there is read, so the scenario
+    # derivation can refuse it instead of it being dropped.
+    write_labels(s3, D12, [label(at(12, 9), "MG01", "high CPU usage")])
+    write_labels(s3, D13, [label(at(13, 9), "IG02", "high CPU usage")])
+
+    incidents = read_dataset_incidents(s3, [D11, D13])
+
+    assert sorted(incidents) == [
+        Incident(at(11, 9), "IG01", "high CPU usage"),
+        Incident(at(12, 9), "MG01", "high CPU usage"),
+        Incident(at(13, 9), "IG02", "high CPU usage"),
+    ]
+
+
+def test_read_dataset_incidents_allows_a_missing_day_between_dataset_days(s3):
+    write_labels(s3, D11, [label(at(11, 9), "IG01", "high CPU usage")])
+    write_labels(s3, D13, [])
+
+    assert [i.component for i in read_dataset_incidents(s3, [D11, D13])] == ["IG01"]
+
+
+def test_read_dataset_incidents_with_a_dataset_day_missing_raises_naming_it(s3):
+    write_labels(s3, D11, [])
+
+    with pytest.raises(MissingPartitionError, match=r"no partition for \['2021-03-13'\]"):
+        read_dataset_incidents(s3, [D11, D13])

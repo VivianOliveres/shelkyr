@@ -14,7 +14,9 @@ from replayer.isolation import ForeignEndpointError
 from replayer.replay import ReplayResult, ReplayTerminated, Stack
 from replayer.run_registry import RunStatus
 from replayer.wait import DETECTOR, WAIT_TIMEOUT_S, Service
-from scoring.replay_run import score_replay_run
+from scoring.catalogue import render
+from scoring.replay_run import check_replay_window, score_replay_run
+from scoring.scenarios import Scenario, ScenarioKind
 
 SKELETON = str(REPO / "experiments" / "skeleton.toml")
 WINDOW = ["--start", "2021-03-04T10:00:00+08:00", "--end", "2021-03-04T11:00:00+08:00"]
@@ -72,7 +74,7 @@ def test_parse_request_without_start_exits_naming_the_program(capsys):
         parse_request([SKELETON, *WINDOW[2:]])
 
     err = capsys.readouterr().err
-    assert "the following arguments are required: --start" in err
+    assert "replayer: error: No window: expected --scenario NAME" in err
     assert err.startswith("usage: replayer ")
 
 
@@ -84,6 +86,7 @@ def test_parse_request_help_shows_the_module_documentation_as_written(capsys):
     assert "    just replay experiments/skeleton.toml \\\n" in shown
     assert "--speed SPEED" in shown
     assert "--wait-timeout SECONDS" in shown
+    assert "--scenario NAME" in shown
     assert "and score the run against the labelled incidents" in shown
 
 
@@ -92,13 +95,6 @@ def test_parse_request_with_a_bound_below_the_millisecond_exits_naming_it(capsys
         parse_request([SKELETON, "--start", "2021-03-04T10:00:00.0005+08:00", *WINDOW[2:]])
 
     assert "finer than the millisecond" in capsys.readouterr().err
-
-
-def test_parse_request_without_end_exits(capsys):
-    with pytest.raises(SystemExit):
-        parse_request([SKELETON, *WINDOW[:2]])
-
-    assert "--end" in capsys.readouterr().err
 
 
 def test_parse_request_with_end_before_start_exits_naming_both(capsys):
@@ -171,9 +167,12 @@ def test_open_stack_opens_each_client_on_its_configured_endpoint(clients):
             producer="producer",
             db="db",
             detector=Service(DETECTOR, "http://127.0.0.1:28090"),
+            check=stack.check,
             score=stack.score,
         )
-        # The scoring step, bound to this stack's database and object store.
+        # The window check and the scoring, bound to this stack's database and object store.
+        assert isinstance(stack.check, functools.partial)
+        assert (stack.check.func, stack.check.args) == (check_replay_window, ("s3",))
         assert isinstance(stack.score, functools.partial)
         assert (stack.score.func, stack.score.args) == (score_replay_run, ("db", "s3"))
 
@@ -198,7 +197,7 @@ def test_replay_runs_the_request_on_the_opened_stack(clients, monkeypatch):
     assert cli.replay(request, load_config(OWN)) is result
     ((seen_request, stack),) = seen
     detector = Service(DETECTOR, "http://127.0.0.1:28090")
-    clients = Stack("s3", "admin", "registry", "producer", "db", detector, stack.score)
+    clients = Stack("s3", "admin", "registry", "producer", "db", detector, stack.check, stack.score)
     assert (seen_request, stack) == (request, clients)
 
 
@@ -231,3 +230,59 @@ def test_main_on_sigterm_exits_with_the_conventional_code(monkeypatch):
 
     assert cli.main([SKELETON, *WINDOW]) == 128 + signal.SIGTERM
     assert records == ["Signal 15 received: the replay stops. The replay run is marked failed"]
+
+
+SCENARIO = Scenario(
+    "2021-03-12-01",
+    ScenarioKind.INCIDENT,
+    datetime(2021, 3, 12).date(),
+    datetime(2021, 3, 12, 1, 42, tzinfo=UTC),
+    datetime(2021, 3, 12, 2, 32, tzinfo=UTC),
+    1,
+    False,
+)
+
+
+@pytest.fixture
+def catalogue(tmp_path, monkeypatch):
+    path = tmp_path / "bank.toml"
+    path.write_text(render([SCENARIO]), encoding="utf-8")
+    monkeypatch.setattr(cli, "catalogue_path", lambda: path)
+    return path
+
+
+def test_parse_request_with_a_scenario_takes_its_window_from_the_catalogue(catalogue):
+    request = parse_request([SKELETON, "--scenario", "2021-03-12-01"])
+
+    assert request.scenario == SCENARIO
+    assert request.window == SCENARIO.window
+
+
+def test_parse_request_with_a_scenario_and_a_bound_exits_naming_both(catalogue, capsys):
+    with pytest.raises(SystemExit):
+        parse_request([SKELETON, "--scenario", "2021-03-12-01", WINDOW[0], WINDOW[1]])
+
+    assert "--scenario 2021-03-12-01 gives the window: drop --start and --end" in (
+        capsys.readouterr().err
+    )
+
+
+def test_parse_request_with_an_unknown_scenario_exits_naming_it(catalogue, capsys):
+    with pytest.raises(SystemExit):
+        parse_request([SKELETON, "--scenario", "2021-03-12-09"])
+
+    assert "No scenario '2021-03-12-09'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bounds", [[], WINDOW[:2], WINDOW[2:]])
+def test_parse_request_without_a_scenario_or_both_bounds_exits(bounds, capsys):
+    with pytest.raises(SystemExit):
+        parse_request([SKELETON, *bounds])
+
+    assert "No window: expected --scenario NAME, or both --start and --end" in (
+        capsys.readouterr().err
+    )
+
+
+def test_parse_request_by_hand_has_no_scenario():
+    assert parse_request([SKELETON, *WINDOW]).scenario is None

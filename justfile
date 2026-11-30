@@ -27,9 +27,13 @@ test:
 step name *args:
     cd pipelines/src && uv run python -m steps.{{name}} {{args}}
 
-# Replay a window to the replay topic: `just replay experiments/skeleton.toml --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00 [--speed 60]`
+# Replay a scenario, or a window given by hand: `just replay experiments/skeleton.toml --scenario 2021-03-12-01 [--speed 60]`, or `--start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00`
 replay experiment *args:
     experiment="$(realpath -- {{quote(experiment)}})" && cd pipelines/src && uv run python -m replayer "$experiment" {{args}}
+
+# Write the catalogue of replay scenarios, scenarios/bank.toml, from the labels (needs `just up`)
+scenarios:
+    cd pipelines/src && uv run python -m scoring.build_catalogue
 
 # Run service-anomaly-detector with the environment; its JSON log also goes to ~/.local/state/shelkyr/logs/.
 # Stop it with Ctrl-C, or `kill <pid>` (the pid of `just` or the one its "starting" line logs): both stop it gracefully.

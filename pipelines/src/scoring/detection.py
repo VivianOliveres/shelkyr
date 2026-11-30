@@ -1,9 +1,9 @@
 """Detection scoring: the ONE definition of the detection metrics.
 
 The replayer, the backtest and every report import it (`rca-evaluation` rules 6, 7, 8 and 12;
-`.claude/decisions/evaluation.md`, 2026-11-25 and 2026-11-30). Pure: incidents, detections
-and the replayed window in; one verdict per detection, one outcome per incident and the
-metrics out. It reads no label itself: the incidents arrive as `Incident` values.
+`.claude/decisions/evaluation.md`, the entries of 2026-11-25 and 2026-11-30). Pure:
+incidents, detections and the replayed window in; one verdict per detection, one outcome per
+incident and the metrics out. It reads no label itself: the incidents arrive as `Incident` values.
 
 - The detection window of an incident is `[t0 - WINDOW_BEFORE_T0, t0 + WINDOW_AFTER_T0]`,
   both bounds included. There is no merge gap: every detection row is one detection.
@@ -11,16 +11,16 @@ metrics out. It reads no label itself: the incidents arrive as `Incident` values
   match (it goes to the earliest incident not yet matched whose window contains it), a
   duplicate (inside at least one window, every such incident already matched), a false
   positive (outside every window). The component of a detection is never read here.
-- An incident is scored when its t0 is inside the replayed window `[start, end)`. An incident
-  whose t0 is outside it but whose detection window reaches into it (an edge incident) takes
-  part in the matching, so a detection it explains is not a false positive; it is not
-  counted among the incidents. The part of a detection window outside the replay is outside
-  the replay: neither detection window nor normal period.
+- A replayed window holds each detection window whole or not at all: a window that cuts one
+  is refused (`CutWindowError`), since the score would then depend on where it was cut. The
+  incidents scored are those whose t0 is inside `[start, end)`; any other is ignored.
+  Scenarios (`scoring.scenarios`) are windows valid by construction.
 - The normal period is the replayed window minus the union of the detection windows.
 
-A metric with no defined value (a rate over zero incidents, a delay with no detection, a
-rate per hour of an empty normal period) is absent from `metrics` and named in `undefined`
-with the reason: never a silent 0.
+A metric with no defined value (a rate over zero incidents, a delay with no detection) is
+absent from `metrics` and named in `undefined` with the reason: never a silent 0. The normal
+period is never empty, since a valid window holds each closed detection window with its own
+end excluded.
 """
 
 from collections import Counter
@@ -55,6 +55,10 @@ class Verdict(StrEnum):
 
 class DetectionOutsideReplayError(ValueError):
     """A detection time the replay never reached: the writer of the row has a bug."""
+
+
+class CutWindowError(ValueError):
+    """A replayed window whose bound falls inside an incident's detection window."""
 
 
 @dataclass(frozen=True, order=True)
@@ -100,8 +104,6 @@ class DetectionVerdict:
 @dataclass(frozen=True)
 class IncidentOutcome:
     incident: Incident
-    scored: bool  # t0 inside the replayed window; False for an edge incident
-    window_cut: bool  # part of its detection window lies outside the replay
     match: Detection | None
 
     @property
@@ -114,7 +116,7 @@ class IncidentOutcome:
 class DetectionScore:
     window: ReplayWindow
     verdicts: tuple[DetectionVerdict, ...]  # in matching order
-    outcomes: tuple[IncidentOutcome, ...]  # scored and edge incidents, earliest first
+    outcomes: tuple[IncidentOutcome, ...]  # the incidents of the window, earliest first
     metrics: dict[str, float]  # numbers only: goes to `mlflow.log_metrics` as it is
     undefined: dict[str, str]  # metric name -> why it has no value
 
@@ -122,23 +124,18 @@ class DetectionScore:
 def score_detections(
     incidents: Sequence[Incident], detections: Sequence[Detection], window: ReplayWindow
 ) -> DetectionScore:
-    """Score the detections of one replay run against the incidents that bear on its window.
+    """Score the detections of one replay run against the incidents of its window.
 
-    `incidents` may hold incidents far from the window: only those whose detection window
-    reaches into it are kept. Raises `DetectionOutsideReplayError` for a detection outside
-    `[start, end)`.
+    `incidents` may hold incidents far from the window: only those with t0 inside it are
+    scored. Raises `CutWindowError` for a window that cuts a detection window, and
+    `DetectionOutsideReplayError` for a detection outside `[start, end)`.
     """
+    require_whole_detection_windows(incidents, window)
     _require_inside(detections, window)
-    relevant = sorted(incident for incident in incidents if _reaches(incident, window))
-    verdicts, matched = _match(relevant, detections)
+    inside = incidents_inside(incidents, window)
+    verdicts, matched = _match(inside, detections)
     outcomes = tuple(
-        IncidentOutcome(
-            incident=incident,
-            scored=window.start <= incident.t0 < window.end,
-            window_cut=incident.window_start < window.start or incident.window_end >= window.end,
-            match=matched.get(position),
-        )
-        for position, incident in enumerate(relevant)
+        IncidentOutcome(incident, matched.get(position)) for position, incident in enumerate(inside)
     )
     metrics, undefined = _metrics(verdicts, outcomes, window)
     return DetectionScore(window, verdicts, outcomes, metrics, undefined)
@@ -173,12 +170,45 @@ def _match(
     return tuple(verdicts), matched
 
 
-def normal_period(incidents: Sequence[Incident], window: ReplayWindow) -> timedelta:
-    """The replayed window minus the union of the detection windows, cut to the window."""
-    spans = sorted(
-        (max(incident.window_start, window.start), min(incident.window_end, window.end))
+def incidents_inside(incidents: Sequence[Incident], window: ReplayWindow) -> list[Incident]:
+    """The incidents a window scores: t0 inside `[start, end)`, earliest first."""
+    return sorted(i for i in incidents if window.start <= i.t0 < window.end)
+
+
+def cut_incidents(incidents: Sequence[Incident], window: ReplayWindow) -> list[Incident]:
+    """The incidents whose detection window shares an instant with `window` without lying
+    whole inside it (its end is excluded), earliest first."""
+    return sorted(
+        incident
         for incident in incidents
+        if incident.window_start < window.end
+        and incident.window_end >= window.start
+        and not (window.start <= incident.window_start and incident.window_end < window.end)
     )
+
+
+def require_whole_detection_windows(incidents: Sequence[Incident], window: ReplayWindow) -> None:
+    """Raise `CutWindowError`, naming the first incident and the bound, unless `window` holds
+    every detection window whole or not at all."""
+    cut = cut_incidents(incidents, window)
+    if cut:
+        first = cut[0]
+        bound = "start" if first.window_start < window.start else "end"
+        at = window.start if bound == "start" else window.end
+        raise CutWindowError(
+            f"Window [{window.start}, {window.end}) cuts {len(cut)} detection window(s): its "
+            f"{bound} {at} falls inside [{_utc(first.window_start)}, {_utc(first.window_end)}], "
+            f"the detection window of the incident at {_utc(first.t0)} ({first.component}). "
+            "Expected a window that holds each "  # pragma: no mutate - error wording
+            "detection window whole or not at all: "  # pragma: no mutate - error wording
+            "replay a scenario"  # pragma: no mutate - error wording
+        )
+
+
+def _normal_period(incidents: Sequence[Incident], window: ReplayWindow) -> timedelta:
+    """The replayed window minus the union of the detection windows of `incidents`, which
+    lie inside it."""
+    spans = sorted((incident.window_start, incident.window_end) for incident in incidents)
     covered = timedelta(0)
     cursor = window.start
     for low, high in spans:
@@ -222,28 +252,18 @@ def _require_inside(detections: Sequence[Detection], window: ReplayWindow) -> No
         )
 
 
-def _reaches(incident: Incident, window: ReplayWindow) -> bool:
-    """Its detection window shares at least one instant with the replayed window."""
-    return incident.window_start < window.end and incident.window_end >= window.start
-
-
 def _metrics(
     verdicts: tuple[DetectionVerdict, ...],
     outcomes: tuple[IncidentOutcome, ...],
     window: ReplayWindow,
 ) -> tuple[dict[str, float], dict[str, str]]:
-    scored = [outcome for outcome in outcomes if outcome.scored]
-    edge = [outcome for outcome in outcomes if not outcome.scored]
-    detected = [outcome for outcome in scored if outcome.match is not None]
+    detected = [outcome for outcome in outcomes if outcome.match is not None]
     counts = Counter(verdict.verdict for verdict in verdicts)
-    normal = normal_period([outcome.incident for outcome in outcomes], window)
+    normal = _normal_period([outcome.incident for outcome in outcomes], window)
     metrics: dict[str, float] = {
-        "detection.incidents": len(scored),
+        "detection.incidents": len(outcomes),
         "detection.incidents_detected": len(detected),
-        "detection.incidents_missed": len(scored) - len(detected),
-        "detection.incidents_window_cut": sum(outcome.window_cut for outcome in scored),
-        "detection.edge_incidents": len(edge),
-        "detection.edge_incidents_matched": sum(outcome.match is not None for outcome in edge),
+        "detection.incidents_missed": len(outcomes) - len(detected),
         "detection.detections": len(verdicts),
         "detection.matches": counts[Verdict.MATCH],
         "detection.duplicates": counts[Verdict.DUPLICATE],
@@ -252,11 +272,11 @@ def _metrics(
         "detection.normal_period_hours": normal / _HOUR,
     }
     undefined: dict[str, str] = {}
-    if scored:
-        flags = [outcome.match is not None for outcome in scored]
+    if outcomes:
+        flags = [outcome.match is not None for outcome in outcomes]
         low, high = _rate_interval(flags)
         metrics |= {
-            "detection.rate": len(detected) / len(scored),
+            "detection.rate": len(detected) / len(outcomes),
             "detection.rate_ci_low": low,
             "detection.rate_ci_high": high,
         }
@@ -266,14 +286,10 @@ def _metrics(
             ("detection.rate", "detection.rate_ci_low", "detection.rate_ci_high"), no_incident
         )
     metrics |= _delays(detected, undefined)
-    if normal > timedelta(0):
-        metrics["detection.false_positives_per_hour"] = counts[Verdict.FALSE_POSITIVE] / (
-            normal / _HOUR
-        )
-    else:
-        undefined["detection.false_positives_per_hour"] = (
-            "empty normal period: detection windows cover the whole replayed window"
-        )
+    # Never empty: a window holds each closed detection window with its own end excluded.
+    metrics["detection.false_positives_per_hour"] = counts[Verdict.FALSE_POSITIVE] / (
+        normal / _HOUR
+    )
     return metrics, undefined
 
 
@@ -281,7 +297,7 @@ def _delays(detected: list[IncidentOutcome], undefined: dict[str, str]) -> dict[
     """Median and 90th percentile of the delay over detected incidents only, in seconds."""
     names = {name: f"detection.delay_{name}_s" for name in DELAY_QUANTILES}
     if not detected:
-        undefined |= dict.fromkeys(names.values(), "no scored incident is detected")
+        undefined |= dict.fromkeys(names.values(), "no incident is detected")
         return {}
     seconds = [d.total_seconds() for outcome in detected if (d := outcome.delay) is not None]
     values = np.quantile(seconds, list(DELAY_QUANTILES.values()), method=DELAY_QUANTILE_METHOD)
@@ -304,6 +320,10 @@ def _rate_interval(detected: list[bool]) -> tuple[float, float]:
         seed=BOOTSTRAP_SEED,
         confidence=BOOTSTRAP_CONFIDENCE,
     )
+
+
+def _utc(moment: datetime) -> datetime:
+    return moment.astimezone(UTC)
 
 
 def _iso(moment: datetime) -> str:
@@ -335,8 +355,6 @@ def _outcome_record(outcome: IncidentOutcome) -> dict[str, Any]:
     delay = outcome.delay
     return {
         **_incident_record(outcome.incident),
-        "scored": outcome.scored,
-        "window_cut": outcome.window_cut,
         "detected": outcome.match is not None,
         "matched_sequence": None if outcome.match is None else outcome.match.sequence,
         "delay_s": None if delay is None else delay.total_seconds(),

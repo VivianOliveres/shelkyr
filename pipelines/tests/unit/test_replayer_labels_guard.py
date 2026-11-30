@@ -131,6 +131,8 @@ def test_replayer_entry_point_reaches_the_labels_only_through_the_label_reader()
     # The entry point does reach the labels: the check below is not vacuous.
     assert f"{LABEL_READER}:" in " ".join(label_references(with_reader))
     assert "scoring.replay_run" in without_reader
+    # The scenario catalogue is read without the labels: it holds windows and counts only.
+    assert "scoring.catalogue" in without_reader
     assert label_references(without_reader) == []
 
 

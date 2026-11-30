@@ -39,13 +39,22 @@ class ParameterBinding:
 
 
 # One ParameterBinding per production parameter.
+_WINDOW_READERS = ("scoring.labels", "scoring.scenarios", "scoring.catalogue")
 REGISTRY: tuple[ParameterBinding, ...] = (
-    # The detection window: the label reader reads the days it reaches around a replay.
+    # The detection window: the label reader reads the days it reaches around a replay, the
+    # scenarios are checked against it, the catalogue states it in its header.
     ParameterBinding(
-        "detection window before t0", "scoring.detection", "WINDOW_BEFORE_T0", ("scoring.labels",)
+        "detection window before t0", "scoring.detection", "WINDOW_BEFORE_T0", _WINDOW_READERS
     ),
     ParameterBinding(
-        "detection window after t0", "scoring.detection", "WINDOW_AFTER_T0", ("scoring.labels",)
+        "detection window after t0", "scoring.detection", "WINDOW_AFTER_T0", _WINDOW_READERS
+    ),
+    # The scenario parameters: the catalogue states them in its header.
+    *(
+        ParameterBinding(
+            f"scenario {symbol.lower()}", "scoring.scenarios", symbol, ("scoring.catalogue",)
+        )
+        for symbol in ("SCENARIO_GAP", "SCENARIO_LEAD", "SCENARIO_TAIL")
     ),
 )
 

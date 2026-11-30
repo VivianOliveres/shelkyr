@@ -1,10 +1,19 @@
 import signal
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
-from replayer_bronze import WINDOW_COUNTS, InstantClock, at, capture, fixture_window, write_window
+from replayer_bronze import (
+    D04,
+    WINDOW_COUNTS,
+    InstantClock,
+    at,
+    capture,
+    fixture_window,
+    write_window,
+)
 from test_replayer_broker import FakeAdmin
 from test_replayer_run_registry import EXPERIMENT, FakeConnection
 
@@ -24,7 +33,8 @@ from replayer.wait import (
     ServiceWaitTimeout,
 )
 from replayer.window import ReplayWindow
-from scoring.detection import DetectionScore, score_detections
+from scoring.detection import CutWindowError, DetectionScore, score_detections
+from scoring.scenarios import Scenario, ScenarioKind
 from storage.frames import ControlTotalError
 from storage.locks import LockHeldError, step_lock
 from storage.s3_client import MissingPartitionError, S3Client
@@ -177,18 +187,35 @@ class FakeScorer:
     each call with the last status the run row was given at that moment."""
 
     db: FakeConnection
-    calls: list[tuple[str, ReplayWindow, tuple]] = field(default_factory=list)
+    calls: list[tuple[str, ReplayWindow, int | None, tuple]] = field(default_factory=list)
     fail: BaseException | None = None
     # Called on each call, after it is recorded.
     on_score: Callable[[], None] = lambda: None
 
-    def __call__(self, replay_run_id: str, window: ReplayWindow) -> DetectionScore:
+    def __call__(
+        self, replay_run_id: str, window: ReplayWindow, expected: int | None
+    ) -> DetectionScore:
         statuses = [params for sql, params in self.db.executed if "SET status" in sql]
-        self.calls.append((replay_run_id, window, statuses[-1]))
+        self.calls.append((replay_run_id, window, expected, statuses[-1]))
         self.on_score()
         if self.fail is not None:
             raise self.fail
         return score_detections([], [], window)
+
+
+@dataclass
+class FakeCheck:
+    """Stands for scoring.replay_run.check_replay_window bound to the stack's object store:
+    records each window with what the admin client had done by then."""
+
+    admin: FakeAdmin
+    checked: list[tuple[ReplayWindow, int | None, int]] = field(default_factory=list)
+    fail: BaseException | None = None
+
+    def __call__(self, window: ReplayWindow, expected: int | None) -> None:
+        self.checked.append((window, expected, len(self.admin.calls)))
+        if self.fail is not None:
+            raise self.fail
 
 
 @pytest.fixture
@@ -221,15 +248,22 @@ def stack(tmp_path) -> Stack:
     registry = SimpleNamespace(register_schema=lambda subject, schema: SCHEMA_ID)
     producer = FakeProducer(timeline=timeline)
     db = FakeConnection()
+    admin = FakeAdmin(exists=True, low=0, high=TOPIC_HIGH, timeline=timeline)
     return Stack(
         s3=write_window(S3Client.for_directory(tmp_path / "lake")),
-        admin=FakeAdmin(exists=True, low=0, high=TOPIC_HIGH, timeline=timeline),
+        admin=admin,
         registry=registry,
         producer=producer,
         db=db,
         detector=Service(DETECTOR, DETECTOR_URL, fetch=FakeDetector(producer)),
+        check=FakeCheck(admin),
         score=FakeScorer(db),
     )
+
+
+def fake_check(stack: Stack) -> FakeCheck:
+    assert isinstance(stack.check, FakeCheck)
+    return stack.check
 
 
 def fake_scorer(stack: Stack) -> FakeScorer:
@@ -535,7 +569,9 @@ def test_run_replay_with_a_detector_scores_the_run_after_the_wait_then_marks_it_
     result = run_replay(replay_request(), stack)
 
     # Scored once, its row still `published` and its service versions already recorded.
-    assert fake_scorer(stack).calls == [(RUN_ID, fixture_window(), ("published", False, RUN_ID))]
+    assert fake_scorer(stack).calls == [
+        (RUN_ID, fixture_window(), None, ("published", False, RUN_ID))
+    ]
     statements = [sql for sql, _ in stack.db.executed]
     assert "service_versions" in statements[-2]
     assert stack.db.executed[-1][1] == ("done", True, RUN_ID)
@@ -860,3 +896,75 @@ def test_termination_raises_once_however_many_signals_follow():
         termination.handle(signal.SIGTERM, None)
 
     assert termination.raised
+
+
+def fixture_scenario(expected: int = 2) -> Scenario:
+    """A scenario over the window of `write_window`, its day the 4th."""
+    window = fixture_window()
+    return Scenario(
+        "2021-03-04-day", ScenarioKind.DAY, D04, window.start, window.end, expected, False
+    )
+
+
+def test_run_replay_to_be_scored_checks_its_window_before_touching_anything(stack, mlflow):
+    run_replay(replay_request(), stack)
+
+    assert fake_check(stack).checked == [(fixture_window(), None, 0)]
+
+
+def test_run_replay_with_a_window_cutting_a_detection_window_touches_nothing(stack, mlflow):
+    fake_check(stack).fail = CutWindowError("Window [...) cuts 1 detection window(s)")
+
+    with pytest.raises(CutWindowError, match="cuts 1 detection window"):
+        run_replay(replay_request(), stack)
+
+    assert stack.admin.calls == []
+    assert stack.db.executed == []
+    assert stack.producer.sent == []
+    assert fake_detector(stack).urls == []
+    assert mlflow.experiment is None
+
+
+def test_run_replay_not_scored_does_not_check_its_window(stack, mlflow):
+    run_replay(replay_request(experiment=PUBLISH_ONLY), stack)
+
+    assert fake_check(stack).checked == []
+
+
+def test_run_replay_of_a_scenario_logs_it_and_scores_against_its_expected_count(stack, mlflow):
+    request = ReplayRequest(EXPERIMENT, fixture_window(), None, 60.0, fixture_scenario(3))
+
+    run_replay(request, stack)
+
+    assert {k: v for k, v in mlflow.params.items() if k.startswith("scenario")} == {
+        "scenario": "2021-03-04-day",
+        "scenario_kind": "day",
+        "scenario_day": "2021-03-04",
+        "scenario_expected_incidents": 3,
+        "scenario_lead_shortened": "false",
+    }
+    assert [call[2] for call in fake_scorer(stack).calls] == [3]
+    assert [call[1] for call in fake_check(stack).checked] == [3]
+
+
+def test_run_replay_of_a_scenario_publishes_what_the_same_window_by_hand_does(stack, mlflow):
+    run_replay(ReplayRequest(EXPERIMENT, fixture_window(), None, 60.0, fixture_scenario()), stack)
+    with_scenario = decoded(stack)
+    stack.producer.sent.clear()
+
+    run_replay(replay_request(), stack)
+
+    assert decoded(stack) == with_scenario
+
+
+def test_run_replay_by_hand_logs_no_scenario(stack, mlflow):
+    run_replay(replay_request(), stack)
+
+    assert not any(name.startswith("scenario") for name in mlflow.params)
+
+
+def test_replay_request_with_a_scenario_of_another_window_raises():
+    other = ReplayWindow(fixture_window().start, fixture_window().end + timedelta(minutes=1))
+
+    with pytest.raises(ValueError, match="Scenario 2021-03-04-day is .* the request's window"):
+        ReplayRequest(EXPERIMENT, other, None, 60.0, fixture_scenario())

@@ -12,14 +12,17 @@ from scoring_labels import D11, D12, label, write_labels
 
 from replayer.window import ReplayWindow
 from scoring import replay_run
-from scoring.detection import Detection, Verdict, scoring_params
+from scoring.detection import CutWindowError, Detection, Verdict, scoring_params
 from scoring.replay_run import (
     MATCHING_ARTIFACT,
+    ExpectedIncidentsError,
     ScoringRunMismatchError,
+    check_replay_window,
     log_score,
     read_detections,
     score_replay_run,
 )
+from storage.paths import RAW_BANK_TELEMETRY
 from storage.s3_client import MissingPartitionError, S3Client
 
 RUN_ID = "a" * 32
@@ -121,7 +124,7 @@ def test_read_detections_selects_one_run_by_a_bound_parameter_ordered_by_sequenc
 def test_score_replay_run_scores_the_run_detections_against_the_labels(s3, mlflow):
     db = FakeConnection(rows=[row(0, at(12, 10, 13)), row(1, at(12, 10, 17)), row(2, at(12, 12))])
 
-    score = score_replay_run(db, s3, RUN_ID, WINDOW)
+    score = score_replay_run(db, s3, RUN_ID, WINDOW, None)
 
     assert [v.verdict for v in score.verdicts] == [
         Verdict.MATCH,
@@ -136,7 +139,7 @@ def test_score_replay_run_logs_params_days_metrics_and_the_matching(s3, mlflow, 
     records = capture(monkeypatch, replay_run.logger)
     db = FakeConnection(rows=[row(0, at(12, 10, 13)), row(1, at(12, 10, 17)), row(2, at(12, 12))])
 
-    score = score_replay_run(db, s3, RUN_ID, WINDOW)
+    score = score_replay_run(db, s3, RUN_ID, WINDOW, None)
 
     assert mlflow.params == scoring_params() | {"replayed_days": "2021-03-12"}
     assert mlflow.metrics == score.metrics
@@ -151,13 +154,13 @@ def test_score_replay_run_logs_params_days_metrics_and_the_matching(s3, mlflow, 
 
 
 def test_score_replay_run_with_no_detection_tags_the_undefined_metrics(s3, mlflow):
-    score_replay_run(FakeConnection(), s3, RUN_ID, WINDOW)
+    score_replay_run(FakeConnection(), s3, RUN_ID, WINDOW, None)
 
     assert mlflow.metrics["detection.detections"] == 0
     assert mlflow.metrics["detection.rate"] == 0.0
     assert mlflow.tags == {
-        "undefined.detection.delay_median_s": "no scored incident is detected",
-        "undefined.detection.delay_p90_s": "no scored incident is detected",
+        "undefined.detection.delay_median_s": "no incident is detected",
+        "undefined.detection.delay_p90_s": "no incident is detected",
     }
 
 
@@ -167,7 +170,7 @@ def test_score_replay_run_outside_the_run_own_mlflow_run_raises_before_reading(s
     db = FakeConnection()
 
     with pytest.raises(ScoringRunMismatchError, match=f"active MLflow run {active}\\. Expected"):
-        score_replay_run(db, s3, RUN_ID, WINDOW)
+        score_replay_run(db, s3, RUN_ID, WINDOW, None)
 
     assert db.executed == []
     assert mlflow.params == mlflow.metrics == mlflow.dicts == {}
@@ -179,7 +182,7 @@ def test_score_replay_run_without_the_labels_of_a_replayed_day_raises_and_logs_n
     empty = S3Client.for_directory(tmp_path / "empty")
 
     with pytest.raises(MissingPartitionError):
-        score_replay_run(FakeConnection(), empty, RUN_ID, WINDOW)
+        score_replay_run(FakeConnection(), empty, RUN_ID, WINDOW, None)
 
     assert mlflow.metrics == mlflow.dicts == {}
 
@@ -187,7 +190,7 @@ def test_score_replay_run_without_the_labels_of_a_replayed_day_raises_and_logs_n
 def test_log_score_names_every_day_the_window_overlaps(s3, mlflow):
     window = ReplayWindow(at(12, 23), at(13, 1))
     write_labels(s3, D12.replace(day=13), [])
-    score = score_replay_run(FakeConnection(), s3, RUN_ID, window)
+    score = score_replay_run(FakeConnection(), s3, RUN_ID, window, None)
     mlflow.params.clear()
 
     log_score(score, [])
@@ -197,19 +200,89 @@ def test_log_score_names_every_day_the_window_overlaps(s3, mlflow):
 
 def test_score_replay_run_with_a_margin_day_of_labels_missing_tags_the_run(s3, mlflow):
     # D12 is written, D11 is not: an incident at 23:50 on D11 would be read as none.
-    score_replay_run(FakeConnection(), s3, RUN_ID, ReplayWindow(at(12, 0), at(12, 1)))
+    score_replay_run(FakeConnection(), s3, RUN_ID, ReplayWindow(at(12, 0), at(12, 1)), None)
 
     assert mlflow.tags["scoring.label_days_missing"] == str(D11)
 
 
 def test_score_replay_run_with_every_label_day_present_does_not_tag_missing_days(s3, mlflow):
-    score_replay_run(FakeConnection(), s3, RUN_ID, WINDOW)
+    score_replay_run(FakeConnection(), s3, RUN_ID, WINDOW, None)
 
     assert "scoring.label_days_missing" not in mlflow.tags
 
 
 def test_log_score_tags_every_missing_label_day(s3, mlflow):
     window = ReplayWindow(at(12, 0, 5), at(12, 23, 59, 30))  # reaches the 11th and the 13th
-    score_replay_run(FakeConnection(), s3, RUN_ID, window)
+    score_replay_run(FakeConnection(), s3, RUN_ID, window, None)
 
     assert mlflow.tags["scoring.label_days_missing"] == f"{D11},{D11.replace(day=13)}"
+
+
+def test_score_replay_run_of_a_scenario_finding_its_count_logs_the_score(s3, mlflow):
+    score_replay_run(FakeConnection(), s3, RUN_ID, WINDOW, 2)
+
+    assert mlflow.metrics["detection.incidents"] == 2
+
+
+@pytest.mark.parametrize("expected", [1, 3])
+def test_score_replay_run_of_a_scenario_finding_another_count_fails_logging_nothing(
+    s3, mlflow, expected
+):
+    with pytest.raises(ExpectedIncidentsError, match=f"^2 incident.*expects {expected}"):
+        score_replay_run(FakeConnection(), s3, RUN_ID, WINDOW, expected)
+
+    assert mlflow.metrics == mlflow.params == mlflow.dicts == {}
+
+
+def test_score_replay_run_of_a_cut_window_raises_logging_nothing(s3, mlflow):
+    with pytest.raises(CutWindowError, match="the incident at 2021-03-12 02:12:00"):
+        score_replay_run(
+            FakeConnection(), s3, RUN_ID, ReplayWindow(at(12, 10, 20), at(12, 11)), None
+        )
+
+    assert mlflow.metrics == mlflow.dicts == {}
+
+
+def test_check_replay_window_cutting_an_incident_raises_naming_it(s3):
+    with pytest.raises(CutWindowError, match="its end .* the incident at 2021-03-12 02:12:00"):
+        check_replay_window(s3, ReplayWindow(at(12, 10), at(12, 10, 20)), None)
+
+
+def test_check_replay_window_cutting_an_incident_of_the_day_before_raises(s3):
+    write_labels(s3, D11, [label(at(11, 23, 50), "Redis01", "high memory usage")])
+
+    with pytest.raises(CutWindowError, match="its start .* 2021-03-11 15:50:00"):
+        check_replay_window(s3, ReplayWindow(at(12, 0), at(12, 1)), None)
+
+
+def test_check_replay_window_holding_every_detection_window_whole_passes(s3):
+    check_replay_window(s3, WINDOW, None)
+    check_replay_window(s3, ReplayWindow(at(12, 10, 40), at(12, 11)), None)
+
+
+def test_check_replay_window_of_a_scenario_with_its_count_passes(s3):
+    check_replay_window(s3, WINDOW, 2)
+
+
+@pytest.mark.parametrize("expected", [1, 3])
+def test_check_replay_window_of_a_scenario_with_another_count_raises(s3, expected):
+    with pytest.raises(ExpectedIncidentsError, match=f"^2 incident.*expects {expected}"):
+        check_replay_window(s3, WINDOW, expected)
+
+
+def test_check_replay_window_with_a_dataset_margin_day_unlabelled_raises_naming_it(s3, tmp_path):
+    # The 11th is a dataset day (a telemetry directory) without a labels partition.
+    for name in ("2021_03_11", "2021_03_12"):
+        (tmp_path / "lake" / RAW_BANK_TELEMETRY / name).mkdir(parents=True)
+
+    with pytest.raises(
+        MissingPartitionError, match=r"no partition for \['2021-03-11'\], a dataset"
+    ):
+        check_replay_window(s3, ReplayWindow(at(12, 0), at(12, 1)), None)
+
+
+def test_check_replay_window_with_a_margin_day_outside_the_dataset_unlabelled_passes(s3, tmp_path):
+    # Only the 12th is a dataset day: the 11th has no telemetry, so no incident.
+    (tmp_path / "lake" / RAW_BANK_TELEMETRY / "2021_03_12").mkdir(parents=True)
+
+    check_replay_window(s3, ReplayWindow(at(12, 0), at(12, 1)), None)
