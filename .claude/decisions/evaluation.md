@@ -69,3 +69,57 @@ failures, and time alone cannot separate what the component separates.
 **Open**: a repeated detection about the first incident that falls inside the overlap of
 two windows is credited to the second incident, since the component is not read. Known and
 accepted; the audit artifact (the matching per detection) shows such cases.
+
+## 2026-11-30: A replay is run on a scenario, a window cut in a quiet place
+
+**Problem**: a replay window can be cut anywhere, and the score then depends on the cut.
+An incident whose t0 is just before the window still has its detection window inside it:
+with the matching of the previous entry it takes, as the earliest unmatched incident, a
+detection that belongs to an incident inside the window, which is then counted as missed
+(found by the reviewer of the scoring module, confirmed by a script). Claude proposed to
+give incidents inside the window the first pick. The owner replaced the question: only
+replay windows that are valid by construction, and keep close incidents together in one
+window. `record.csv`, read on 2026-11-30: no day has a single incident (10 to 21 on the
+nine incident days), and a day is not a clean window either (2021-03-09 has an incident at
+23:53, whose detection window crosses midnight into 03-10, also a dataset day; 03-23 and
+03-25 have one at 00:03 and 00:07).
+**Decided** (the idea is the owner's; the parameters and the day scenarios were proposed by
+Claude and accepted by the owner):
+- A **scenario** is a named replay window `[start, end)` with the number of incidents it
+  is expected to hold. No incident's detection window is cut by a bound of a scenario.
+- **Incident scenarios**: consecutive incidents are in the same scenario when their t0 are
+  at most 60 minutes apart. The window is `[first t0 - 30 min, last t0 + 20 min)`: the lead
+  is the detector's warm-up, the tail covers the last detection window. At these values:
+  69 scenarios, 39 with one incident, the largest with 8. A scenario may cross midnight.
+- **Day scenarios**, for the numbers that need long normal periods (the false-positive
+  rate): the timeline of the dataset days cut at each midnight (UTC+8), a cut being pushed
+  later to the end of an incident scenario that straddles it. They cover every instant
+  once; the day without incident is a scenario expecting no incident.
+- The catalogue of scenarios is derived from the labels by code on the scoring side and
+  lives in git; a test holds that it equals what the labels give. The replayer receives a
+  scenario's window and nothing else: the publishing code still reads no label.
+- **The scorer refuses a window that cuts an incident's detection window**, before
+  anything is replayed. The handling of incidents outside the window is removed.
+- A scenario has the role (train, tuning, eval) of its day. The reported numbers come from
+  the day scenarios; incident scenarios are for developing and for reading misses.
+- **A detection is never emitted on the end-of-replay marker** (service contract, `replay`
+  skill): the marker carries no telemetry, and the scorer keeps refusing a detection
+  stamped outside `[start, end)`.
+**Rejected**:
+- Inside incidents first, outside incidents absorbing the rest (Claude's proposal): it
+  keeps arbitrary windows and adds a rule and a verdict to the metric to cope with them.
+- Cutting at gaps over 30 minutes (107 scenarios, 85 single): the lead cannot reach into
+  the previous incident's detection window, so it would be 14 minutes at most.
+- Cutting at gaps over 120 minutes (33 scenarios, up to 20 incidents and 16 hours): close
+  to replaying days, without the short scenarios that make a miss readable.
+- Allowing a detection stamped at the window's end: it would score a detection that exists
+  only because the replay stopped.
+**Open**:
+- The lead is also the longest warm-up a detector gets. If a method needs more, a scenario
+  gains a "scored from" instant, with a warm-up before it replayed and not scored. Not
+  built.
+- A scenario that crosses midnight between two dataset days belongs to the earlier day;
+  whether those two days must share a role is settled with the assignment of the days (the
+  owner's call).
+- A scenario whose lead would start before the dataset's first telemetry (the incident of
+  2021-03-23 at 00:03) has a shorter lead; the catalogue marks it.

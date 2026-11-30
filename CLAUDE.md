@@ -24,6 +24,7 @@ future**, and a simple method measured honestly beats a clever one measured loos
 | replay | emitting the telemetry of a day in available-time order, as if it were live |
 | experiment | one configuration under test (algorithms, parameters, normal state, architecture); has an experiment id |
 | replay run | one execution of an experiment on one time window; has a replay run id |
+| scenario | a named replay window cut in a quiet place, with the number of incidents it is expected to hold; no detection window is cut by its bounds |
 | replay clock | the available time the replay has reached; nothing after it may be read |
 | pollution | any information from after the replay clock (labels included) reaching a component under test |
 | candidate | one (component, reason, time) root cause proposed by the explainer, with its evidence |
