@@ -103,3 +103,11 @@ compose-check:
 # Schema migrations: `just migrate status | up | down 1 | create <name>`
 migrate *args:
     infra-local/migrate.sh {{args}}
+
+# psql on the stack's Postgres, as its admin over the container's socket (no password): `just psql`, `just psql -c '\d+ detection'`, a host file `just psql -f - < q.sql`. Schema changes go through `just migrate`, never here
+[positional-arguments]
+psql *args:
+    @# -T unless stdin and stdout are both a terminal: a TTY adds \r to the output of a script or
+    @# an agent. "$@" passes each argument whole, spaces and quotes included, to psql. Quiet (@):
+    @# the output is read by scripts and agents.
+    @{{compose}} exec $([ -t 0 ] && [ -t 1 ] || echo -T) postgres sh -c 'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" "$@"' psql "$@"
