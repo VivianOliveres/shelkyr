@@ -121,6 +121,9 @@ Claude and accepted by the owner):
 - A scenario that crosses midnight between two dataset days belongs to the earlier day;
   whether those two days must share a role is settled with the assignment of the days (the
   owner's call).
+- Added on 2026-12-01: the integration tests of the replayer score scenarios of 2021-03-04
+  on every run, so that day has been scored many times. It can be a train day and cannot
+  be an eval day; to be settled with the assignment of the days.
 - A scenario whose lead would start before the dataset's first telemetry (the incident of
   2021-03-23 at 00:03) has a shorter lead; the catalogue marks it.
 

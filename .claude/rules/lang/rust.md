@@ -125,8 +125,14 @@ excessive-nesting-threshold = 3
 
 ## Database tests
 
-`#[sqlx::test]` gives each test an ephemeral database with every migration applied. It needs
-a bootstrapped cluster, or every database test fails and reads as "the suite is broken":
+sqlx's test harness gives each test an ephemeral database with every migration applied.
+`service-anomaly-detector` calls it through its own `database_test!` macro (`src/store.rs`),
+not `#[sqlx::test]`: the macro first refuses a `DATABASE_URL` that is not a Shelkyr
+database, and the crate's `.cargo/config.toml` forces that variable to the test cluster
+and sqlx's query macros offline, on the committed `.sqlx/` (`just sqlx-prepare` rewrites it
+after a query or a migration changes, and needs `sqlx-cli` at the version of `sqlx` in
+`Cargo.lock`). The harness needs a bootstrapped cluster, or every database test fails and
+reads as "the suite is broken":
 
 - roles and databases that migrations name (`GRANT ... TO app`) must exist first;
 - a grant on a cluster-shared object makes parallel ephemeral databases race
@@ -134,9 +140,13 @@ a bootstrapped cluster, or every database test fails and reads as "the suite is 
 
 ```bash
 # The single copy of the bootstrap. Image major = the compose `postgres` service.
-docker run -d --name shelkyr-postgres-test -e POSTGRES_PASSWORD=test -p 127.0.0.1:25433:5432 postgres:17
+docker run -d --name shelkyr-postgres-test -e POSTGRES_PASSWORD=test -p 127.0.0.1:25433:5432 postgres:17.12
 docker exec shelkyr-postgres-test psql -U postgres -c "CREATE ROLE app LOGIN PASSWORD 'app';"
 docker exec shelkyr-postgres-test psql -U postgres -c "CREATE DATABASE app;"
 # On the command, never exported and never inherited: a DATABASE_URL found in the shell is not Shelkyr's.
 DATABASE_URL="postgres://postgres:test@localhost:25433/postgres" cargo test -- --test-threads=1
 ```
+
+The cluster is shared by every `cargo test` on the machine: `scripts/cargo-each.sh` and
+`scripts/mutate-diff.sh` take one lock around it, so pre-commit, `just test-rust` and
+`just mutate` wait for each other. A bare `cargo test` does not take it.

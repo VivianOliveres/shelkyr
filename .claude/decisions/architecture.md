@@ -299,3 +299,59 @@ the fixed-rate baseline; proposed by Claude, accepted by the owner.
   that dies while scoring would look finished.
 - Leaving it: a few seconds wide, but the failure is silent and breaks the one property the
   platform is built on, that a number can be traced to the rows it came from.
+
+## 2026-12-01: How the detector writes its detections; the fixed-rate baseline lives in the service
+
+**Problem**: delivery B gave the detector its first real output. The choices below were
+made on 2026-11-30 while it was built and reviewed (proposed by the implementing agent, the
+reviewer and Claude; the owner approved the delivery, not each line). Recorded here because
+the code shows what was kept and not what was dropped.
+**Decided**:
+- **The algorithm is chosen by the experiment**: the `[detector]` section of the experiment
+  file, carried by the start-of-replay message, names it and holds its parameters
+  (`service-anomaly-detector/src/detector.rs`). An unknown algorithm, parameter or key is
+  an error of the run.
+- **The fixed-rate baseline is an algorithm of the service**, `fixed_rate`, not a table
+  written by the scorer: it goes through the broker, the `detection` table and the score
+  like any method, so it also proves that path. Its schedule is anchored on the epoch or on
+  the run's first message (`anchor`). A detection is made when a message arrives and is
+  stamped with the replay clock at that message: ticks passed between two messages are one
+  detection, and the start and end markers make none.
+- **A run read again deletes its rows at its start message, then writes**: a restarted
+  service ends with the rows of its last reading. The writes are guarded by the run's
+  status (the entry above).
+- **A run the service's database does not know is an error of the run**: the replayer
+  writes the row before it publishes, so the service is on another database.
+- **`/status` reports `detections` and `error`**. The replayer fails the wait on an error
+  and refuses to score when the rows it reads are not the number reported. A database
+  error is shown in fixed words with the SQLSTATE; the driver's text goes to the log only.
+- **sqlx is offline on a committed `.sqlx/`**, and the build, the tests and the service
+  refuse a `DATABASE_URL` that is not a loopback port of Shelkyr's range
+  (`src/isolation.rs`, shared with `build.rs`).
+**Rejected**:
+- An upsert on (run, sequence) for a second reading: it leaves stale rows whenever that
+  reading emits fewer detections than the first.
+- Deleting the rows of any run at its start message, whatever its state (the first
+  design): a detector restarted after a score deleted the rows of a scored run.
+- A run unknown to the database followed as a valid run with no detection: a service on
+  the wrong database then looked like a method that detects nothing.
+- A detection at the end marker: it would exist only because the replay stopped.
+- The driver's error text on `/status`: it can quote the role and the database name.
+- `#[sqlx::test]` as is: it connects to whatever `DATABASE_URL` the shell exports before
+  any check can run.
+**Open**:
+- The replayer compares the rows of a run with the sum of the counts the services report.
+  It must become one comparison per service when the explainer writes rows too.
+- A detector restarted after it reported a run done and before the replayer sets `scoring`
+  deletes and rewrites the run's rows. Not silent: the row count or the next insert fails
+  the run. Accepted.
+- The service checks the host and the port of its database URL, not that it is the
+  database the replayer uses (the replayer reads the `PG*` variables).
+- The topic keeps the last run. When that run's `replay_run` row has been deleted (the
+  integration tests delete theirs), a detector started by hand shows an error on `/status`
+  until the next replay. Harmless, and misleading.
+- `experiments/fixed-rate-30min-from-start.toml` exploits the lead of an incident scenario
+  on purpose. Nothing yet keeps its runs out of a report table: a tag, when the
+  aggregation is written.
+- `just psql` connects with the stack's admin role, so it can write. A read-only role is
+  not created.

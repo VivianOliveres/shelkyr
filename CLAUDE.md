@@ -36,7 +36,7 @@ future**, and a simple method measured honestly beats a clever one measured loos
 |---|---|---|
 | pipelines (Python): the normalisation of `raw/Bank/` to `bronze/` (step `normalize_bank`, done), training, the replayer (reset, publish, wait, score) | `pipelines/` | `uv run python -m steps.<step> --start-date <d> --end-date <d>` |
 | local stack: Postgres, MinIO, MLflow, Redpanda | `infra-local/` | `just up`, `just ps` |
-| services: `service-anomaly-detector` (Rust, a skeleton that follows the replay and detects nothing yet), `service-explainer` (not started, language open), each with its own HTTP API | `service-<name>/` | `just detector`; `cargo run --release` |
+| services: `service-anomaly-detector` (Rust: follows the replay and writes its detections to Postgres; the algorithm is named by the experiment's `[detector]` section), `service-explainer` (not started, language open), each with its own HTTP API | `service-<name>/` | `just detector`; `cargo run --release` |
 
 Commands: `just --list`. Local endpoints and ports: `infra-local/docker-compose.yml`.
 Python trains and benchmarks; Rust serves. Why, and the build order:
@@ -56,9 +56,11 @@ Python trains and benchmarks; Rust serves. Why, and the build order:
 | raw dataset: files, columns, units, traps | `docs/bank-dataset.md` (a dated profile; the files themselves win) |
 | replay scenarios (windows, expected incidents) | `scenarios/bank.toml`, written by `just scenarios`; the rules in `pipelines/src/scoring/scenarios.py` |
 | incidents and their labels | the dataset `bronze_labels_bank_incident` of the registry (from `record.csv`) |
-| metric definitions (window, delay, false positive) | the `rca-evaluation` skill, then the ONE scoring module once it exists |
+| metric definitions (window, delay, false positive) | `pipelines/src/scoring/detection.py`, the ONE scoring module; the rules around it in the `rca-evaluation` skill |
+| experiments (the configurations under test) | `experiments/*.toml`; a file that has replay runs is not edited |
 | live models, thresholds, prompt versions | not created yet: the ONE config module the services and the backtest both import |
-| run status and counts | not created yet: a Postgres table; until then the object store, listed now |
+| replay runs, their status and their detections | the Postgres tables `replay_run` and `detection` |
+| status and counts of a pipeline step | not created yet: a Postgres table; until then the object store, listed now |
 | past experiments and backtests | MLflow |
 | why something is the way it is | `.claude/decisions/` |
 
