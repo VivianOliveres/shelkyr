@@ -151,3 +151,32 @@ used the field yet (the skeleton logged it).
 lead after the first message). Accepted: incident scenarios are for developing, the
 reported numbers come from the day scenarios, and the fixed-rate baseline shows what
 firing on a schedule is worth.
+
+## 2026-12-01: An experiment's result pools the incidents of its runs; it is never an average of runs
+
+**Problem**: a replay run scores one scenario. An experiment's result covers many scenarios,
+and scenarios hold from 0 to 21 incidents: the mean of the per-run rates weighs an incident
+of a quiet scenario more than one of a busy day. Proposed by Claude, accepted by the owner.
+**Decided**:
+- The aggregation takes one experiment and a list of scenarios, and pools: the incidents of
+  every run, their outcomes, the detections and the normal period. Each metric is then
+  computed once on the pool by the scoring module (`pipelines/src/scoring/`), with the same
+  definitions as a run's score: rate with its two counts, the bootstrap interval over the
+  pooled incidents, the median and 90th percentile of the delay over the detected incidents,
+  the duplicates, false positives over the pooled hours of normal period, and the detected
+  and missed counts per reason and per component.
+- The run that counts for a scenario is the latest `done` run of that experiment on that
+  scenario. A scenario of the list without one makes the aggregation refuse: a result over
+  part of the list is never printed as the result.
+- An experiment can be marked as kept out of report tables (one that exploits a known leak
+  on purpose, like the fixed rate anchored on the start of the replay); the aggregation
+  refuses it unless asked explicitly, and then says so in its output.
+- The result is one MLflow run per aggregation, naming the experiment, the scenarios and the
+  replay runs it pooled, and the same table printed.
+**Rejected**:
+- The mean of the per-run metrics: wrong weights, and a percentile of percentiles is not a
+  percentile.
+- Aggregating whatever runs exist: a missing day would silently raise or lower the rate.
+- Picking the best run per scenario: it selects on the score.
+**Open**: whether a run of a baseline with no fitted parameter on a future eval day counts as
+the one scoring of that day (the owner's call, asked on 2026-12-01).
