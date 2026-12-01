@@ -12,24 +12,24 @@
 //! reading, none duplicated and none stale. An upsert on (run, sequence) would leave stale
 //! rows behind whenever the second reading emits fewer detections than the first.
 //!
-//! What the code guarantees about the run's `replay_run` row (the replayer sets `finished_at`
-//! when the run becomes `done` or `failed`, `pipelines/src/replayer/run_registry.py`):
+//! A run is written only while its `replay_run` row is `started` or `published`
+//! (`WRITABLE_STATUSES`). The replayer sets it `scoring` before it reads a row to score, then
+//! `done`, or `failed` from any status (`pipelines/src/replayer/run_registry.py`;
+//! `.claude/decisions/architecture.md`, 2026-12-01). What the code guarantees:
 //! - Every write, the delete at the start and each insert, is one statement that also checks
-//!   that row exists with `finished_at` null, under a share lock on it. The replayer's UPDATE
-//!   that finishes the run waits for a write in progress, and a write that waited for that
-//!   UPDATE sees the row finished and writes nothing. So no row of a run is deleted or
-//!   inserted once the run is finished in the database.
-//! - A run finished at its start message (the topic keeps the last run after it is scored,
-//!   and every restart of the service reads it again) is followed without writing: its rows
-//!   stay what it was scored on.
-//! - A run found finished at an insert (the replayer gave up: its wait timed out, or it was
+//!   that row exists with a writable status, under a share lock on it. The replayer's UPDATE
+//!   of the status waits for a write in progress, and a write that waited for that UPDATE
+//!   sees the new status and writes nothing. So no row of a run is deleted or inserted once
+//!   the run is `scoring`, `done` or `failed` in the database: the rows the replayer scores
+//!   are the rows the run ends with, whenever the service is restarted.
+//! - A run closed to writes at its start message (the topic keeps the last run after it is
+//!   scored, and a restart of the service, during the score or after it, reads it again) is
+//!   followed without writing: its rows stay what it is scored on.
+//! - A run found closed at an insert (the replayer moved on during this reading: it began
+//!   the score after an earlier reading reported the run done, its wait timed out, or it was
 //!   stopped) puts the run in error: what it detected after that point is in no row.
 //! - A run unknown at its start is an error of the run: the replayer writes the row before it
 //!   publishes, so the service is not on the replayer's database.
-//!
-//! Not guaranteed here: a service restarted after the replayer read the rows to score them
-//! and before it marked the run done deletes and writes them again (with the owner: it needs
-//! a change on the replayer's side).
 //!
 //! An error shown on `/status` says what failed in fixed words, the SQLSTATE and the
 //! constraint name at most: a server message can quote the role or the database name, parts
@@ -51,6 +51,14 @@ const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The values of `replay_run.status` under which the service writes a run: the replayer has
+/// neither begun to read its rows (`scoring`) nor ended it (`done`, `failed`). The one
+/// definition in the crate, bound into each writing statement. The statuses themselves are
+/// the schema's (the CHECK of the column, `infra-local/migrations/`): the tests set runs to
+/// each status through it, and a run at `started` or `published` must be written and one
+/// at any other status must not, so a value misspelled or missing here fails them.
+const WRITABLE_STATUSES: [&str; 2] = ["started", "published"];
+
 /// What failed. The message says it without quoting the database: it reaches `/status`.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -61,8 +69,8 @@ pub enum StoreError {
     #[error("detected_at of {0} ms is not a representable instant")]
     InstantOutOfRange(i64),
     #[error(
-        "replay run {0} is no longer open in the service's database (finished, or its row is \
-         gone): its detections can no longer be written"
+        "replay run {0} is no longer open in the service's database (being scored or \
+         finished, or its row is gone): its detections can no longer be written"
     )]
     RunNotOpen(String),
 }
@@ -125,10 +133,10 @@ pub async fn answers(pool: &PgPool) -> bool {
 /// A run's `replay_run` row, at its start message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunState {
-    /// Being replayed: the rows an earlier reading wrote are deleted, this many.
+    /// `started` or `published`: the rows an earlier reading wrote are deleted, this many.
     Open { deleted: u64 },
-    /// `done` or `failed`: followed, never written.
-    Finished,
+    /// `scoring`, `done` or `failed`: closed to writes. Followed, never written.
+    Closed,
     /// No row: the service is not on the replayer's database.
     Unknown,
 }
@@ -138,7 +146,7 @@ pub enum RunState {
 pub async fn open_run(pool: &PgPool, replay_run_id: &str) -> Result<RunState, StoreError> {
     let found = sqlx::query!(
         r#"WITH run AS (
-               SELECT finished_at IS NULL AS open FROM replay_run
+               SELECT status = ANY($2::text[]) AS open FROM replay_run
                WHERE replay_run_id = $1
                FOR SHARE
            ), deleted AS (
@@ -148,7 +156,8 @@ pub async fn open_run(pool: &PgPool, replay_run_id: &str) -> Result<RunState, St
            )
            SELECT (SELECT open FROM run) AS "open?",
                   (SELECT count(*) FROM deleted) AS "deleted!""#,
-        replay_run_id
+        replay_run_id,
+        &WRITABLE_STATUSES[..] as &[&str],
     )
     .fetch_one(pool)
     .await?;
@@ -156,12 +165,13 @@ pub async fn open_run(pool: &PgPool, replay_run_id: &str) -> Result<RunState, St
         Some(true) => RunState::Open {
             deleted: found.deleted.unsigned_abs(),
         },
-        Some(false) => RunState::Finished,
+        Some(false) => RunState::Closed,
         None => RunState::Unknown,
     })
 }
 
-/// Inserts a detection while its run is open; `RunNotOpen` when the run is finished.
+/// Inserts a detection while its run is open; `RunNotOpen` when the run is closed to writes
+/// or has no row.
 pub async fn insert_detection(pool: &PgPool, detection: &Detection) -> Result<(), StoreError> {
     let detected_at = DateTime::<Utc>::from_timestamp_millis(detection.detected_at_ms)
         .ok_or(StoreError::InstantOutOfRange(detection.detected_at_ms))?;
@@ -171,7 +181,7 @@ pub async fn insert_detection(pool: &PgPool, detection: &Detection) -> Result<()
          SELECT $1::text, $2::bigint, $3::text, $4::text, $5::timestamptz, $6::text, \
                 $7::float8, $8::jsonb \
          WHERE EXISTS (SELECT 1 FROM replay_run \
-                       WHERE replay_run_id = $1 AND finished_at IS NULL FOR SHARE)",
+                       WHERE replay_run_id = $1 AND status = ANY($9::text[]) FOR SHARE)",
         detection.replay_run_id,
         detection.sequence,
         detection.experiment_id,
@@ -180,6 +190,7 @@ pub async fn insert_detection(pool: &PgPool, detection: &Detection) -> Result<()
         detection.component,
         detection.score,
         detection.evidence,
+        &WRITABLE_STATUSES[..] as &[&str],
     )
     .execute(pool)
     .await?;
@@ -466,28 +477,62 @@ mod tests {
     }
 
     database_test! {
-    async fn open_run_of_a_finished_or_unknown_run_touches_nothing(pool: PgPool) {
-        register_run(&pool, EXPERIMENT, RUN).await;
-        insert_detection(&pool, &detection(RUN, EXPERIMENT, 0))
-            .await
-            .unwrap();
-        finish(&pool, RUN, "failed").await;
-        assert_eq!(open_run(&pool, RUN).await.unwrap(), RunState::Finished);
-        assert_eq!(stored(&pool, RUN).await.len(), 1);
+    async fn open_run_of_a_run_closed_to_writes_or_unknown_touches_nothing(pool: PgPool) {
+        for status in CLOSED_STATUSES {
+            let run = run_at(status);
+            register_run(&pool, EXPERIMENT, &run).await;
+            insert_detection(&pool, &detection(&run, EXPERIMENT, 0))
+                .await
+                .unwrap();
+            set_status(&pool, &run, status).await;
+            let state = open_run(&pool, &run).await.unwrap();
+            assert_eq!(state, RunState::Closed, "at {status}");
+            assert_eq!(stored(&pool, &run).await.len(), 1, "at {status}");
+        }
         assert_eq!(open_run(&pool, OTHER_RUN).await.unwrap(), RunState::Unknown);
     }
     }
 
-    /// The replayer ends a run: `done` or `failed`, with its `finished_at`.
-    async fn finish(pool: &PgPool, replay_run_id: &str, status: &str) {
+    database_test! {
+    async fn a_run_started_or_published_is_written(pool: PgPool) {
+        // The contract's values, not `WRITABLE_STATUSES`: a change to the constant must fail
+        // here.
+        for status in ["started", "published"] {
+            let run = run_at(status);
+            register_run(&pool, EXPERIMENT, &run).await;
+            set_status(&pool, &run, status).await;
+            let inserted = insert_detection(&pool, &detection(&run, EXPERIMENT, 0)).await;
+            assert!(inserted.is_ok(), "at {status}: {inserted:?}");
+            let state = open_run(&pool, &run).await.unwrap();
+            assert_eq!(state, RunState::Open { deleted: 1 }, "at {status}");
+            assert!(stored(&pool, &run).await.is_empty(), "at {status}");
+        }
+    }
+    }
+
+    /// The statuses of a run the service must not write: being scored, or ended.
+    const CLOSED_STATUSES: [&str; 3] = ["scoring", "done", "failed"];
+
+    /// A run id of its own for each status a test goes through, in one database.
+    fn run_at(status: &str) -> String {
+        format!("{RUN}-{status}")
+    }
+
+    /// The replayer's update of a run's status (`pipelines/src/replayer/run_registry.py`,
+    /// `_UPDATE_STATUS`): `finished_at` is set at `done` and `failed` only, so a run at
+    /// `scoring` still has it null. It takes the row lock of `replay_run`.
+    /// A status the CHECK of `replay_run.status` does not hold fails the test, naming it.
+    async fn set_status(db: impl sqlx::PgExecutor<'_>, replay_run_id: &str, status: &str) {
         sqlx::query!(
-            "UPDATE replay_run SET status = $2, finished_at = now() WHERE replay_run_id = $1",
+            "UPDATE replay_run \
+             SET status = $2, finished_at = CASE WHEN $2 IN ('done', 'failed') THEN now() END \
+             WHERE replay_run_id = $1",
             replay_run_id,
             status
         )
-        .execute(pool)
+        .execute(db)
         .await
-        .unwrap();
+        .unwrap_or_else(|error| panic!("status {status} was not set: {error}"));
     }
 
     database_test! {
@@ -656,19 +701,25 @@ mod tests {
     }
 
     database_test! {
-    async fn a_finished_run_read_again_keeps_the_rows_it_was_scored_on(pool: PgPool) {
-        // A detector restarted after a run reads it again from its start: the topic still
-        // holds it. Its rows were scored; a new build must not replace them.
-        register_run(&pool, EXPERIMENT, RUN).await;
-        let scored = detection(RUN, EXPERIMENT, 0);
-        insert_detection(&pool, &scored).await.unwrap();
-        finish(&pool, RUN, "done").await;
-        let before = stored(&pool, RUN).await;
-        let tracker = Arc::new(Mutex::new(Tracker::default()));
-        let status = read(&pool, &tracker, fixed_rate_run(RUN)).await;
-        assert_eq!(stored(&pool, RUN).await, before);
-        assert!(status.done);
-        assert_eq!((status.detections, status.error), (0, None));
+    async fn a_run_closed_to_writes_read_again_keeps_the_rows_it_is_scored_on(pool: PgPool) {
+        // A detector restarted during or after a run's score reads it again from its start:
+        // the topic still holds it. Its rows are being scored, or were; a new reading must not
+        // replace them.
+        for status in CLOSED_STATUSES {
+            let run = run_at(status);
+            register_run(&pool, EXPERIMENT, &run).await;
+            insert_detection(&pool, &detection(&run, EXPERIMENT, 0))
+                .await
+                .unwrap();
+            set_status(&pool, &run, status).await;
+            let before = stored(&pool, &run).await;
+            let tracker = Arc::new(Mutex::new(Tracker::default()));
+            let status_shown = read(&pool, &tracker, fixed_rate_run(&run)).await;
+            assert_eq!(stored(&pool, &run).await, before, "at {status}");
+            assert!(status_shown.done, "at {status}");
+            let written = (status_shown.detections, status_shown.error);
+            assert_eq!(written, (0, None), "at {status}");
+        }
     }
     }
 
@@ -705,45 +756,56 @@ mod tests {
     }
 
     database_test! {
-    async fn insert_into_a_finished_run_is_refused_and_writes_nothing(pool: PgPool) {
-        register_run(&pool, EXPERIMENT, RUN).await;
-        finish(&pool, RUN, "failed").await;
-        let error = insert_detection(&pool, &detection(RUN, EXPERIMENT, 0)).await;
-        assert!(matches!(&error, Err(StoreError::RunNotOpen(run)) if run == RUN), "{error:?}");
-        assert!(stored(&pool, RUN).await.is_empty());
+    async fn insert_into_a_run_closed_to_writes_is_refused_and_writes_nothing(pool: PgPool) {
+        for status in CLOSED_STATUSES {
+            let run = run_at(status);
+            register_run(&pool, EXPERIMENT, &run).await;
+            set_status(&pool, &run, status).await;
+            let error = insert_detection(&pool, &detection(&run, EXPERIMENT, 0)).await;
+            assert!(
+                matches!(&error, Err(StoreError::RunNotOpen(refused)) if *refused == run),
+                "at {status}: {error:?}"
+            );
+            assert!(stored(&pool, &run).await.is_empty(), "at {status}");
+        }
     }
     }
 
     database_test! {
-    async fn a_run_finished_while_it_is_read_is_in_error_and_writes_no_more(pool: PgPool) {
-        // The replayer gave up (its wait timed out, or it was stopped) while the service was
-        // behind: what it detects after that is in no row, so the run cannot be scored.
-        register_run(&pool, EXPERIMENT, RUN).await;
-        let tracker = Arc::new(Mutex::new(Tracker::default()));
-        let mut messages = fixed_rate_run(RUN);
-        let rest = messages.split_off(3);
-        read(&pool, &tracker, messages).await;
-        finish(&pool, RUN, "failed").await;
-        let status = read(&pool, &tracker, rest).await;
-        let error = status.error.unwrap();
-        assert!(error.starts_with(&format!("detection 1 was not written: replay run {RUN} is no longer open")), "{error}");
-        assert!(!status.done);
-        assert_eq!(status.detections, 1);
-        let rows = stored(&pool, RUN).await;
-        assert_eq!(rows.iter().map(|row| row.sequence).collect::<Vec<_>>(), [0]);
+    async fn a_run_closed_while_it_is_read_is_in_error_and_writes_no_more(pool: PgPool) {
+        // The service was behind when the replayer moved on: it began the score (`scoring`),
+        // gave up (its wait timed out, or it was stopped) or ended the run. What the service
+        // detects after that is in no row, so the run cannot be scored.
+        for status in CLOSED_STATUSES {
+            let run = run_at(status);
+            register_run(&pool, EXPERIMENT, &run).await;
+            let tracker = Arc::new(Mutex::new(Tracker::default()));
+            let mut messages = fixed_rate_run(&run);
+            let rest = messages.split_off(3);
+            read(&pool, &tracker, messages).await;
+            set_status(&pool, &run, status).await;
+            let shown = read(&pool, &tracker, rest).await;
+            let error = shown.error.unwrap_or_default();
+            let expected = format!("detection 1 was not written: replay run {run} is no longer open");
+            assert!(error.starts_with(&expected), "at {status}: {error}");
+            assert!(!shown.done, "at {status}");
+            assert_eq!(shown.detections, 1, "at {status}");
+            let rows = stored(&pool, &run).await;
+            let sequences: Vec<_> = rows.iter().map(|row| row.sequence).collect();
+            assert_eq!(sequences, [0], "at {status}");
+        }
     }
     }
 
-    /// The replayer's UPDATE that finishes a run, left uncommitted: its row lock is held.
-    async fn finishing(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    /// The replayer's update of `replay_run` to `status`, left uncommitted: its row lock is
+    /// held.
+    async fn closing(
+        pool: &PgPool,
+        replay_run_id: &str,
+        status: &str,
+    ) -> sqlx::Transaction<'static, sqlx::Postgres> {
         let mut replayer = pool.begin().await.unwrap();
-        sqlx::query!(
-            "UPDATE replay_run SET status = 'failed', finished_at = now() WHERE replay_run_id = $1",
-            RUN
-        )
-        .execute(&mut *replayer)
-        .await
-        .unwrap();
+        set_status(&mut *replayer, replay_run_id, status).await;
         replayer
     }
 
@@ -777,32 +839,38 @@ mod tests {
     }
 
     database_test! {
-    async fn an_insert_racing_the_replayer_s_finish_waits_for_it_then_writes_nothing(pool: PgPool) {
-        register_run(&pool, EXPERIMENT, RUN).await;
-        let replayer = finishing(&pool).await;
-        let writer = pool.clone();
-        let insert = tokio::spawn(async move {
-            insert_detection(&writer, &detection(RUN, EXPERIMENT, 0)).await
-        });
-        wait_until_blocked(&pool, &insert).await;
-        replayer.commit().await.unwrap();
-        let error = insert.await.unwrap();
-        assert!(matches!(&error, Err(StoreError::RunNotOpen(_))), "{error:?}");
-        assert!(stored(&pool, RUN).await.is_empty());
+    async fn an_insert_racing_the_replayer_s_close_waits_for_it_then_writes_nothing(pool: PgPool) {
+        // `scoring` is the race the status exists for (the replayer is about to read the rows);
+        // `failed` is the replayer giving up while the service writes.
+        for status in ["scoring", "failed"] {
+            let run = run_at(status);
+            register_run(&pool, EXPERIMENT, &run).await;
+            let replayer = closing(&pool, &run, status).await;
+            let (writer, inserted) = (pool.clone(), detection(&run, EXPERIMENT, 0));
+            let insert = tokio::spawn(async move { insert_detection(&writer, &inserted).await });
+            wait_until_blocked(&pool, &insert).await;
+            replayer.commit().await.unwrap();
+            let error = insert.await.unwrap();
+            assert!(matches!(&error, Err(StoreError::RunNotOpen(_))), "at {status}: {error:?}");
+            assert!(stored(&pool, &run).await.is_empty(), "at {status}");
+        }
     }
     }
 
     database_test! {
-    async fn an_open_run_racing_the_replayer_s_finish_waits_for_it_then_deletes_nothing(pool: PgPool) {
-        register_run(&pool, EXPERIMENT, RUN).await;
-        insert_detection(&pool, &detection(RUN, EXPERIMENT, 0)).await.unwrap();
-        let replayer = finishing(&pool).await;
-        let writer = pool.clone();
-        let opened = tokio::spawn(async move { open_run(&writer, RUN).await });
-        wait_until_blocked(&pool, &opened).await;
-        replayer.commit().await.unwrap();
-        assert_eq!(opened.await.unwrap().unwrap(), RunState::Finished);
-        assert_eq!(stored(&pool, RUN).await.len(), 1);
+    async fn an_open_run_racing_the_replayer_s_close_waits_for_it_then_deletes_nothing(pool: PgPool) {
+        for status in ["scoring", "failed"] {
+            let run = run_at(status);
+            register_run(&pool, EXPERIMENT, &run).await;
+            insert_detection(&pool, &detection(&run, EXPERIMENT, 0)).await.unwrap();
+            let replayer = closing(&pool, &run, status).await;
+            let (writer, opening) = (pool.clone(), run.clone());
+            let opened = tokio::spawn(async move { open_run(&writer, &opening).await });
+            wait_until_blocked(&pool, &opened).await;
+            replayer.commit().await.unwrap();
+            assert_eq!(opened.await.unwrap().unwrap(), RunState::Closed, "at {status}");
+            assert_eq!(stored(&pool, &run).await.len(), 1, "at {status}");
+        }
     }
     }
 

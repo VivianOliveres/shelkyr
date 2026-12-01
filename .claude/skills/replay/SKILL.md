@@ -208,9 +208,8 @@ registered under the topic's value subject (`contract.SUBJECT`). The key is empt
   with the same rows once, and never while the replayer reads them. A run found `scoring`,
   `done` or `failed` at its start is followed without writing; one found so at an insert
   is in error. A run unknown to its database is an error (the service is not on the
-  replayer's database). Until `service-anomaly-detector` makes that change, it checks
-  `finished_at` null instead, which `scoring` keeps null: it can still write a run being
-  scored.
+  replayer's database). `service-anomaly-detector` binds the two writable statuses into
+  each writing statement (`src/store.rs`, `WRITABLE_STATUSES`).
 - An algorithm and its parameters come from the `[detector]` section of the experiment;
   an unknown algorithm or key is an error of the run, never a default.
 - A service that is behind when the next reset deletes the records it was reading resets

@@ -356,7 +356,7 @@ impl Reader {
     }
 
     /// A run starts, or is read again from its start: its earlier rows go first, unless it
-    /// is finished (`store.rs` says why).
+    /// is closed to writes (`store.rs` says why).
     fn start(&mut self, started: &Started, replay_run_id: &str, at: (i64, u32)) {
         self.run_started = Some(Instant::now());
         log_start(started, &lock(&self.tracker), at);
@@ -368,7 +368,7 @@ impl Reader {
                     deleted, "detections of an earlier reading of this run deleted"
                 );
             }
-            Ok(RunState::Finished) => self.read_only(replay_run_id),
+            Ok(RunState::Closed) => self.read_only(replay_run_id),
             Ok(RunState::Unknown) => self.fail(replay_run_id, unknown_run(replay_run_id), None),
             Err(error) => self.fail(
                 replay_run_id,
@@ -381,7 +381,8 @@ impl Reader {
     fn read_only(&self, replay_run_id: &str) {
         info!(
             replay_run_id,
-            "replay run finished in the database: read again without writing"
+            "replay run closed to writes in the database (scoring, done or failed): read again \
+             without writing"
         );
         lock(&self.tracker).record_read_only(replay_run_id);
     }
@@ -1269,15 +1270,16 @@ mod tests {
     }
 
     #[test]
-    fn finished_run_read_again_writes_nothing_and_logs_why() {
+    fn closed_run_read_again_writes_nothing_and_logs_why() {
         let harness = Harness::new();
-        let mut reader = harness.reader_with(false, false, RunState::Finished);
+        let mut reader = harness.reader_with(false, false, RunState::Closed);
         let logs = captured(Level::INFO, || fixed_rate_run(&mut reader));
         assert!(harness.calls.lock().unwrap().inserted.is_empty());
         let status = harness.tracker.lock().unwrap().status("v");
         assert!(status.done);
         assert_eq!(status.error, None);
-        let why = "replay run finished in the database: read again without writing";
+        let why = "replay run closed to writes in the database (scoring, done or failed): read \
+                   again without writing";
         assert_eq!(lines(&logs, why).len(), 1);
     }
 

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH run AS (\n               SELECT status = ANY($2::text[]) AS open FROM replay_run\n               WHERE replay_run_id = $1\n               FOR SHARE\n           ), deleted AS (\n               DELETE FROM detection\n               WHERE replay_run_id = $1 AND EXISTS (SELECT 1 FROM run WHERE open)\n               RETURNING 1\n           )\n           SELECT (SELECT open FROM run) AS \"open?\",\n                  (SELECT count(*) FROM deleted) AS \"deleted!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "open?",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 1,
+        "name": "deleted!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "50dc5f1d30efccddb8cfb4a596ba4c0ba62afdf30e51390cabcf4a79372dd131"
+}

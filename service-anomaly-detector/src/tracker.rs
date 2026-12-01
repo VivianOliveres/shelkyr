@@ -60,7 +60,8 @@ pub struct Run {
     pub detections: u64,
     /// The first error of the run: a configuration refused or a write failed.
     pub error: Option<String>,
-    /// Finished in the database before this reading: followed, never written.
+    /// Closed to writes in the database (`scoring`, `done` or `failed`) at its start:
+    /// followed, never written.
     pub read_only: bool,
 }
 
@@ -200,7 +201,7 @@ impl Tracker {
         }
     }
 
-    /// Run `replay_run_id` was finished in the database before this reading:
+    /// Run `replay_run_id` was closed to writes in the database at its start:
     /// its rows stay as they are, and its detector writes nothing.
     pub fn record_read_only(&mut self, replay_run_id: &str) {
         if let Some(run) = self.current_mut(replay_run_id) {
