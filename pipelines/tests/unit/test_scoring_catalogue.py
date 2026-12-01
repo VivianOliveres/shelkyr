@@ -9,11 +9,13 @@ from replayer_bronze import at
 from scoring import catalogue
 from scoring.catalogue import (
     CATALOGUE_FILE,
+    DAY_SCENARIOS,
     CatalogueError,
     catalogue_path,
     find_scenario,
     read_catalogue,
     render,
+    select_scenarios,
 )
 from scoring.detection import Incident
 from scoring.scenarios import (
@@ -222,3 +224,89 @@ def test_the_committed_catalogue_counts_every_incident_once_in_each_kind():
     }
 
     assert by_kind[ScenarioKind.DAY] == by_kind[ScenarioKind.INCIDENT] > 0
+
+
+def by_name() -> dict[str, Scenario]:
+    """The derived scenarios, the day scenarios last and in reverse: `days` sorts them."""
+    scenarios = derived()
+    ordered = [s for s in scenarios if s.kind is ScenarioKind.INCIDENT] + [
+        s for s in reversed(scenarios) if s.kind is ScenarioKind.DAY
+    ]
+    return {scenario.name: scenario for scenario in ordered}
+
+
+def test_select_scenarios_returns_the_named_ones_in_the_order_given():
+    selected = select_scenarios(["2021-03-04-02", "2021-03-04-01"], by_name())
+
+    assert [s.name for s in selected] == ["2021-03-04-02", "2021-03-04-01"]
+
+
+def test_select_scenarios_days_gives_every_day_scenario_by_day():
+    selected = select_scenarios([DAY_SCENARIOS], by_name())
+
+    assert DAY_SCENARIOS == "days"
+    assert [s.name for s in selected] == ["2021-03-04-day", "2021-03-05-day"]
+
+
+def test_select_scenarios_mixes_names_and_days_in_the_order_given():
+    selected = select_scenarios(["2021-03-04-01", DAY_SCENARIOS], by_name())
+
+    assert [s.name for s in selected] == ["2021-03-04-01", "2021-03-04-day", "2021-03-05-day"]
+
+
+def test_select_scenarios_with_an_unknown_name_raises_naming_it_and_its_day():
+    with pytest.raises(
+        CatalogueError,
+        match=r"^No scenario '2021-03-05-07' in the catalogue\. Expected a name such as "
+        r"\['2021-03-05-day'\], or 'days'$",
+    ):
+        select_scenarios(["2021-03-04-01", "2021-03-05-07"], by_name())
+
+
+@pytest.mark.parametrize(
+    ("tokens", "twice"),
+    [
+        (["2021-03-04-01", "2021-03-04-01"], "2021-03-04-01"),
+        (["2021-03-05-day", "days"], "2021-03-05-day"),
+    ],
+)
+def test_select_scenarios_naming_a_scenario_twice_raises_naming_it(tokens, twice):
+    with pytest.raises(CatalogueError) as raised:
+        select_scenarios(tokens, by_name())
+
+    assert str(raised.value) == f"Scenario(s) ['{twice}'] named twice. Expected each scenario once"
+
+
+def test_select_scenarios_of_an_empty_list_raises():
+    with pytest.raises(CatalogueError, match="^No scenario given"):
+        select_scenarios([], by_name())
+
+
+@pytest.fixture
+def committed_like(tmp_path, monkeypatch):
+    path = write(tmp_path, render(derived()))
+    monkeypatch.setattr(catalogue, "catalogue_path", lambda: path)
+    return path
+
+
+def test_main_prints_the_names_a_list_resolves_to_one_per_line(committed_like, capsys):
+    assert catalogue.main(["2021-03-04-02", DAY_SCENARIOS]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == "2021-03-04-02\n2021-03-04-day\n2021-03-05-day\n"
+    assert captured.err == ""
+
+
+def test_main_with_an_unknown_name_exits_2_printing_nothing_to_stdout(committed_like, capsys):
+    assert catalogue.main(["2021-03-04-02", "nope"]) == 2
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("scoring.catalogue: No scenario 'nope' in the catalogue.")
+
+
+def test_main_without_arguments_reads_the_command_line(committed_like, capsys, monkeypatch):
+    monkeypatch.setattr(catalogue.sys, "argv", ["scoring.catalogue", "2021-03-04-01"])
+
+    assert catalogue.main() == 0
+    assert capsys.readouterr().out == "2021-03-04-01\n"

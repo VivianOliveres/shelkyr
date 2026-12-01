@@ -31,6 +31,18 @@ step name *args:
 replay experiment *args:
     experiment="$(realpath -- {{quote(experiment)}})" && cd pipelines/src && uv run python -m replayer "$experiment" {{args}}
 
+# Replay one experiment on a list of scenarios, one after the other, stopping at the first failure: `just replay-scenarios experiments/fixed-rate-15min.toml 2021-03-04-02 2021-03-04-04` (`days`: every day scenario). The whole list is checked against the catalogue first
+replay-scenarios experiment +scenarios:
+    experiment="$(realpath -- {{quote(experiment)}})" && cd pipelines/src && \
+    names="$(uv run python -m scoring.catalogue {{scenarios}})" && \
+    for name in $names; do \
+        uv run python -m replayer "$experiment" --scenario "$name" || { status=$?; echo "replay-scenarios: stopped at $name (exit $status)" >&2; exit "$status"; }; \
+    done
+
+# An experiment's result over a list of scenarios, its latest done run on each pooled: `just aggregate experiments/fixed-rate-15min.toml 2021-03-04-02 2021-03-04-04` (`days`: every day scenario; `--allow-excluded` for an experiment kept out of report tables)
+aggregate experiment +args:
+    experiment="$(realpath -- {{quote(experiment)}})" && cd pipelines/src && uv run python -m scoring.aggregate "$experiment" {{args}}
+
 # Write the catalogue of replay scenarios, scenarios/bank.toml, from the labels (needs `just up`)
 scenarios:
     cd pipelines/src && uv run python -m scoring.build_catalogue

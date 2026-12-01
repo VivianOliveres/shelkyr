@@ -7,6 +7,7 @@ the minute here (seconds, `- MS`) is a boundary test."""
 
 from datetime import timedelta
 
+import numpy as np
 import pytest
 from replayer_bronze import at
 
@@ -20,11 +21,15 @@ from scoring.detection import (
     Detection,
     DetectionOutsideReplayError,
     Incident,
+    OverlappingWindowsError,
     Verdict,
     _normal_period,
     cut_incidents,
     match_detections,
     matching_record,
+    outcome_breakdown,
+    pool_scores,
+    require_disjoint_windows,
     require_whole_detection_windows,
     score_detections,
     scoring_params,
@@ -435,4 +440,186 @@ def test_matching_record_of_a_miss_has_no_match_and_no_delay():
         "detected": False,
         "matched_sequence": None,
         "delay_s": None,
+    }
+
+
+# Pooling (`.claude/decisions/evaluation.md`, 2026-12-01). Two runs of unequal size on
+# 2021-03-12: a quiet one, one incident found; a busy one, three incidents, one found.
+QUIET = ReplayWindow(at(12, 0), at(12, 2))  # 2 hours
+BUSY = ReplayWindow(at(12, 10), at(12, 14))  # 4 hours
+C = Incident(at(12, 1), "IG01", "high CPU usage")
+D = Incident(at(12, 12), "Redis01", "high memory usage")
+
+
+def unbalanced() -> tuple:
+    """The quiet run (C found 2 min late, one false positive) and the busy run (A found
+    1 min late, B and D missed, two false positives)."""
+    quiet = score_detections([C], [detection(0, 1, 2), detection(1, 0, 10)], QUIET)
+    busy = score_detections(
+        [A, B, D], [detection(0, 10, 13), detection(1, 11, 30), detection(2, 13, 30)], BUSY
+    )
+    return quiet, busy
+
+
+def test_pool_of_one_run_has_the_run_metrics():
+    quiet, _ = unbalanced()
+
+    pooled = pool_scores([quiet])
+
+    assert (pooled.metrics, pooled.undefined) == (quiet.metrics, quiet.undefined)
+
+
+def test_pool_rate_is_over_every_incident_not_the_mean_of_the_run_rates():
+    quiet, busy = unbalanced()
+
+    pooled = pool_scores([quiet, busy])
+
+    rates = [quiet.metrics["detection.rate"], busy.metrics["detection.rate"]]
+    assert rates == [1.0, pytest.approx(1 / 3)]
+    assert pooled.metrics["detection.incidents"] == 4
+    assert pooled.metrics["detection.incidents_detected"] == 2
+    assert pooled.metrics["detection.rate"] == 0.5  # 2 of 4 incidents
+    assert pooled.metrics["detection.rate"] != pytest.approx(np.mean(rates))  # 2/3
+
+
+def test_pool_false_positives_per_hour_are_over_the_summed_normal_period():
+    quiet, busy = unbalanced()
+
+    pooled = pool_scores([quiet, busy]).metrics
+
+    quiet_normal = 2 - 16 / 60  # one detection window of 16 minutes
+    busy_normal = 4 - (28 + 16) / 60  # A and B overlap: 10:11 to 10:39, then D
+    assert pooled["detection.normal_period_hours"] == pytest.approx(quiet_normal + busy_normal)
+    assert pooled["detection.replayed_hours"] == 6.0
+    assert pooled["detection.false_positives"] == 3
+    assert pooled["detection.false_positives_per_hour"] == pytest.approx(
+        3 / (quiet_normal + busy_normal)
+    )
+    mean_of_rates = np.mean(
+        [
+            quiet.metrics["detection.false_positives_per_hour"],
+            busy.metrics["detection.false_positives_per_hour"],
+        ]
+    )
+    assert pooled["detection.false_positives_per_hour"] != pytest.approx(mean_of_rates)
+
+
+def test_pool_delay_quantiles_are_over_every_detected_incident():
+    quiet = score_detections([C], [detection(0, 1, 10)], QUIET)  # 10 minutes late
+    busy = score_detections(
+        [A, D], [detection(0, 10, 13), detection(1, 12, 1)], BUSY
+    )  # 1 minute late each
+
+    pooled = pool_scores([quiet, busy]).metrics
+
+    delays = [600.0, 60.0, 60.0]
+    assert pooled["detection.delay_median_s"] == 60.0
+    assert pooled["detection.delay_p90_s"] == pytest.approx(float(np.quantile(delays, 0.9)))
+    per_run_p90 = [quiet.metrics["detection.delay_p90_s"], busy.metrics["detection.delay_p90_s"]]
+    assert pooled["detection.delay_p90_s"] != pytest.approx(np.quantile(per_run_p90, 0.9))
+
+
+def twenty_incidents(day: int, found: int):
+    """A 12-hour run of 2021-03-<day> with 20 incidents 30 minutes apart, the first `found`
+    of them detected one minute late."""
+    incidents = [
+        Incident(at(day, 0, 10) + i * timedelta(minutes=30), "IG01", "x") for i in range(20)
+    ]
+    detections = [
+        Detection(i, incident.t0 + timedelta(minutes=1), "skeleton", None)
+        for i, incident in enumerate(incidents[:found])
+    ]
+    return score_detections(incidents, detections, ReplayWindow(at(day, 0), at(day, 12)))
+
+
+def test_pool_interval_is_resampled_over_the_pooled_incidents():
+    mostly, rarely = twenty_incidents(12, 15), twenty_incidents(13, 5)
+
+    pooled = pool_scores([mostly, rarely]).metrics
+
+    low, high = bootstrap_ci(
+        lambda _labels, scores: float(np.mean(scores)),
+        np.ones(40),
+        np.array([1.0] * 15 + [0.0] * 5 + [1.0] * 5 + [0.0] * 15),  # earliest window first
+        n_resamples=BOOTSTRAP_RESAMPLES,
+        seed=BOOTSTRAP_SEED,
+        confidence=BOOTSTRAP_CONFIDENCE,
+    )
+    assert pooled["detection.rate"] == 0.5
+    assert (pooled["detection.rate_ci_low"], pooled["detection.rate_ci_high"]) == (low, high)
+    for bound in ("detection.rate_ci_low", "detection.rate_ci_high"):
+        runs = [mostly.metrics[bound], rarely.metrics[bound]]
+        assert pooled[bound] not in runs
+        assert pooled[bound] != pytest.approx(np.mean(runs), abs=0.01)
+
+
+def test_pool_counts_every_verdict_of_every_run():
+    quiet, busy = unbalanced()
+
+    pooled = pool_scores([busy, quiet])
+
+    assert pooled.metrics["detection.detections"] == 5
+    assert pooled.metrics["detection.matches"] == 2
+    assert pooled.metrics["detection.duplicates"] == 0
+    assert [o.incident for o in pooled.outcomes] == [C, A, B, D]
+    assert pooled.scores == (quiet, busy)
+    assert pooled.verdicts == quiet.verdicts + busy.verdicts
+
+
+def test_pool_does_not_depend_on_the_order_of_the_runs():
+    quiet, busy = unbalanced()
+
+    assert pool_scores([busy, quiet]) == pool_scores([quiet, busy])
+
+
+def test_pool_of_runs_without_incident_leaves_the_rate_undefined():
+    empty = score_detections([], [detection(0, 0, 10)], QUIET)
+
+    pooled = pool_scores([empty])
+
+    assert "detection.rate" not in pooled.metrics
+    assert pooled.undefined.get("detection.rate") == "no incident has its t0 in the replayed window"
+
+
+def test_pool_of_no_run_raises():
+    with pytest.raises(ValueError, match="^No replay run to pool"):
+        pool_scores([])
+
+
+def test_pool_of_overlapping_runs_raises_naming_both_windows():
+    quiet, _ = unbalanced()
+    overlapping = score_detections([], [], ReplayWindow(at(12, 1, 30), at(12, 3)))
+
+    with pytest.raises(OverlappingWindowsError, match=r"a run on \[2021-03-11T16:00:00\+00:00"):
+        pool_scores([overlapping, quiet])
+
+
+def test_windows_that_only_touch_are_disjoint():
+    require_disjoint_windows([("later", ReplayWindow(at(12, 2), at(12, 3))), ("earlier", QUIET)])
+
+
+def test_windows_sharing_a_millisecond_overlap_naming_them_earliest_first():
+    later = ReplayWindow(QUIET.end - MS, at(12, 3))
+
+    with pytest.raises(OverlappingWindowsError, match="^earlier .* and later .* overlap"):
+        require_disjoint_windows([("later", later), ("earlier", QUIET)])
+
+
+def test_outcome_breakdown_counts_detected_and_missed_per_reason_and_component():
+    quiet, busy = unbalanced()
+
+    breakdown = outcome_breakdown(pool_scores([quiet, busy]).outcomes)
+
+    assert breakdown == {
+        "reason": {
+            "high CPU usage": {"incidents": 2, "detected": 2, "missed": 0},
+            "high memory usage": {"incidents": 1, "detected": 0, "missed": 1},
+            "network latency": {"incidents": 1, "detected": 0, "missed": 1},
+        },
+        "component": {
+            "IG01": {"incidents": 1, "detected": 1, "missed": 0},
+            "Mysql02": {"incidents": 1, "detected": 0, "missed": 1},
+            "Redis01": {"incidents": 1, "detected": 0, "missed": 1},
+            "Tomcat01": {"incidents": 1, "detected": 1, "missed": 0},
+        },
     }

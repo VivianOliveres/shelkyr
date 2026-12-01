@@ -27,6 +27,8 @@ from replayer.replay import ReplayResult, ReplayTerminated, ScoredRunWithoutScen
 from replayer.run_registry import RunStatus
 from replayer.wait import DETECTOR, WAIT_TIMEOUT_S, FetchError, Service
 from scoring.catalogue import CatalogueError, render
+from scoring.detection import OverlappingWindowsError
+from scoring.experiment_result import ExcludedExperimentError, MissingRunsError
 from scoring.replay_run import ScoringRunMismatchError, check_replay_window, score_replay_run
 from scoring.scenarios import Scenario, ScenarioError, ScenarioKind
 from storage.datasets import DatasetContractError
@@ -404,6 +406,9 @@ NOT_EXPECTED: dict[type[BaseException], str] = {
     ScenarioError: "raised while building the catalogue, not by a replay",
     ScoringRunMismatchError: "an invariant of the code: a bug",
     DatasetContractError: "a dataset breaking its registry contract: a bug",
+    OverlappingWindowsError: "raised by the aggregation of runs (scoring.aggregate), not a replay",
+    MissingRunsError: "raised by the aggregation (scoring.aggregate.EXPECTED_ERRORS)",
+    ExcludedExperimentError: "raised by the aggregation (scoring.aggregate.EXPECTED_ERRORS)",
 }
 
 

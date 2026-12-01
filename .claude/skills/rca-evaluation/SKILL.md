@@ -127,6 +127,14 @@ fewer than ten. Report counts beside every share, a bootstrap interval resampled
 incident, and per-reason and per-component tables as counts. A difference inside the
 interval is not a result.
 
+An experiment's result over several scenarios pools their incidents, never averages their
+runs (`.claude/decisions/evaluation.md`, 2026-12-01): `just aggregate <experiment>
+<scenario>... | days` takes the latest `done` run of the experiment on each scenario,
+refuses a list with a scenario lacking one, re-scores each run from its `detection` rows and
+computes every metric once on the pool (`pool_scores` in the scoring module). An experiment
+kept out of report tables (`EXCLUDED_EXPERIMENTS`, `pipelines/src/scoring/experiment_result.py`)
+is refused unless `--allow-excluded` is given, and its result then says so.
+
 **13. Read the misses.** For missed incidents, false positives and wrong root causes, look
 at the telemetry around the time and say what they share (a reason, a component without
 logs or traces, an overlap with the previous incident).

@@ -22,6 +22,9 @@ rows, and an `experiment` row only if the test created it.
   before it is scored, since the rows are not the ones the detector reported.
 - A scored replay whose scenario cuts a detection window (one built by hand: the catalogue
   holds none) is refused before anything is touched.
+- The result of an experiment over the scenarios replayed (`scoring.experiment_result`): it
+  pools the latest done run of each, re-scored from its rows to the score its replay logged,
+  and logs one MLflow run, which the test removes with the replays.
 """
 
 import dataclasses
@@ -63,6 +66,14 @@ from replayer.window import ReplayWindow
 from scoring import replay_run as scoring_replay_run
 from scoring.catalogue import catalogue_path, read_catalogue
 from scoring.detection import WINDOW_AFTER_T0, WINDOW_BEFORE_T0, CutWindowError, Detection
+from scoring.experiment_result import (
+    BREAKDOWN_ARTIFACT,
+    RESULT_MLFLOW_EXPERIMENT,
+    ExperimentResult,
+    ResultRequest,
+    compute_result,
+    log_result,
+)
 from scoring.replay_run import MATCHING_ARTIFACT, DetectionCountError, read_detections
 from scoring.scenarios import SCENARIO_LEAD, Scenario, ScenarioKind
 from steps.normalize_bank import LABELS
@@ -689,3 +700,57 @@ def test_scored_replay_cutting_a_detection_window_is_refused_before_anything(con
         replay(scored_request(skeleton, cut), nobody)
 
     assert (watermarks(config), run_count(config, skeleton)) == before
+
+
+def result_of(config: Config, request: ResultRequest) -> ExperimentResult:
+    with psycopg.connect(config.database_url or "", autocommit=True) as db:
+        return compute_result(db, S3Client.from_config(config), request)
+
+
+def test_result_over_the_replayed_scenarios_pools_their_runs_and_logs_one_run(
+    config, replays, skeleton
+):
+    request = ResultRequest(skeleton, tuple(replays.scenarios))
+    result = result_of(config, request)
+    mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    run_id = log_result(result)
+    try:
+        logged = mlflow.get_run(run_id)
+        listed = [a.path for a in mlflow.MlflowClient().list_artifacts(run_id, "result")]
+        breakdown = mlflow.artifacts.load_dict(f"runs:/{run_id}/{BREAKDOWN_ARTIFACT}")
+    finally:
+        mlflow.delete_run(run_id)
+
+    ids = [r.replay_run_id for r in replays.results]
+    assert [run.replay_run_id for run in result.runs] == ids
+    incidents = sum(scenario.expected_incidents for scenario in replays.scenarios)
+    assert result.pooled.metrics["detection.incidents"] == incidents
+    assert result.pooled.metrics["detection.detections"] == 0  # the skeleton detects nothing
+    assert result.pooled.metrics["detection.rate"] == 0.0
+    experiment = mlflow.get_experiment(logged.info.experiment_id)
+    assert experiment.name == RESULT_MLFLOW_EXPERIMENT
+    assert logged.data.tags["experiment_id"] == skeleton.experiment_id
+    assert logged.data.tags["report_excluded"] == "false"
+    assert logged.data.params["replay_run_ids"] == ",".join(ids)
+    assert logged.data.params["scenarios"] == ",".join(REPLAYED)
+    assert logged.data.metrics["detection.incidents"] == incidents
+    assert sorted(listed) == [
+        "result/breakdown.json",
+        "result/runs.json",
+        "result/table.txt",
+    ]
+    assert sum(c["missed"] for c in breakdown["reason"].values()) == incidents
+
+
+def test_result_takes_the_latest_of_two_runs_and_rescores_it_to_its_logged_score(
+    config, fixed_rate
+):
+    result = result_of(config, ResultRequest(fixed_rate.experiment, (fixed_rate.scenario,)))
+
+    (run,) = result.runs
+    assert run.replay_run_id == fixed_rate.results[1].replay_run_id
+    mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    logged = mlflow.get_run(run.replay_run_id).data.metrics
+    assert result.pooled.metrics == {
+        name: value for name, value in logged.items() if name.startswith("detection.")
+    }

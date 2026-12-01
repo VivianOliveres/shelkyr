@@ -62,6 +62,7 @@ Python trains and benchmarks; Rust serves. Why, and the build order:
 | replay runs, their status and their detections | the Postgres tables `replay_run` and `detection` |
 | status and counts of a pipeline step | not created yet: a Postgres table; until then the object store, listed now |
 | past experiments and backtests | MLflow |
+| experiments kept out of report tables | `EXCLUDED_EXPERIMENTS` in `pipelines/src/scoring/experiment_result.py` |
 | why something is the way it is | `.claude/decisions/` |
 
 ## Environment

@@ -71,7 +71,7 @@ def check_replay_window(s3: S3Client, window: ReplayWindow, expected_incidents: 
     incidents, missing = read_incidents(s3, window)
     require_labelled_dataset_days(s3, missing)
     require_whole_detection_windows(incidents, window)
-    _require_expected(len(incidents_inside(incidents, window)), expected_incidents, window)
+    require_expected_incidents(len(incidents_inside(incidents, window)), expected_incidents, window)
 
 
 def read_detections(db: Any, replay_run_id: str) -> list[Detection]:
@@ -110,7 +110,9 @@ def score_replay_run(  # noqa: PLR0913 - the clients are bound once by the repla
         )
     score = score_detections(incidents, detections, window)
     # Checked before the reset too: here it catches labels rewritten during the replay.
-    _require_expected(int(score.metrics["detection.incidents"]), expected_incidents, window)
+    require_expected_incidents(
+        int(score.metrics["detection.incidents"]), expected_incidents, window
+    )
     log_score(score, missing_days)
     metrics = score.metrics
     logger.info(
@@ -127,8 +129,9 @@ def score_replay_run(  # noqa: PLR0913 - the clients are bound once by the repla
     return score
 
 
-def _require_expected(found: int, expected: int, window: ReplayWindow) -> None:
-    """The one check of a scenario's count."""
+def require_expected_incidents(found: int, expected: int, window: ReplayWindow) -> None:
+    """The one check of a scenario's count: raises `ExpectedIncidentsError` unless `found`, the
+    incidents scored in `window`, is `expected`."""
     if found != expected:
         raise ExpectedIncidentsError(
             f"{found} incident(s) in [{window.start}, {window.end}), the scenario expects "

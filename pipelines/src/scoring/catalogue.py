@@ -2,12 +2,21 @@
 `just scenarios` (`scoring.build_catalogue`) and read to replay one (`just replay <experiment>
 --scenario <name>`).
 
+A list of scenarios (`select_scenarios`) names each one, or says `days` for the day
+scenarios. Run as a module, it prints the names a list resolves to, one per line, and exits
+2 on a name the catalogue does not hold: `just replay-scenarios` checks its whole list so
+before the first replay.
+
+    python -m scoring.catalogue days 2021-03-04-02
+
 It holds windows and counts only. This module reads the file, never the labels, so the
 replayer's entry point can resolve a scenario without reaching them; an integration test
 holds that the committed file equals what the labels give.
 """
 
+import sys
 import tomllib
+from collections.abc import Sequence
 from datetime import date, datetime
 from pathlib import Path
 
@@ -22,6 +31,8 @@ from scoring.scenarios import (
 from storage.paths import partition_timezone
 
 CATALOGUE_FILE = Path("scenarios") / "bank.toml"  # from the repository root
+# In a list of scenarios, every day scenario of the catalogue (`select_scenarios`).
+DAY_SCENARIOS = "days"
 _FIELDS = (
     "name",
     "kind",
@@ -90,13 +101,44 @@ def find_scenario(name: str, path: Path) -> Scenario:
     """The scenario `name` of the catalogue at `path`."""
     scenarios = read_catalogue(path)
     if name not in scenarios:
-        day = name[:10]
-        same_day = sorted(known for known in scenarios if known.startswith(day))
         raise CatalogueError(
-            f"No scenario '{name}' in {path}. Expected a name such as "
-            f"{same_day or sorted(scenarios)[:3]}"
+            f"No scenario '{name}' in {path}. Expected a name such as {_examples(name, scenarios)}"
         )
     return scenarios[name]
+
+
+def _examples(name: str, scenarios: dict[str, Scenario]) -> list[str]:
+    """The scenarios of the day `name` starts with, or the first three of the catalogue."""
+    same_day = sorted(known for known in scenarios if known.startswith(name[:10]))
+    return same_day or sorted(scenarios)[:3]
+
+
+def select_scenarios(tokens: Sequence[str], scenarios: dict[str, Scenario]) -> list[Scenario]:
+    """The scenarios a list names, in its order: each token a scenario name, or
+    `DAY_SCENARIOS` for every day scenario of the catalogue, by day. Raises `CatalogueError`
+    for an empty list, an unknown name, or a scenario named twice."""
+    if not tokens:
+        raise CatalogueError(
+            f"No scenario given. Expected scenario names, or '{DAY_SCENARIOS}' for every day "
+            "scenario"  # pragma: no mutate - error wording
+        )
+    selected: list[Scenario] = []
+    for token in tokens:
+        if token == DAY_SCENARIOS:
+            days = [s for s in scenarios.values() if s.kind is ScenarioKind.DAY]
+            selected.extend(sorted(days, key=lambda scenario: scenario.day))
+        elif token in scenarios:
+            selected.append(scenarios[token])
+        else:
+            raise CatalogueError(
+                f"No scenario '{token}' in the catalogue. Expected a name such as "
+                f"{_examples(token, scenarios)}, or '{DAY_SCENARIOS}'"
+            )
+    names = [scenario.name for scenario in selected]
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    if repeated:
+        raise CatalogueError(f"Scenario(s) {repeated} named twice. Expected each scenario once")
+    return selected
 
 
 def _render_one(scenario: Scenario) -> str:
@@ -158,3 +200,20 @@ def _scenario(entry: dict, path: Path) -> Scenario:
         expected_incidents=entry["expected_incidents"],
         lead_shortened=entry["lead_shortened"],
     )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Print the names `argv` resolves to (`select_scenarios`), one per line: the command's
+    output, read by a recipe. Exit 2, the message on stderr, on a list the catalogue refuses."""
+    tokens = sys.argv[1:] if argv is None else argv
+    try:
+        selected = select_scenarios(tokens, read_catalogue(catalogue_path()))
+    except CatalogueError as error:
+        sys.stderr.write(f"scoring.catalogue: {error}\n")
+        return 2
+    sys.stdout.write("".join(f"{scenario.name}\n" for scenario in selected))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

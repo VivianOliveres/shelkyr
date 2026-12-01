@@ -17,7 +17,14 @@ just replay experiments/skeleton.toml --scenario 2021-03-04-02 [--speed 60] [--w
 just replay experiments/publish-only.toml \
     --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00
 just scenarios   # regenerate scenarios/bank.toml from the labels
+just replay-scenarios experiments/fixed-rate-15min.toml 2021-03-04-02 2021-03-04-04  # one after the other
+just aggregate experiments/fixed-rate-15min.toml 2021-03-04-02 2021-03-04-04  # the result
 ```
+
+`just replay-scenarios` checks the whole list against the catalogue (`days` names every day
+scenario), then replays one scenario after the other and stops at the first replay that
+fails, with its exit code. Day scenarios may be eval days: which ones to replay is the
+owner's call each time (question 3 below).
 
 A replay runs on a **scenario**, a named window of the catalogue `scenarios/bank.toml` that
 cuts no incident's detection window (`.claude/decisions/evaluation.md`, 2026-11-30;
@@ -53,7 +60,10 @@ number is produced. The replayer defines two ids and sends both to the services:
 | **experiment id** | one configuration under test: algorithms or models, their parameters and windows, the normal state used, the architecture (one algorithm, several, a cascade), the explainer's model and prompt | one experiment, many replay runs |
 | **replay run id** | one execution of an experiment on one time window | one per day replayed, and one per repeat |
 
-A result is compared across experiments and aggregated over the replay runs of one.
+A result is compared across experiments and aggregated over the replay runs of one: the
+latest `done` run on each scenario of a list, pooled (`just aggregate`; the rule is in
+`rca-evaluation`, rule 12). A run is recognised as a scenario's by its exact window, since
+`replay_run` stores the window and not the scenario's name.
 
 - An experiment is a configuration file in git, `experiments/<name>.toml`; its name is the
   file name, and its id a prefix of the SHA-256 of its canonical JSON (the parsed file plus

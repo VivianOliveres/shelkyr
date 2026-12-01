@@ -16,6 +16,9 @@ incident and the metrics out. It reads no label itself: the incidents arrive as 
   incidents scored are those whose t0 is inside `[start, end)`; any other is ignored.
   Scenarios (`scoring.scenarios`) are windows valid by construction.
 - The normal period is the replayed window minus the union of the detection windows.
+- An experiment's result pools the runs of several disjoint windows (`pool_scores`): their
+  incidents, detections and normal periods, each metric then computed once on the pool by
+  the same function as one run's (`.claude/decisions/evaluation.md`, 2026-12-01).
 
 A metric with no defined value (a rate over zero incidents, a delay with no detection) is
 absent from `metrics` and named in `undefined` with the reason: never a silent 0. The normal
@@ -24,7 +27,7 @@ end excluded.
 """
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -59,6 +62,10 @@ class DetectionOutsideReplayError(ValueError):
 
 class CutWindowError(ValueError):
     """A replayed window whose bound falls inside an incident's detection window."""
+
+
+class OverlappingWindowsError(ValueError):
+    """Windows to pool that share an instant: an incident of both would count twice."""
 
 
 @dataclass(frozen=True, order=True)
@@ -137,8 +144,79 @@ def score_detections(
     outcomes = tuple(
         IncidentOutcome(incident, matched.get(position)) for position, incident in enumerate(inside)
     )
-    metrics, undefined = _metrics(verdicts, outcomes, window)
+    replayed = window.end - window.start
+    metrics, undefined = _metrics(verdicts, outcomes, replayed, _normal_period(inside, window))
     return DetectionScore(window, verdicts, outcomes, metrics, undefined)
+
+
+@dataclass(frozen=True)
+class PooledScore:
+    """The scores of several replay runs pooled into one result
+    (`.claude/decisions/evaluation.md`, 2026-12-01)."""
+
+    scores: tuple[DetectionScore, ...]  # by window start
+    verdicts: tuple[DetectionVerdict, ...]  # every run's, in the order of `scores`
+    outcomes: tuple[IncidentOutcome, ...]  # every run's incidents, earliest first
+    metrics: dict[str, float]
+    undefined: dict[str, str]
+
+
+def pool_scores(scores: Sequence[DetectionScore]) -> PooledScore:
+    """Pool the incidents, the detections and the normal periods of several runs, then
+    compute each metric ONCE on the pool, by the function that computes one run's: a rate
+    over every incident, the interval resampled over every incident, the delay quantiles over
+    every detected incident, the false positives over the summed hours of normal period.
+    Never a mean of per-run metrics. Raises `OverlappingWindowsError` for runs whose windows
+    share an instant: their common incidents would count twice."""
+    if not scores:
+        raise ValueError("No replay run to pool. Expected at least one score")
+    ordered = sorted(scores, key=lambda score: score.window.start)
+    require_disjoint_windows([("a run on", score.window) for score in ordered])
+    verdicts = tuple(verdict for score in ordered for verdict in score.verdicts)
+    outcomes = tuple(outcome for score in ordered for outcome in score.outcomes)
+    replayed = sum((score.window.end - score.window.start for score in ordered), timedelta(0))
+    normal = sum(
+        (_normal_period([o.incident for o in score.outcomes], score.window) for score in ordered),
+        timedelta(0),
+    )
+    metrics, undefined = _metrics(verdicts, outcomes, replayed, normal)
+    return PooledScore(tuple(ordered), verdicts, outcomes, metrics, undefined)
+
+
+def require_disjoint_windows(named: Sequence[tuple[str, ReplayWindow]]) -> None:
+    """Raise `OverlappingWindowsError`, naming the first two, when two windows share an
+    instant (their ends are excluded)."""
+    ordered = sorted(named, key=lambda item: item[1].start)
+    for (first, earlier), (second, later) in zip(ordered, ordered[1:], strict=False):
+        if later.start < earlier.end:
+            raise OverlappingWindowsError(
+                f"{first} {_window_text(earlier)} and {second} {_window_text(later)} overlap: "
+                "the incidents of both would count twice. "  # pragma: no mutate - wording
+                "Expected disjoint windows"  # pragma: no mutate - error wording
+            )
+
+
+def outcome_breakdown(outcomes: Sequence[IncidentOutcome]) -> dict[str, dict[str, dict]]:
+    """Per reason and per component: incidents, detected and missed, as counts."""
+    return {
+        "reason": _counts_by(outcomes, lambda incident: incident.reason),
+        "component": _counts_by(outcomes, lambda incident: incident.component),
+    }
+
+
+def _counts_by(
+    outcomes: Sequence[IncidentOutcome], key: Callable[[Incident], str]
+) -> dict[str, dict[str, int]]:
+    incidents = Counter(key(outcome.incident) for outcome in outcomes)
+    detected = Counter(key(o.incident) for o in outcomes if o.match is not None)
+    return {
+        value: {
+            "incidents": count,
+            "detected": detected[value],
+            "missed": count - detected[value],
+        }
+        for value, count in sorted(incidents.items())
+    }
 
 
 def match_detections(
@@ -255,11 +333,13 @@ def _require_inside(detections: Sequence[Detection], window: ReplayWindow) -> No
 def _metrics(
     verdicts: tuple[DetectionVerdict, ...],
     outcomes: tuple[IncidentOutcome, ...],
-    window: ReplayWindow,
+    replayed: timedelta,
+    normal: timedelta,
 ) -> tuple[dict[str, float], dict[str, str]]:
+    """Every metric, from verdicts, outcomes and durations: one run's, or a pool's
+    (`pool_scores`). `normal`: the normal period of the replayed time."""
     detected = [outcome for outcome in outcomes if outcome.match is not None]
     counts = Counter(verdict.verdict for verdict in verdicts)
-    normal = _normal_period([outcome.incident for outcome in outcomes], window)
     metrics: dict[str, float] = {
         "detection.incidents": len(outcomes),
         "detection.incidents_detected": len(detected),
@@ -268,7 +348,7 @@ def _metrics(
         "detection.matches": counts[Verdict.MATCH],
         "detection.duplicates": counts[Verdict.DUPLICATE],
         "detection.false_positives": counts[Verdict.FALSE_POSITIVE],
-        "detection.replayed_hours": (window.end - window.start) / _HOUR,
+        "detection.replayed_hours": replayed / _HOUR,
         "detection.normal_period_hours": normal / _HOUR,
     }
     undefined: dict[str, str] = {}
@@ -328,6 +408,10 @@ def _utc(moment: datetime) -> datetime:
 
 def _iso(moment: datetime) -> str:
     return moment.astimezone(UTC).isoformat()
+
+
+def _window_text(window: ReplayWindow) -> str:
+    return f"[{_iso(window.start)}, {_iso(window.end)})"
 
 
 def _incident_record(incident: Incident) -> dict[str, str]:
