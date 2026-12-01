@@ -23,7 +23,9 @@ _INSERT_REPLAY_RUN = """
     VALUES (%s, %s, %s, %s, %s)
 """
 # `finished_at` marks the end of the whole replay run: `done` or a failure ends it;
-# `published` does not, since the wait and the score steps come after it.
+# `published` and `scoring` do not, since the wait and the score steps come after them.
+# The UPDATE takes the row lock: a service's write holding its share lock on the row is
+# waited for, and a write that waited for it sees the new status.
 _UPDATE_STATUS = """
     UPDATE replay_run SET status = %s, finished_at = CASE WHEN %s THEN now() END
     WHERE replay_run_id = %s
@@ -37,11 +39,15 @@ class ExperimentConflictError(RuntimeError):
 
 
 class RunStatus(StrEnum):
-    """The statuses of a replay run. `done`: every service under test reported the run done
-    and the run is scored; a run that waits for no service stays `published`, unscored."""
+    """The statuses of a replay run, in order: `started`, `published`, then for a scored run
+    `scoring` and `done`; `failed` from any of them. A run that waits for no service stays
+    `published`, unscored. `scoring`: every service under test reported the run done and its
+    rows are being read; a service writes a run only while it is `started` or `published`
+    (`.claude/decisions/architecture.md`, 2026-12-01). `done`: the run is scored."""
 
     STARTED = "started"
     PUBLISHED = "published"
+    SCORING = "scoring"
     DONE = "done"
     FAILED = "failed"
 

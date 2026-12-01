@@ -114,7 +114,12 @@ def test_insert_replay_run_writes_the_run_as_started_with_its_window():
 
 @pytest.mark.parametrize(
     ("status", "finished"),
-    [(RunStatus.PUBLISHED, False), (RunStatus.FAILED, True), (RunStatus.DONE, True)],
+    [
+        (RunStatus.PUBLISHED, False),
+        (RunStatus.SCORING, False),
+        (RunStatus.FAILED, True),
+        (RunStatus.DONE, True),
+    ],
 )
 def test_set_status_updates_the_run_and_ends_it_when_failed_or_done(status, finished):
     db = FakeConnection()
@@ -134,13 +139,14 @@ def test_set_status_of_an_unknown_run_raises():
 
 
 def test_run_status_values_are_those_the_check_constraint_of_the_table_accepts():
-    migration = REPO / "infra-local" / "migrations" / "000001_experiment_and_replay_run.up.sql"
+    # The constraint as the last up migration that defines it leaves it (000001, then 000005).
+    migrations = sorted((REPO / "infra-local" / "migrations").glob("*.up.sql"))
+    pattern = r"CHECK \(status IN \(([^)]*)\)\)"
+    found = [m for path in migrations for m in re.findall(pattern, path.read_text("utf-8"))]
 
-    match = re.search(r"CHECK \(status IN \(([^)]*)\)\)", migration.read_text(encoding="utf-8"))
-
-    assert match, "the CHECK constraint of replay_run.status moved"
-    accepted = {value.strip().strip("'") for value in match[1].split(",")}
-    assert accepted == {"started", "published", "done", "failed"}
+    assert found, "the CHECK constraint of replay_run.status moved"
+    accepted = {value.strip().strip("'") for value in found[-1].split(",")}
+    assert accepted == {"started", "published", "scoring", "done", "failed"}
     assert {status.value for status in RunStatus} == accepted
 
 

@@ -6,9 +6,10 @@ description: How a replay runs - the replayer resets the environment, publishes 
 # Replay
 
 **Status: the six steps are built** (`.claude/decisions/architecture.md`, 2026-11-27): the
-replayer resets, starts, publishes, closes, waits for the services under test and scores
-their detections, then leaves the run `done` (or `published`, unscored, when no service is
-under test). Root causes are not scored yet: there is no explainer.
+replayer resets, starts, publishes, closes, waits for the services under test, sets the run
+`scoring` and scores their detections, then leaves the run `done` (or `published`,
+unscored and never `scoring`, when no service is under test). Root causes are not scored
+yet: there is no explainer.
 
 ```
 just detector    # in another terminal, when the experiment has a [detector] section
@@ -112,7 +113,7 @@ A result is compared across experiments and aggregated over the replay runs of o
    A SIGTERM stops the replay only inside the steps it can interrupt (the reset, the
    publication, the wait, the score): one that arrives while the run's row is written (its insert, the
    failure handler) waits for the next such step, and a second SIGTERM is ignored, so the
-   row never stays `started` or `published` without `finished_at`.
+   row never stays `started`, `published` or `scoring` without `finished_at`.
 5. **Wait** (`replayer/wait.py`). The services under test come from the experiment file: a
    `[detector]` section puts `service-anomaly-detector` under test (`just detector`, its
    API on `127.0.0.1:$SHELKYR_ANOMALY_DETECTOR_PORT`); an experiment without one waits for
@@ -141,10 +142,15 @@ A result is compared across experiments and aggregated over the replay runs of o
    `replay_run.service_versions` and to MLflow (param `<service>.build_version`, metrics
    `<service>.messages_<signal>`, tag `<service>.build_committed`: `false` for a build with
    uncommitted changes (`.dirty`) or without git (`unknown`), which also logs a warning; it
-   is recorded, not refused, since development runs are dirty by nature); the run becomes
-   `done` with its `finished_at`. The status contract is the service's
-   source (`service-anomaly-detector/src/tracker.rs`, `Status`).
-6. **Score** (`scoring/replay_run.py`, definitions in `scoring/detection.py`). Read the
+   is recorded, not refused, since development runs are dirty by nature). The status
+   contract is the service's source (`service-anomaly-detector/src/tracker.rs`, `Status`).
+6. **Score** (`scoring/replay_run.py`, definitions in `scoring/detection.py`). Once every
+   service under test is accepted, and before any row is read, the run is set `scoring`,
+   `finished_at` still null (`.claude/decisions/architecture.md`, 2026-12-01): from then
+   on a service that follows the contract below writes nothing to the run, so one restarted
+   during the score cannot rewrite the rows being scored. The update takes the row lock, so
+   it waits for a service's write in progress. Only a run with a score step passes through
+   `scoring`. Then read the
    `detection` rows of this replay run id, score them against the labelled incidents with
    the ONE scoring module, and log to the replay's own MLflow run the `detection.*`
    metrics, the `scoring.*` params and the matching as the artifact
@@ -156,8 +162,9 @@ A result is compared across experiments and aggregated over the replay runs of o
    the run fails before anything is scored or logged (`DetectionCountError`): another
    writer on the run, or rows not committed when it was reported done. The reported count
    is also the metric `<service>.detections`.
-   The run becomes `done` only once scored, and `failed` if the score fails. The publishing
-   code never imports the label reader (`tests/unit/test_replayer_labels_guard.py`).
+   The run becomes `done`, with its `finished_at`, only once scored, and `failed` if the
+   score fails. The publishing code never imports the label reader
+   (`tests/unit/test_replayer_labels_guard.py`).
 
 ## The replay topic
 
@@ -194,11 +201,16 @@ registered under the topic's value subject (`contract.SUBJECT`). The key is empt
   rows it committed for the run) and `error` (null, or why the run cannot be valid). A run
   in error is never done. `/ready` answers only when its consumer runs and the broker and
   the database answer.
-- It writes a run only while that run's `replay_run` row has `finished_at` null, checked
-  on every write, and deletes the run's own rows when it processes the run's start
-  message: a run read again from its start ends with the same rows once. A finished run is
-  followed without writing; a run unknown to its database is an error (the service is not
-  on the replayer's database).
+- It writes a run (the delete of the run's own rows when it processes the run's start
+  message, each insert) only while that run's `replay_run` row is `started` or
+  `published`, checked in the writing statement under a share lock on the row
+  (`.claude/decisions/architecture.md`, 2026-12-01): a run read again from its start ends
+  with the same rows once, and never while the replayer reads them. A run found `scoring`,
+  `done` or `failed` at its start is followed without writing; one found so at an insert
+  is in error. A run unknown to its database is an error (the service is not on the
+  replayer's database). Until `service-anomaly-detector` makes that change, it checks
+  `finished_at` null instead, which `scoring` keeps null: it can still write a run being
+  scored.
 - An algorithm and its parameters come from the `[detector]` section of the experiment;
   an unknown algorithm or key is an error of the run, never a default.
 - A service that is behind when the next reset deletes the records it was reading resets

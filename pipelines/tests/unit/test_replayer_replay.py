@@ -381,12 +381,19 @@ def test_run_replay_writes_the_experiment_then_the_run_then_its_status(stack, ml
         ["UPDATE", "replay_run", "SET", "status"],
         ["UPDATE", "replay_run", "SET", "service_versions"],
         ["UPDATE", "replay_run", "SET", "status"],
+        ["UPDATE", "replay_run", "SET", "status"],
     ]
     assert stack.db.executed[2][1][0] == RUN_ID
     assert stack.db.executed[3][1] == ("published", False, RUN_ID)
     assert stack.db.executed[4][1][0].obj == {DETECTOR: VERSION}
     assert stack.db.executed[4][1][1] == RUN_ID
-    assert stack.db.executed[5][1] == ("done", True, RUN_ID)
+    assert stack.db.executed[5][1] == ("scoring", False, RUN_ID)
+    assert stack.db.executed[6][1] == ("done", True, RUN_ID)
+
+
+def statuses(stack: Stack) -> list[str]:
+    """The statuses the run's row was given, in order."""
+    return [params[0] for sql, params in stack.db.executed if "SET status" in sql]
 
 
 def test_run_replay_logs_the_run_to_mlflow(stack, mlflow):
@@ -591,15 +598,18 @@ def test_run_replay_of_an_experiment_with_a_detector_ends_done_with_its_version(
     assert mlflow.ended == "FINISHED"
 
 
-def test_run_replay_with_a_detector_scores_the_run_after_the_wait_then_marks_it_done(stack, mlflow):
+def test_run_replay_with_a_detector_scores_the_run_at_scoring_after_the_wait_then_marks_it_done(
+    stack, mlflow
+):
     result = run_replay(replay_request(), stack)
 
-    # Scored once, its row still `published` and its service versions already recorded.
+    # Scored once, its row already `scoring` (no service writes it any more), not yet
+    # finished, and its service versions recorded before.
     assert fake_scorer(stack).calls == [
-        (RUN_ID, fixture_window(), 2, 0, ("published", False, RUN_ID))
+        (RUN_ID, fixture_window(), 2, 0, ("scoring", False, RUN_ID))
     ]
     statements = [sql for sql, _ in stack.db.executed]
-    assert "service_versions" in statements[-2]
+    assert "service_versions" in statements[-3]
     assert stack.db.executed[-1][1] == ("done", True, RUN_ID)
     assert result.score == score_detections([], [], fixture_window())
 
@@ -629,8 +639,8 @@ def test_run_replay_with_a_scoring_failure_marks_the_run_failed_and_raises(stack
     with pytest.raises(LookupError, match="invented scoring failure"):
         run_replay(replay_request(), stack)
 
+    assert statuses(stack) == ["published", "scoring", "failed"]
     assert stack.db.executed[-1][1] == ("failed", True, RUN_ID)
-    assert not any(params[0] == "done" for _, params in stack.db.executed)
     assert mlflow.ended == "FAILED"
 
 
@@ -651,6 +661,8 @@ def test_run_replay_with_the_detector_failing_its_wait_is_not_scored(stack, mlfl
         run_replay(replay_request(), stack)
 
     assert fake_scorer(stack).calls == []
+    # Not `scoring` before the wait accepted the service: it could still be writing.
+    assert statuses(stack) == ["published", "failed"]
 
 
 def test_run_replay_asks_the_detector_ready_before_the_reset_and_polls_after_the_close(
@@ -690,6 +702,13 @@ def test_run_replay_of_an_experiment_without_a_detector_ends_published(stack, ml
     assert stack.db.executed[-1][1] == ("published", False, RUN_ID)
     assert not any("service_versions" in sql for sql, _ in stack.db.executed)
     assert not any(name.startswith(DETECTOR) for name in mlflow.params | mlflow.metrics)
+
+
+@pytest.mark.parametrize("request_of", [by_hand, lambda: replay_request(experiment=PUBLISH_ONLY)])
+def test_run_replay_publish_only_never_passes_through_scoring(stack, mlflow, request_of):
+    run_replay(request_of(), stack)
+
+    assert statuses(stack) == ["published"]
 
 
 def test_run_replay_with_the_detector_not_ready_touches_nothing(stack, mlflow):

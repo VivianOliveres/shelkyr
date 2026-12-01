@@ -15,8 +15,9 @@ replay run id) and the `replay_run` row written as `started`. Every message carr
 ids. The rows are flushed before the end marker is sent, then the marker is flushed and the
 row becomes `published`. Still under the
 lock, each service under test is waited for until it reports this run done; its build
-version is recorded, the run is scored into its MLflow run (`Stack.score`) and the row
-becomes `done`. A replay with no service under test ends `published`, unscored. Any error on
+version is recorded, the row becomes `scoring` (no service writes the run any more), the run
+is scored into its MLflow run (`Stack.score`) and the row becomes `done`. A replay with no
+service under test ends `published`, unscored, and is never `scoring`. Any error on
 the way, Ctrl-C and SIGTERM included, makes it `failed` and ends the MLflow run FAILED. A
 SIGTERM takes effect inside the reset, the publication, the wait and the score only: one
 arriving while the row is written waits, and a second one is ignored.
@@ -208,7 +209,8 @@ def _run(
     """The MLflow run and the `replay_run` row around the publication: `failed` on any error.
 
     The row is written outside any interruptible block: a SIGTERM during its insert, or
-    during the failure handler, waits, so the row never stays `started` or `published`.
+    during the failure handler, waits, so the row never stays `started`, `published` or
+    `scoring`.
     """
     mlflow.set_experiment(MLFLOW_EXPERIMENT)
     with mlflow.start_run(run_name=_run_name(request), tags=_tags(request.experiment)) as run:
@@ -241,7 +243,11 @@ def _steps(
     finished = _wait(request, stack, prepared.waited, published)
     versions = {done.name: done.build_version for done in finished}
     # Step 6: what the services wrote for this run, exactly the rows they reported committed;
-    # `done` only once it is scored.
+    # `done` only once it is scored. `scoring` before the first row is read: a service writes
+    # a run only while it is `started` or `published`, so one restarted now cannot rewrite
+    # the rows under the score. The update takes the row lock, so it waits for a write in
+    # progress (`.claude/decisions/architecture.md`, 2026-12-01).
+    set_status(stack.db, replay_run_id, RunStatus.SCORING)
     reported = sum(done.detections for done in finished)
     score = stack.score(replay_run_id, request.window, scored.expected_incidents, reported)
     set_status(stack.db, replay_run_id, RunStatus.DONE)

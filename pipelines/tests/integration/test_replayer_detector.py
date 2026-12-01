@@ -16,7 +16,8 @@ rows, and an `experiment` row only if the test created it.
   detection at each tick of the schedule, the run is scored, and its verdicts are those the
   ticks imply against the incident's detection window, derived here from the scenario, the
   period and the scoring constants. The second replay writes the same rows apart from the
-  run id (`rca-evaluation`, rule 4).
+  run id (`rca-evaluation`, rule 4). Its rows are read while the run is `scoring`, as
+  another session sees it, never `published`.
 - A row written by another hand after the detector reports the run done: the run fails
   before it is scored, since the rows are not the ones the detector reported.
 - A scored replay whose scenario cuts a detection window (one built by hand: the catalogue
@@ -59,9 +60,10 @@ from replayer.wait import (
     wait_until_done,
 )
 from replayer.window import ReplayWindow
+from scoring import replay_run as scoring_replay_run
 from scoring.catalogue import catalogue_path, read_catalogue
-from scoring.detection import WINDOW_AFTER_T0, WINDOW_BEFORE_T0, CutWindowError
-from scoring.replay_run import MATCHING_ARTIFACT, DetectionCountError
+from scoring.detection import WINDOW_AFTER_T0, WINDOW_BEFORE_T0, CutWindowError, Detection
+from scoring.replay_run import MATCHING_ARTIFACT, DetectionCountError, read_detections
 from scoring.scenarios import SCENARIO_LEAD, Scenario, ScenarioKind
 from steps.normalize_bank import LABELS
 from storage.datasets import BANK_EVENT_TIME
@@ -408,6 +410,29 @@ class FixedRateRuns:
     t0: datetime
     ticks: list[datetime]
     results: list[ReplayResult]
+    # Per read of a run's `detection` rows: the run, then its status and whether its
+    # finished_at is null, as another session saw them just before the read.
+    reads: list[tuple[str, str, bool]]
+
+
+@contextmanager
+def observing_reads(config: Config, reads: list[tuple[str, str, bool]]) -> Iterator[None]:
+    """Appends to `reads` the `replay_run` row of each run the score reads the rows of, as a
+    separate session sees it at that moment: what a service checking it would see."""
+
+    def observed(db: object, replay_run_id: str) -> list[Detection]:
+        with psycopg.connect(config.database_url or "") as other:
+            row = other.execute(
+                "SELECT status, finished_at IS NULL FROM replay_run WHERE replay_run_id = %s",
+                (replay_run_id,),
+            ).fetchone()
+        assert row is not None, f"no replay_run row {replay_run_id}"
+        reads.append((replay_run_id, *row))
+        return read_detections(db, replay_run_id)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(scoring_replay_run, "read_detections", observed)
+        yield
 
 
 @pytest.fixture(scope="module")
@@ -418,13 +443,15 @@ def fixed_rate(config, detector_config) -> Iterator[FixedRateRuns]:
     scenario = scenario_with_every_verdict(period)
     created_experiment = not stored_experiment(config, experiment)
     created_runs: list[str] = []
+    reads: list[tuple[str, str, bool]] = []
     try:
-        with recording(created_runs):
+        with recording(created_runs), observing_reads(config, reads):
             results = [
                 replay(scored_request(experiment, scenario), detector_config) for _ in range(2)
             ]
         t0 = scenario.start + SCENARIO_LEAD
-        yield FixedRateRuns(experiment, scenario, t0, epoch_ticks(scenario, period), results)
+        ticks = epoch_ticks(scenario, period)
+        yield FixedRateRuns(experiment, scenario, t0, ticks, results, reads)
     finally:
         experiment_id = experiment.experiment_id if created_experiment else None
         remove_created(config, created_runs, experiment_id)
@@ -477,6 +504,11 @@ def test_fixed_rate_replays_end_done_with_the_rows_the_detector_reported(config,
             RunStatus.DONE.value,
         )
         assert len(stored_detections(config, result.replay_run_id)) == reported > 0
+
+
+def test_fixed_rate_rows_are_read_while_the_run_is_scoring_and_not_finished(fixed_rate):
+    # Once per run, and the row already `scoring` when read: no service writes it any more.
+    assert fixed_rate.reads == [(r.replay_run_id, "scoring", True) for r in fixed_rate.results]
 
 
 def test_fixed_rate_detects_once_per_tick_at_the_first_message_after_it(config, fixed_rate):
