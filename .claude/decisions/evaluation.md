@@ -178,5 +178,12 @@ of a quiet scenario more than one of a busy day. Proposed by Claude, accepted by
   percentile.
 - Aggregating whatever runs exist: a missing day would silently raise or lower the rate.
 - Picking the best run per scenario: it selects on the score.
-**Open**: whether a run of a baseline with no fitted parameter on a future eval day counts as
-the one scoring of that day (the owner's call, asked on 2026-12-01).
+- The experiments kept out of report tables are a list next to the aggregation
+  (`EXCLUDED_EXPERIMENTS`, `pipelines/src/scoring/experiment_result.py`), not a key of the
+  experiment file: a key would change the experiment id, would reach the detector in the
+  start message, and could never mark an experiment that already has runs.
+- **The fixed-rate baselines are run on the ten day scenarios before the days have a role**
+  (granted by the owner on 2026-12-01). The baseline reads no telemetry and its periods are
+  fixed in committed experiment files, so nothing can be tuned on what it scores; such a run
+  is not the one scoring of a future eval day. The grant covers the fixed-rate experiments
+  only: a method with a fitted or chosen parameter waits for the assignment of the days.
