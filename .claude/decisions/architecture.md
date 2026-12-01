@@ -270,3 +270,32 @@ day of about 540 MB leaves at most one segment behind.
 - Keeping it and working around it in every consumer: each service would carry the same
   fragile code (client swaps on idle, probes, rewinds), and a missed case is a run that
   never finishes.
+
+## 2026-12-01: A replay run is `scoring` while its rows are read; a service writes only before that
+
+**Problem**: the detector writes its rows while the run's `finished_at` is null
+(`service-anomaly-detector/src/store.rs`), and the replayer sets `finished_at` only after
+the score. A detector restarted between the replayer's read of the `detection` rows and
+that update reads the run again from its start, deletes the rows and writes them again: the
+run is then `done` with rows that are not the ones it was scored on. Found by the review of
+the fixed-rate baseline; proposed by Claude, accepted by the owner.
+**Decided**:
+- `replay_run.status` gains the value `scoring`, between `published` and `done` (one
+  migration on the CHECK constraint). `finished_at` stays null at `scoring`.
+- The replayer sets `scoring` once every service shows the run done and before it reads a
+  row to score. Only a run with a score step passes through it.
+- A service writes (the delete at a run's start, each insert) only while the status is
+  `started` or `published`, checked in the writing statement under the share lock it
+  already takes. A run found at `scoring`, `done` or `failed` at its start is followed
+  without writing; one found so at an insert is in error, as a finished run is today.
+- The replayer's update to `scoring` takes the row lock, so it waits for a write in
+  progress, and a write that waited for it writes nothing.
+**Rejected**:
+- Reading the rows and marking the run `done` in one transaction that locks the
+  `replay_run` row: no migration, but the transaction stays open across the reads of the
+  object store and the calls to MLflow, and a run whose scoring fails would need its `done`
+  rolled back to `failed`.
+- Setting `finished_at` before the score: the column says when the run ended, and a run
+  that dies while scoring would look finished.
+- Leaving it: a few seconds wide, but the failure is silent and breaks the one property the
+  platform is built on, that a number can be traced to the rows it came from.
