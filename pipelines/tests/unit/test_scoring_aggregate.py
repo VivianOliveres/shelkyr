@@ -17,6 +17,7 @@ from config import load_config
 from replayer.isolation import ForeignEndpointError
 from scoring.aggregate import EXIT_FAILED, EXPECTED_ERRORS, parse_request
 from scoring.catalogue import render
+from scoring.day_roles import EVAL_DAYS_FLAG, EvalDaysNotGrantedError
 from scoring.experiment_result import (
     ExcludedExperimentError,
     MissingRunsError,
@@ -88,6 +89,11 @@ def test_parse_request_with_allow_excluded_asks_for_it():
     assert parse_request([LEAKY, "2021-03-12-01", "--allow-excluded"]).allow_excluded is True
 
 
+def test_parse_request_with_the_eval_grant_asks_for_it():
+    assert parse_request([FIXED_RATE, "days", EVAL_DAYS_FLAG]).eval_days_granted is True
+    assert parse_request([FIXED_RATE, "days"]).eval_days_granted is False
+
+
 def test_parse_request_with_allow_mixed_builds_asks_for_it():
     request = parse_request([FIXED_RATE, "2021-03-12-01", "--allow-mixed-builds"])
 
@@ -123,8 +129,9 @@ def test_parse_request_help_shows_the_module_documentation(capsys):
         parse_request(["--help"])
 
     shown = capsys.readouterr().out
-    assert "    just aggregate experiments/NAME.toml days\n" in shown
+    assert "    just aggregate experiments/NAME.toml train\n" in shown
     assert "--allow-excluded" in shown
+    assert "--eval-days-granted-by-owner" in shown
 
 
 @pytest.fixture
@@ -274,3 +281,64 @@ def test_aggregate_of_an_excluded_experiment_asked_for_computes_it(monkeypatch, 
 
     assert cli.aggregate(request, load_config(OWN)) == "run"
     assert computed == [request]
+
+
+EVAL_SCENARIO = Scenario(
+    "2021-03-23-02",
+    ScenarioKind.INCIDENT,
+    datetime(2021, 3, 23).date(),
+    datetime(2021, 3, 22, 22, 12, tzinfo=UTC),
+    datetime(2021, 3, 22, 23, 2, tzinfo=UTC),
+    1,
+    False,
+)
+
+
+def test_aggregate_of_an_eval_scenario_refuses_before_any_client_opens(opened):
+    experiment = parse_request([FIXED_RATE, "2021-03-12-01"]).experiment
+    request = ResultRequest(experiment, (FIRST, EVAL_SCENARIO))
+
+    with pytest.raises(EvalDaysNotGrantedError, match="^2021-03-23-02: scenario"):
+        cli.aggregate(request, load_config(OWN))
+
+    assert opened == {"mlflow": [], "db": [], "s3": []}
+
+
+def test_aggregate_of_an_eval_scenario_granted_computes_it(monkeypatch, opened):
+    computed = []
+    monkeypatch.setattr(cli, "compute_result", lambda db, s3, r: computed.append(r) or "r")
+    monkeypatch.setattr(cli, "log_result", lambda result: "run")
+    monkeypatch.setattr(cli, "render_table", lambda result: "table")
+    experiment = parse_request([FIXED_RATE, "2021-03-12-01"]).experiment
+    request = ResultRequest(experiment, (EVAL_SCENARIO,), eval_days_granted=True)
+
+    assert cli.aggregate(request, load_config(OWN)) == "run"
+    assert computed == [request]
+
+
+def test_aggregate_of_the_days_exits_1_with_one_line_naming_the_eval_scenarios():
+    """The real process on the committed catalogue: `days` holds the eval days."""
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "SHELKYR_DATABASE_URL": "postgresql://u:invented-pw@db.example:5432/shelkyr",
+        "MLFLOW_DISABLE_AGENT_HINT": "1",
+    }
+    done = subprocess.run(
+        [sys.executable, "-m", "scoring.aggregate", FIXED_RATE, "days"],
+        cwd=REPO / "pipelines" / "src",
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+    assert done.returncode == 1
+    assert "Traceback" not in done.stderr
+    lines = done.stderr.strip().splitlines()
+    assert len(lines) == 1
+    assert (
+        "Aggregation refused by EvalDaysNotGrantedError: 2021-03-23-day, 2021-03-24-day, "
+        "2021-03-25-day: scenario(s) of an eval day. Scoring the eval days is the owner's decision"
+    ) in lines[0]
+    assert "invented-pw" not in done.stderr

@@ -27,6 +27,7 @@ from replayer.replay import ReplayResult, ReplayTerminated, ScoredRunWithoutScen
 from replayer.run_registry import RunStatus
 from replayer.wait import DETECTOR, WAIT_TIMEOUT_S, FetchError, Service
 from scoring.catalogue import CatalogueError, render
+from scoring.day_roles import EVAL_DAYS_FLAG, DayRoleError, EvalDaysNotGrantedError
 from scoring.detection import OverlappingWindowsError
 from scoring.experiment_result import ExcludedExperimentError, MissingRunsError, MixedBuildsError
 from scoring.replay_run import ScoringRunMismatchError, check_replay_window, score_replay_run
@@ -346,6 +347,85 @@ def test_parse_request_of_a_publish_only_experiment_with_a_scenario_takes_it(
     assert (request.scenario, request.window) == (SCENARIO, SCENARIO.window)
 
 
+EVAL_SCENARIO = Scenario(
+    "2021-03-23-02",
+    ScenarioKind.INCIDENT,
+    datetime(2021, 3, 23).date(),
+    datetime(2021, 3, 22, 22, 12, tzinfo=UTC),
+    datetime(2021, 3, 22, 23, 2, tzinfo=UTC),
+    1,
+    False,
+)
+
+
+@pytest.fixture
+def with_eval(tmp_path, monkeypatch):
+    path = tmp_path / "bank.toml"
+    path.write_text(render([SCENARIO, EVAL_SCENARIO]), encoding="utf-8")
+    monkeypatch.setattr(cli, "catalogue_path", lambda: path)
+    return path
+
+
+@pytest.mark.parametrize("experiment", ["scored", "publish-only"])
+def test_parse_request_of_an_eval_scenario_without_the_grant_raises_naming_it(
+    with_eval, publish_only, experiment
+):
+    path = SKELETON if experiment == "scored" else publish_only
+
+    with pytest.raises(EvalDaysNotGrantedError, match="^2021-03-23-02: scenario"):
+        parse_request([path, "--scenario", "2021-03-23-02"])
+
+
+def test_parse_request_of_an_eval_scenario_granted_marks_the_scored_run(with_eval, publish_only):
+    granted = [EVAL_DAYS_FLAG, "--scenario", "2021-03-23-02"]
+
+    assert parse_request([SKELETON, *granted]).eval_days_scored is True
+    # A publish-only run scores nothing.
+    assert parse_request([publish_only, *granted]).eval_days_scored is False
+
+
+def test_parse_request_of_a_train_scenario_granted_is_no_eval_run(with_eval):
+    request = parse_request([SKELETON, EVAL_DAYS_FLAG, "--scenario", "2021-03-12-01"])
+
+    assert request.eval_days_scored is False
+
+
+def test_main_of_an_eval_scenario_exits_1_before_reading_the_configuration(
+    monkeypatch, with_eval, records
+):
+    touched = []
+    monkeypatch.setattr(cli, "get_config", lambda: touched.append("config"))
+    monkeypatch.setattr(cli, "replay", lambda request, config: touched.append("replay"))
+
+    assert cli.main([SKELETON, "--scenario", "2021-03-23-02"]) == EXIT_FAILED
+
+    assert touched == []
+    assert [(r.getMessage().split(":")[0], r.exc_info) for r in records] == [
+        ("Replay stopped by EvalDaysNotGrantedError", None)
+    ]
+
+
+def test_replayer_of_an_eval_scenario_exits_1_with_one_line_and_no_traceback():
+    """The real process on the committed catalogue, with no configuration at all."""
+    env = {"PATH": os.environ.get("PATH", ""), "MLFLOW_DISABLE_AGENT_HINT": "1"}
+    done = subprocess.run(
+        [sys.executable, "-m", "replayer", SKELETON, "--scenario", "2021-03-23-day"],
+        cwd=REPO / "pipelines" / "src",
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+    assert done.returncode == 1
+    assert "Traceback" not in done.stderr
+    lines = done.stderr.strip().splitlines()
+    assert len(lines) == 1
+    assert "Replay stopped by EvalDaysNotGrantedError: 2021-03-23-day: scenario(s)" in lines[0]
+    assert "owner's decision" in lines[0]
+
+
 @pytest.fixture
 def records(monkeypatch) -> list[logging.LogRecord]:
     """The records of the CLI's logger, with their exception info."""
@@ -404,6 +484,7 @@ NOT_EXPECTED: dict[type[BaseException], str] = {
     FetchError: "wrapped by the wait into ServiceNotReadyError or retried",
     WireFormatError: "raised by decode, which tests and tools use",
     ScenarioError: "raised while building the catalogue, not by a replay",
+    DayRoleError: "raised while parsing (a scenario day without a role): a usage error",
     ScoringRunMismatchError: "an invariant of the code: a bug",
     DatasetContractError: "a dataset breaking its registry contract: a bug",
     OverlappingWindowsError: "raised by the aggregation of runs (scoring.aggregate), not a replay",

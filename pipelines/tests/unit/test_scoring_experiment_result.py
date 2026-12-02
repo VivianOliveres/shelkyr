@@ -4,18 +4,19 @@ their detections come from a fake connection shaped like psycopg's, the labels f
 Parquet under `tmp_path`, MLflow from a fake of the calls the module makes."""
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from replayer_bronze import REPO, at
-from scoring_labels import D12, D13, label, write_labels
+from scoring_labels import D12, label, write_labels
 
 from replayer.experiment import Experiment, load_experiment
 from replayer.run_registry import ExperimentConflictError
 from replayer.window import ReplayWindow
 from scoring import experiment_result
+from scoring.day_roles import EVAL_DAYS_FLAG, EvalDaysNotGrantedError
 from scoring.detection import CutWindowError, Detection, pool_scores, score_detections
 from scoring.experiment_result import (
     BREAKDOWN_ARTIFACT,
@@ -52,6 +53,7 @@ INCIDENTS = [
     label(at(12, 10, 24), "Mysql02", "network latency"),
     label(at(12, 12, 12), "Redis01", "high memory usage"),
 ]
+D04, D10, D23, D24 = date(2021, 3, 4), date(2021, 3, 10), date(2021, 3, 23), date(2021, 3, 24)
 STARTED = datetime(2026, 12, 1, 9, tzinfo=UTC)
 BUILD = {"service-anomaly-detector": "0.1.0+95db749353dc"}
 
@@ -342,8 +344,10 @@ def test_compute_result_of_an_excluded_experiment_asked_for_says_so(leaky, s3):
     result = compute_result(db, s3, ResultRequest(leaky, (QUIET,), allow_excluded=True))
 
     assert result.excluded == EXCLUDED_EXPERIMENTS["fixed-rate-30min-from-start"]
-    assert render_table(result).startswith(
-        "KEPT OUT OF REPORT TABLES, aggregated on request: it exploits a known leak"
+    assert (
+        render_table(result)
+        .split("\n")[1]
+        .startswith("KEPT OUT OF REPORT TABLES, aggregated on request: it exploits a known leak")
     )
 
 
@@ -351,7 +355,7 @@ def test_compute_result_of_an_experiment_not_excluded_says_nothing(experiment, s
     result = compute_result(unbalanced_db(experiment), s3, ResultRequest(experiment, (QUIET,)))
 
     assert result.excluded is None
-    assert render_table(result).startswith("Experiment fixed-rate-test (")
+    assert render_table(result).startswith("Day role: tuning\nExperiment fixed-rate-test (")
 
 
 # One build.
@@ -401,7 +405,7 @@ def test_compute_result_of_runs_of_two_builds_asked_for_pools_them_and_says_so(
 
     assert result.mixed_builds is True
     assert [run.service_versions for run in result.runs] == [BUILD, OTHER_BUILD]
-    assert render_table(result).split("\n")[0] == (
+    assert render_table(result).split("\n")[1] == (
         "MIXED BUILDS, pooled on request: the runs were made by several builds"
     )
     assert mlflow.tags["mixed_builds"] == "true"
@@ -498,6 +502,8 @@ def test_log_result_logs_one_run_naming_the_experiment_scenarios_and_runs(experi
         "experiment_name": "fixed-rate-test",
         "report_excluded": "false",
         "mixed_builds": "false",
+        "day_roles": "tuning",
+        "eval_days_scored": "false",
     }
     assert mlflow.params["experiment_id"] == experiment.experiment_id
     assert mlflow.params["experiment_name"] == "fixed-rate-test"
@@ -624,14 +630,16 @@ def test_render_table_of_no_incident_says_why_the_rate_is_undefined(experiment, 
 
 
 def test_log_result_names_every_replayed_day(experiment, s3, mlflow):
-    write_labels(s3, D13, [])
-    next_day = Scenario("2021-03-13-day", ScenarioKind.DAY, D13, at(13, 1), at(13, 2), 0, False)
+    write_labels(s3, D10, [])
+    other_day = Scenario(
+        "2021-03-10-01", ScenarioKind.INCIDENT, D10, at(10, 1), at(10, 2), 0, False
+    )
     db = unbalanced_db(experiment)
-    db.runs.append(run_row("next", next_day))
+    db.runs.append(run_row("other", other_day))
 
-    log_result(compute_result(db, s3, ResultRequest(experiment, (QUIET, next_day))))
+    log_result(compute_result(db, s3, ResultRequest(experiment, (QUIET, other_day))))
 
-    assert mlflow.params.get("replayed_days") == "2021-03-12,2021-03-13"
+    assert mlflow.params.get("replayed_days") == "2021-03-10,2021-03-12"
 
 
 def test_log_result_tags_every_margin_day_without_labels(experiment, s3, mlflow):
@@ -660,6 +668,7 @@ def test_render_table_prints_the_whole_result_as_a_reader_sees_it(experiment, s3
     # 13 minutes after Redis01's (tanh(65/32)); B and Redis01 missed. Per run: QUIET
     # 100 * (c1 + 1) / 2, BUSY 100 * (c2 - F - 2 + 3) / 6 (w = 1).
     assert render_table(result).split("\n") == [
+        "Day role: tuning",
         f"Experiment fixed-rate-test ({experiment.experiment_id}), 2 scenario(s): "
         "2021-03-12-01, 2021-03-12-02",
         "",
@@ -693,3 +702,62 @@ def test_render_table_prints_the_whole_result_as_a_reader_sees_it(experiment, s3
         f"2021-03-12-02    {'busy':<33}      0.37         3         1          3          2  "
         "service-anomaly-detector=0.1.0+95db749353dc",
     ]
+
+
+# Day roles.
+
+
+def empty_scenario(name: str, day: date) -> Scenario:
+    """A one-minute incident scenario without incident, at 01:00 of `day` (UTC+8)."""
+    return Scenario(name, ScenarioKind.INCIDENT, day, at(day.day, 1), at(day.day, 1, 1), 0, False)
+
+
+EVAL_SCENARIO = empty_scenario("2021-03-23-01", D23)
+OTHER_EVAL_SCENARIO = empty_scenario("2021-03-24-01", D24)
+TRAIN_SCENARIO = empty_scenario("2021-03-04-01", D04)
+
+
+def test_compute_result_of_an_eval_scenario_not_granted_refuses_before_any_read(experiment, s3):
+    db = FakeConnection(experiment=(experiment.name, experiment.config))
+
+    with pytest.raises(EvalDaysNotGrantedError) as refused:
+        compute_result(db, s3, ResultRequest(experiment, (QUIET, EVAL_SCENARIO)))
+
+    assert str(refused.value).startswith("2021-03-23-01: scenario(s) of an eval day.")
+    assert EVAL_DAYS_FLAG in str(refused.value)
+    assert db.executed == []
+
+
+def test_compute_result_of_an_eval_scenario_granted_says_so_first(experiment, s3, mlflow):
+    write_labels(s3, D23, [])
+    write_labels(s3, D24, [])
+    db = FakeConnection(
+        experiment=(experiment.name, experiment.config),
+        runs=[run_row("eval", EVAL_SCENARIO), run_row("other", OTHER_EVAL_SCENARIO)],
+    )
+    scenarios = (EVAL_SCENARIO, OTHER_EVAL_SCENARIO)
+    request = ResultRequest(experiment, scenarios, eval_days_granted=True)
+
+    result = compute_result(db, s3, request)
+    log_result(result)
+
+    assert render_table(result).split("\n")[0] == (
+        "EVAL DAYS SCORED, granted by the owner: 2021-03-23-01, 2021-03-24-01. Day roles "
+        "pooled: eval"
+    )
+    assert (mlflow.tags["eval_days_scored"], mlflow.tags["day_roles"]) == ("true", "eval")
+    assert mlflow.artifacts[RUNS_ARTIFACT]["runs"][0]["scenario_role"] == "eval"
+
+
+def test_compute_result_pooling_two_roles_names_them_first(experiment, s3, mlflow):
+    write_labels(s3, D04, [])
+    db = unbalanced_db(experiment)
+    db.runs.append(run_row("train", TRAIN_SCENARIO))
+
+    result = compute_result(db, s3, ResultRequest(experiment, (QUIET, TRAIN_SCENARIO)))
+    log_result(result)
+
+    assert render_table(result).split("\n")[0] == (
+        "DAY ROLES POOLED: train, tuning: not the number of one role"
+    )
+    assert (mlflow.tags["eval_days_scored"], mlflow.tags["day_roles"]) == ("false", "train,tuning")

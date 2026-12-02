@@ -55,6 +55,7 @@ Python trains and benchmarks; Rust serves. Why, and the build order:
 | datasets, schemas, natural keys | `pipelines/src/storage/datasets.py` |
 | raw dataset: files, columns, units, traps | `docs/bank-dataset.md` (a dated profile; the files themselves win) |
 | replay scenarios (windows, expected incidents) | `scenarios/bank.toml`, written by `just scenarios`; the rules in `pipelines/src/scoring/scenarios.py` |
+| the role of each dataset day (train, tuning, eval) and the eval guard | `DAY_ROLES` in `pipelines/src/scoring/day_roles.py` |
 | incidents and their labels | the dataset `bronze_labels_bank_incident` of the registry (from `record.csv`) |
 | metric definitions (window, delay, false positive, the score and its weights) | `pipelines/src/scoring/detection.py`, the ONE scoring module; the rules around it in the `rca-evaluation` skill |
 | the score of an experiment: formula, sources, calibration, limits | `docs/scoring.md` (a dated page; the code wins) |

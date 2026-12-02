@@ -621,8 +621,9 @@ Label-free, so allowed on any train day and useful to set expectations:
 
 ## 9. Open points for the owner
 
-1. **The assignment of days** to train, tuning and eval, still open in
-   `.claude/decisions/evaluation.md`. Several methods here need train days for a normal
+1. **The assignment of days** to train, tuning and eval: decided on 2026-12-02
+   (`.claude/decisions/evaluation.md`; the roles are in `pipelines/src/scoring/day_roles.py`),
+   so this point is closed and what follows is the reasoning of the time. Several methods here need train days for a normal
    state (load model, quantiles, curated list), and the first tuned threshold needs tuning
    days. The atypical days (03-04 at half load, 03-05 half idle) deserve a deliberate
    place: a detector should survive them, so they are more useful in tuning or eval than

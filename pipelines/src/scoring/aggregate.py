@@ -2,18 +2,24 @@
 (`scoring.experiment_result`; `.claude/decisions/evaluation.md`, 2026-12-01).
 
     just aggregate experiments/fixed-rate-15min.toml 2021-03-04-02 2021-03-04-04
-    just aggregate experiments/NAME.toml days
+    just aggregate experiments/NAME.toml train
+    just aggregate experiments/NAME.toml days --eval-days-granted-by-owner
 
-A scenario is a name of the catalogue (`scenarios/bank.toml`), or `days` for every day
-scenario. The run that counts for a scenario is the latest `done` run of the experiment on
-it; a scenario without one refuses the result, naming it. Each run is scored again from its
-`detection` rows and the runs are pooled: each metric is computed once over every incident
-of the list, never averaged over runs. The result is one MLflow run (experiment
+A scenario is a name of the catalogue (`scenarios/bank.toml`), `days` for every day
+scenario, or `train` or `tuning` for the day scenarios of that role. The run that counts for
+a scenario is the latest `done` run of the experiment on it; a scenario without one refuses
+the result, naming it. Each run is scored again from its `detection` rows and the runs are
+pooled: each metric is computed once over every incident of the list, never averaged over
+runs. The result is one MLflow run (experiment
 `experiment-result`) and the same table, printed.
 
-An experiment kept out of report tables (one exploiting a known leak on purpose) is refused
-unless `--allow-excluded` is given; runs made by different builds of a service under test are
-refused unless `--allow-mixed-builds` is given. Either result then says so.
+A list holding a scenario of an eval day (`scoring.day_roles`; `days` holds them) is refused
+before anything is read unless `--eval-days-granted-by-owner` is given: scoring the eval days
+is the owner's decision, each time. The result names the day roles it pools on the first
+line of its table and in its tags. An experiment kept out of report tables (one exploiting a
+known leak on purpose) is refused unless `--allow-excluded` is given; runs made by different
+builds of a service under test are refused unless `--allow-mixed-builds` is given. Either
+result then says so.
 
 Exit codes: 0, the result is logged; 2, the arguments are refused (usage: an experiment file
 or a scenario list that cannot be read, scenarios that overlap); 1, a refusal this command
@@ -34,7 +40,14 @@ from config import Config, get_config
 from replayer.experiment import load_experiment
 from replayer.isolation import ForeignEndpointError, require_shelkyr_endpoints
 from replayer.run_registry import ExperimentConflictError
-from scoring.catalogue import DAY_SCENARIOS, catalogue_path, read_catalogue, select_scenarios
+from scoring.catalogue import (
+    DAY_SCENARIOS,
+    ROLE_SCENARIOS,
+    catalogue_path,
+    read_catalogue,
+    select_scenarios,
+)
+from scoring.day_roles import EVAL_DAYS_FLAG, EvalDaysNotGrantedError, require_eval_days_granted
 from scoring.detection import (
     CutWindowError,
     DetectionOutsideReplayError,
@@ -61,6 +74,7 @@ EXIT_FAILED = 1
 EXPECTED_ERRORS: tuple[type[Exception], ...] = (
     ForeignEndpointError,  # an endpoint is not Shelkyr's
     ExcludedExperimentError,  # kept out of report tables, and not asked for
+    EvalDaysNotGrantedError,  # a scenario of an eval day, without the owner's grant
     ExperimentConflictError,  # the experiment id is stored with another configuration
     MissingRunsError,  # a scenario of the list has no done run
     MixedBuildsError,  # the runs were made by different builds, and not asked for
@@ -84,7 +98,13 @@ def build_parser() -> argparse.ArgumentParser:
         "scenarios",
         nargs="+",
         metavar="SCENARIO",  # pragma: no mutate - help wording
-        help=f"A scenario name, or '{DAY_SCENARIOS}' for every day scenario",  # pragma: no mutate
+        help=f"A scenario name, '{DAY_SCENARIOS}' for every day scenario, or "  # pragma: no mutate
+        f"{' or '.join(ROLE_SCENARIOS)} for the day scenarios of that role",  # pragma: no mutate
+    )
+    parser.add_argument(
+        EVAL_DAYS_FLAG,
+        action="store_true",
+        help="The owner granted scoring the eval days, this time",  # pragma: no mutate - help
     )
     parser.add_argument(
         "--allow-excluded",
@@ -108,7 +128,13 @@ def parse_request(argv: list[str] | None = None) -> ResultRequest:
         require_disjoint_windows([(scenario.name, scenario.window) for scenario in scenarios])
     except ValueError as error:  # ExperimentFileError, CatalogueError, OverlappingWindowsError
         parser.error(str(error))
-    return ResultRequest(experiment, tuple(scenarios), args.allow_excluded, args.allow_mixed_builds)
+    return ResultRequest(
+        experiment,
+        tuple(scenarios),
+        args.allow_excluded,
+        args.allow_mixed_builds,
+        args.eval_days_granted_by_owner,
+    )
 
 
 @contextmanager
@@ -126,6 +152,7 @@ def aggregate(request: ResultRequest, config: Config) -> str:
     """Compute, log and print the result; returns its MLflow run id."""
     # Refused before any client opens; `compute_result` checks again, for its own callers.
     excluded_reason(request.experiment, request.allow_excluded)
+    require_eval_days_granted(request.scenarios, request.eval_days_granted)
     with open_clients(config) as (db, s3):
         result = compute_result(db, s3, request)
     run_id = log_result(result)

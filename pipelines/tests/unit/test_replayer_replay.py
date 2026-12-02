@@ -1,3 +1,4 @@
+import dataclasses
 import signal
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -403,6 +404,7 @@ def test_run_replay_logs_the_run_to_mlflow(stack, mlflow):
     assert mlflow.tags == {
         "experiment_id": EXPERIMENT.experiment_id,
         "experiment_name": "skeleton",
+        "eval_days_scored": "false",
         f"{DETECTOR}.build_committed": "true",
     }
     assert mlflow.run_name == "skeleton 2021-03-04T15:58:00Z"
@@ -996,11 +998,20 @@ def test_run_replay_of_a_scenario_logs_it_and_scores_against_its_expected_count(
         "scenario": "2021-03-04-day",
         "scenario_kind": "day",
         "scenario_day": "2021-03-04",
+        "scenario_role": "train",
         "scenario_expected_incidents": 3,
         "scenario_lead_shortened": "false",
     }
     assert [call[2] for call in fake_scorer(stack).calls] == [3]
     assert [call[1] for call in fake_check(stack).checked] == [3]
+
+
+def test_run_replay_of_eval_days_granted_tags_the_run(stack, mlflow):
+    request = dataclasses.replace(replay_request(), eval_days_scored=True)
+
+    run_replay(request, stack)
+
+    assert mlflow.tags["eval_days_scored"] == "true"
 
 
 def test_run_replay_of_a_scenario_publishes_what_the_same_window_by_hand_does(stack, mlflow):

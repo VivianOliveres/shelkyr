@@ -27,19 +27,20 @@ test:
 step name *args:
     cd pipelines/src && uv run python -m steps.{{name}} {{args}}
 
-# Replay a scenario: `just replay experiments/skeleton.toml --scenario 2021-03-12-01 [--speed 60]`. A window by hand, publish-only: `just replay experiments/publish-only.toml --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00`
+# Replay a scenario: `just replay experiments/skeleton.toml --scenario 2021-03-12-01 [--speed 60]` (a scenario of an eval day is refused without `--eval-days-granted-by-owner`). A window by hand, publish-only: `just replay experiments/publish-only.toml --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00`
 replay experiment *args:
     experiment="$(realpath -- {{quote(experiment)}})" && cd pipelines/src && uv run python -m replayer "$experiment" {{args}}
 
-# Replay one experiment on a list of scenarios, one after the other, stopping at the first failure: `just replay-scenarios experiments/fixed-rate-15min.toml 2021-03-04-02 2021-03-04-04` (`days`: every day scenario). The whole list is checked against the catalogue first
+# Replay one experiment on a list of scenarios, one after the other, stopping at the first failure: `just replay-scenarios experiments/fixed-rate-15min.toml 2021-03-04-02 2021-03-04-04` (`days`: every day scenario; `train`, `tuning`: the day scenarios of that role). The whole list is checked against the catalogue first, eval days included: a scenario of an eval day needs the owner's grant, `--eval-days-granted-by-owner`, passed on to every replay
 replay-scenarios experiment +scenarios:
     experiment="$(realpath -- {{quote(experiment)}})" && cd pipelines/src && \
     names="$(uv run python -m scoring.catalogue {{scenarios}})" && \
+    options=() && for token in {{scenarios}}; do if [[ "$token" == --* ]]; then options+=("$token"); fi; done && \
     for name in $names; do \
-        uv run python -m replayer "$experiment" --scenario "$name" || { status=$?; echo "replay-scenarios: stopped at $name (exit $status)" >&2; exit "$status"; }; \
+        uv run python -m replayer "$experiment" --scenario "$name" "${options[@]}" || { status=$?; echo "replay-scenarios: stopped at $name (exit $status)" >&2; exit "$status"; }; \
     done
 
-# An experiment's result over a list of scenarios, its latest done run on each pooled: `just aggregate experiments/fixed-rate-15min.toml 2021-03-04-02 2021-03-04-04` (`days`: every day scenario; `--allow-excluded` for an experiment kept out of report tables)
+# An experiment's result over a list of scenarios, its latest done run on each pooled: `just aggregate experiments/fixed-rate-15min.toml 2021-03-04-02 2021-03-04-04` (`days`: every day scenario; `train`, `tuning`: the day scenarios of that role; `--eval-days-granted-by-owner` when the owner granted scoring eval days; `--allow-excluded` for an experiment kept out of report tables)
 aggregate experiment +args:
     experiment="$(realpath -- {{quote(experiment)}})" && cd pipelines/src && uv run python -m scoring.aggregate "$experiment" {{args}}
 

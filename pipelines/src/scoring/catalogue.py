@@ -2,12 +2,15 @@
 `just scenarios` (`scoring.build_catalogue`) and read to replay one (`just replay <experiment>
 --scenario <name>`).
 
-A list of scenarios (`select_scenarios`) names each one, or says `days` for the day
-scenarios. Run as a module, it prints the names a list resolves to, one per line, and exits
-2 on a name the catalogue does not hold: `just replay-scenarios` checks its whole list so
-before the first replay.
+A list of scenarios (`select_scenarios`) names each one, or says `days` for every day
+scenario, `train` or `tuning` for the day scenarios of that role (`scoring.day_roles`). `days`
+includes the eval days: a command that scores the list refuses it without the owner's grant
+(`day_roles.EVAL_DAYS_FLAG`). Run as a module, it prints the names a list resolves to, one per
+line; it exits 2 on a name the catalogue does not hold, and 1 on a scenario of an eval day
+without the flag: `just replay-scenarios` checks its whole list so before the first replay.
 
-    python -m scoring.catalogue days 2021-03-04-02
+    python -m scoring.catalogue train 2021-03-09-02
+    python -m scoring.catalogue days --eval-days-granted-by-owner
 
 It holds windows and counts only. This module reads the file, never the labels, so the
 replayer's entry point can resolve a scenario without reaching them; an integration test
@@ -20,6 +23,12 @@ from collections.abc import Sequence
 from datetime import date, datetime
 from pathlib import Path
 
+from scoring.day_roles import (
+    EVAL_DAYS_FLAG,
+    DayRole,
+    EvalDaysNotGrantedError,
+    require_eval_days_granted,
+)
 from scoring.detection import WINDOW_AFTER_T0, WINDOW_BEFORE_T0
 from scoring.scenarios import (
     SCENARIO_GAP,
@@ -33,6 +42,11 @@ from storage.paths import partition_timezone
 CATALOGUE_FILE = Path("scenarios") / "bank.toml"  # from the repository root
 # In a list of scenarios, every day scenario of the catalogue (`select_scenarios`).
 DAY_SCENARIOS = "days"
+# In a list of scenarios, the day scenarios of a role, named by its value. Not eval: its
+# scenarios are named one by one, under the owner's grant.
+ROLE_SCENARIOS = (DayRole.TRAIN, DayRole.TUNING)
+# The words of a list that stand for several scenarios.
+_GROUPS = [DAY_SCENARIOS, *(role.value for role in ROLE_SCENARIOS)]
 _FIELDS = (
     "name",
     "kind",
@@ -114,25 +128,28 @@ def _examples(name: str, scenarios: dict[str, Scenario]) -> list[str]:
 
 
 def select_scenarios(tokens: Sequence[str], scenarios: dict[str, Scenario]) -> list[Scenario]:
-    """The scenarios a list names, in its order: each token a scenario name, or
-    `DAY_SCENARIOS` for every day scenario of the catalogue, by day. Raises `CatalogueError`
-    for an empty list, an unknown name, or a scenario named twice."""
+    """The scenarios a list names, in its order: each token a scenario name, `DAY_SCENARIOS`
+    for every day scenario of the catalogue, or a role of `ROLE_SCENARIOS` for the day
+    scenarios of that role, by day. Raises `CatalogueError` for an empty list, an unknown
+    name, or a scenario named twice."""
     if not tokens:
-        raise CatalogueError(
-            f"No scenario given. Expected scenario names, or '{DAY_SCENARIOS}' for every day "
-            "scenario"  # pragma: no mutate - error wording
-        )
+        raise CatalogueError(f"No scenario given. Expected scenario names, or one of {_GROUPS}")
+    days = sorted(
+        (s for s in scenarios.values() if s.kind is ScenarioKind.DAY),
+        key=lambda scenario: scenario.day,
+    )
     selected: list[Scenario] = []
     for token in tokens:
         if token == DAY_SCENARIOS:
-            days = [s for s in scenarios.values() if s.kind is ScenarioKind.DAY]
-            selected.extend(sorted(days, key=lambda scenario: scenario.day))
+            selected.extend(days)
+        elif token in ROLE_SCENARIOS:
+            selected.extend(scenario for scenario in days if scenario.role == token)
         elif token in scenarios:
             selected.append(scenarios[token])
         else:
             raise CatalogueError(
                 f"No scenario '{token}' in the catalogue. Expected a name such as "
-                f"{_examples(token, scenarios)}, or '{DAY_SCENARIOS}'"
+                f"{_examples(token, scenarios)}, or one of {_GROUPS}"
             )
     names = [scenario.name for scenario in selected]
     repeated = sorted({name for name in names if names.count(name) > 1})
@@ -204,13 +221,22 @@ def _scenario(entry: dict, path: Path) -> Scenario:
 
 def main(argv: list[str] | None = None) -> int:
     """Print the names `argv` resolves to (`select_scenarios`), one per line: the command's
-    output, read by a recipe. Exit 2, the message on stderr, on a list the catalogue refuses."""
+    output, read by a recipe. `EVAL_DAYS_FLAG` among the tokens grants the eval days. Exit 2,
+    the message on stderr, on a list the catalogue refuses; exit 1 on a scenario of an eval
+    day without the flag."""
     tokens = sys.argv[1:] if argv is None else argv
+    granted = EVAL_DAYS_FLAG in tokens
     try:
-        selected = select_scenarios(tokens, read_catalogue(catalogue_path()))
+        selected = select_scenarios(
+            [token for token in tokens if token != EVAL_DAYS_FLAG], read_catalogue(catalogue_path())
+        )
+        require_eval_days_granted(selected, granted)
     except CatalogueError as error:
         sys.stderr.write(f"scoring.catalogue: {error}\n")
         return 2
+    except EvalDaysNotGrantedError as error:
+        sys.stderr.write(f"scoring.catalogue: refused by {type(error).__name__}: {error}\n")
+        return 1
     sys.stdout.write("".join(f"{scenario.name}\n" for scenario in selected))
     return 0
 

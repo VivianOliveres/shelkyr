@@ -17,6 +17,7 @@ from scoring.catalogue import (
     render,
     select_scenarios,
 )
+from scoring.day_roles import DAY_ROLES, EVAL_DAYS_FLAG, DayRole
 from scoring.detection import Incident
 from scoring.scenarios import (
     SCENARIO_LEAD,
@@ -258,7 +259,7 @@ def test_select_scenarios_with_an_unknown_name_raises_naming_it_and_its_day():
     with pytest.raises(
         CatalogueError,
         match=r"^No scenario '2021-03-05-07' in the catalogue\. Expected a name such as "
-        r"\['2021-03-05-day'\], or 'days'$",
+        r"\['2021-03-05-day'\], or one of \['days', 'train', 'tuning'\]$",
     ):
         select_scenarios(["2021-03-04-01", "2021-03-05-07"], by_name())
 
@@ -310,3 +311,61 @@ def test_main_without_arguments_reads_the_command_line(committed_like, capsys, m
 
     assert catalogue.main() == 0
     assert capsys.readouterr().out == "2021-03-04-01\n"
+
+
+def day_names(role: DayRole) -> list[str]:
+    return [f"{day}-day" for day, of in sorted(DAY_ROLES.items()) if of is role]
+
+
+@pytest.mark.parametrize("role", [DayRole.TRAIN, DayRole.TUNING])
+def test_select_scenarios_of_a_role_gives_its_day_scenarios_by_day(role):
+    selected = select_scenarios([role.value], read_catalogue(catalogue_path()))
+
+    assert [s.name for s in selected] == day_names(role)
+
+
+def test_select_scenarios_of_the_eval_role_is_no_word_of_a_list():
+    with pytest.raises(CatalogueError, match="^No scenario 'eval' in the catalogue"):
+        select_scenarios(["eval"], read_catalogue(catalogue_path()))
+
+
+def test_select_scenarios_days_gives_every_dataset_day_eval_days_included():
+    selected = select_scenarios([DAY_SCENARIOS], read_catalogue(catalogue_path()))
+
+    assert [s.name for s in selected] == [f"{day}-day" for day in sorted(DAY_ROLES)]
+
+
+@pytest.fixture
+def with_eval_day(tmp_path, monkeypatch):
+    """A catalogue of the train day 2021-03-04 and the eval day 2021-03-23."""
+    incidents = [Incident(at(4, 10), "Tomcat01", "high CPU usage")]
+    scenarios = derive_scenarios(incidents, [date(2021, 3, 4), date(2021, 3, 23)])
+    path = write(tmp_path, render(scenarios))
+    monkeypatch.setattr(catalogue, "catalogue_path", lambda: path)
+    return path
+
+
+def test_main_with_an_eval_scenario_exits_1_naming_it_printing_nothing(with_eval_day, capsys):
+    assert catalogue.main(["2021-03-04-01", "days"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "scoring.catalogue: refused by EvalDaysNotGrantedError: 2021-03-23-day: scenario(s) of "
+        "an eval day. Scoring the eval days is the owner's decision, each time: expected no "
+        f"eval scenario, or {EVAL_DAYS_FLAG} when the owner granted this scoring\n"
+    )
+
+
+def test_main_with_an_eval_scenario_granted_prints_the_names_without_the_flag(
+    with_eval_day, capsys
+):
+    assert catalogue.main([EVAL_DAYS_FLAG, "days"]) == 0
+
+    assert capsys.readouterr().out == "2021-03-04-day\n2021-03-23-day\n"
+
+
+def test_main_of_a_train_list_needs_no_flag(with_eval_day, capsys):
+    assert catalogue.main(["train"]) == 0
+
+    assert capsys.readouterr().out == "2021-03-04-day\n"

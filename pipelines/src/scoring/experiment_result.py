@@ -26,6 +26,10 @@ re-scored from its stored `detection` rows and pooled into one score
 - **Kept out of report tables.** An experiment of `EXCLUDED_EXPERIMENTS` is refused unless
   the caller asks for it (`ExcludedExperimentError`); its result then says so, in its tags
   and on the first line of its table.
+- **Eval days.** A list holding a scenario of an eval day (`scoring.day_roles`) is refused
+  unless the owner granted it (`EvalDaysNotGrantedError`), before anything is read. Every
+  result names the day roles it pools, in its tags (`day_roles`, `eval_days_scored`) and on
+  the first line of its table, so a tuning-day number is never read as an eval number.
 
 The table opens with NAB's score (`.claude/decisions/evaluation.md`, 2026-12-02;
 `docs/scoring.md`): its value, its raw parts and its interval over the incidents only.
@@ -51,6 +55,7 @@ from replayer.experiment import Experiment
 from replayer.replay import DATASET_VERSION
 from replayer.run_registry import RunStatus, check_experiment
 from replayer.window import ReplayWindow
+from scoring.day_roles import DayRole, require_eval_days_granted, roles_in_order
 from scoring.detection import (
     BOOTSTRAP_CONFIDENCE,
     NAB_A_FN,
@@ -123,6 +128,7 @@ class ResultRequest:
     scenarios: tuple[Scenario, ...]  # in the order given
     allow_excluded: bool = False
     allow_mixed_builds: bool = False
+    eval_days_granted: bool = False  # the owner granted scoring the eval days, this time
 
 
 @dataclass(frozen=True)
@@ -141,6 +147,15 @@ class ExperimentResult:
     pooled: PooledScore
     missing_label_days: tuple[date, ...]  # margin days without labels, read as no incident
     mixed_builds: bool  # the runs were made by several builds, pooled on request
+
+    @property
+    def roles(self) -> list[DayRole]:
+        """The day roles pooled, in the order of `DayRole`."""
+        return roles_in_order([run.scenario for run in self.runs])
+
+    @property
+    def eval_days_scored(self) -> bool:
+        return DayRole.EVAL in self.roles
 
 
 def excluded_reason(experiment: Experiment, allow_excluded: bool) -> str | None:
@@ -241,6 +256,7 @@ def compute_result(db: Any, s3: S3Client, request: ResultRequest) -> ExperimentR
     scenarios that overlap are refused by the pool (`pool_scores`), after the reads."""
     experiment = request.experiment
     excluded = excluded_reason(experiment, request.allow_excluded)
+    require_eval_days_granted(request.scenarios, request.eval_days_granted)
     check_experiment(db, experiment)
     stored = read_runs(db, experiment.experiment_id)
     run_ids = select_runs(experiment, stored, request.scenarios)
@@ -287,6 +303,8 @@ def _tags(result: ExperimentResult) -> dict[str, str]:
         "experiment_name": result.experiment.name,
         "report_excluded": str(result.excluded is not None).lower(),
         "mixed_builds": str(result.mixed_builds).lower(),
+        "day_roles": ",".join(result.roles),
+        "eval_days_scored": str(result.eval_days_scored).lower(),
     }
     if result.excluded is not None:
         tags["report_excluded_reason"] = result.excluded
@@ -314,6 +332,7 @@ def runs_record(result: ExperimentResult) -> list[dict[str, Any]]:
             "scenario": run.scenario.name,
             "scenario_kind": run.scenario.kind.value,
             "scenario_day": str(run.scenario.day),
+            "scenario_role": run.scenario.role.value,
             "replay_run_id": run.replay_run_id,
             "service_versions": run.service_versions,
             "counts": {name: run.score.metrics[f"detection.{name}"] for name in _RUN_COUNTS},
@@ -330,7 +349,7 @@ def render_table(result: ExperimentResult) -> str:
     """The result as printed and logged: the metrics with their counts, the breakdown, the
     runs pooled."""
     experiment = result.experiment
-    lines = []
+    lines = [roles_line(result)]
     if result.excluded is not None:
         lines.append(f"KEPT OUT OF REPORT TABLES, aggregated on request: it {result.excluded}")
     if result.mixed_builds:
@@ -363,6 +382,18 @@ def render_table(result: ExperimentResult) -> str:
             f"{m['detection.false_positives']:>10.0f}  {versions_text(run.service_versions)}"
         )
     return "\n".join(lines)
+
+
+def roles_line(result: ExperimentResult) -> str:
+    """The table's first line: the day roles pooled, and the eval scenarios when the owner
+    granted scoring them."""
+    roles = ", ".join(result.roles)
+    if result.eval_days_scored:
+        names = ", ".join(r.scenario.name for r in result.runs if r.scenario.role is DayRole.EVAL)
+        return f"EVAL DAYS SCORED, granted by the owner: {names}. Day roles pooled: {roles}"
+    if len(result.roles) > 1:
+        return f"DAY ROLES POOLED: {roles}: not the number of one role"
+    return f"Day role: {roles}"
 
 
 def _nab_rows(pooled: PooledScore) -> list[tuple[str, str, str]]:

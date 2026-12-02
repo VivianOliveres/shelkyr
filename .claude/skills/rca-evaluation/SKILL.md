@@ -51,8 +51,24 @@ calls a model at temperature above 0 is run several times and reported with its 
 
 **5. Days are the unit of splitting.** Incidents of one day share their context, so a day
 is entirely train, tuning or eval. The assignment of days is one constant, imported
-everywhere. The day without incident is not spent on tuning thresholds unless another source of
-normal periods exists for the reported false-positive number.
+everywhere: `DAY_ROLES` in `pipelines/src/scoring/day_roles.py` (the decision:
+`.claude/decisions/evaluation.md`, 2026-12-02, "The ten days are split in time"). Tests hold
+that every dataset day has exactly one role and that no scenario of the catalogue touches
+days of two roles; a scenario's role is its day's (`Scenario.role`). The day without
+incident is not spent on tuning thresholds unless another source of normal periods exists
+for the reported false-positive number.
+
+**The eval guard.** Scoring an eval day is the owner's decision, each time. `just replay`,
+`just replay-scenarios` and `just aggregate` refuse a scenario of an eval day (exit 1, one
+line naming the eval scenarios, before the reset and before anything is read) unless given
+`--eval-days-granted-by-owner`; `days` holds the eval days, `train` and `tuning` do not. With
+the flag, the replay run is tagged `eval_days_scored=true` (a publish-only run scores
+nothing and stays `false`), and the result is tagged `eval_days_scored` and `day_roles` and
+says so on the first line of its table. Every result's first line names the day roles it
+pools, so a tuning-day number is never read as an eval number. There is no exemption in
+code, not even for a detector that reads no telemetry: the fixed-rate runs already made on
+eval days stay valid `done` runs, and aggregating them again needs the flag like anything
+else. The flag is never passed without the owner's grant for that command.
 
 ## Metrics
 
@@ -148,7 +164,7 @@ interval is not a result.
 
 An experiment's result over several scenarios pools their incidents, never averages their
 runs (`.claude/decisions/evaluation.md`, 2026-12-01): `just aggregate <experiment>
-<scenario>... | days` takes the latest `done` run of the experiment on each scenario,
+<scenario>... | days | train | tuning` takes the latest `done` run of the experiment on each scenario,
 refuses a list with a scenario lacking one, re-scores each run from its `detection` rows and
 computes every metric once on the pool (`pool_scores` in the scoring module). An experiment
 kept out of report tables (`EXCLUDED_EXPERIMENTS`, `pipelines/src/scoring/experiment_result.py`)
@@ -168,7 +184,8 @@ an artifact.
 
 ## Before writing: answer in one line each
 
-1. Which days are train, tuning and eval, and where is that assignment defined?
+1. Which days are train, tuning and eval (`DAY_ROLES`, `pipelines/src/scoring/day_roles.py`),
+   and does this scoring touch an eval day (the owner's grant, rule 5)?
 2. For every input of the component under test: at what available time does it become
    available, and what guarantees it is not read earlier?
 3. Which earlier experiment does this compete with, and what is that experiment's score?

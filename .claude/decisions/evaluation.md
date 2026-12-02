@@ -313,6 +313,11 @@ on 2026-12-02.
   03-23, 03-24 or 03-25.
 - The fixed-rate runs of 2026-12-01 on the eval days stand (granted that day): they read no
   telemetry.
+- As built (`pipelines/src/scoring/day_roles.py`): a replay of a scenario of an eval day is
+  refused too, publish-only included, since one rule is simpler than two; the flag that
+  lifts the refusal is the same for a replay and an aggregation; every result table states
+  on its first line the role or roles it pools. No exemption for an experiment that reads
+  no telemetry: aggregating the fixed-rate runs on eval days again needs the flag.
 **Rejected**: eval on 03-09, 03-10 and 03-12 with tuning on 03-23 to 03-25. It would put
 incidents of every reason in eval, but the tuning would use days that come after the eval
 days.

@@ -15,8 +15,8 @@ scenario"). Pure: no IO, no label reader; the incidents arrive as `Incident` val
 - Every scenario holds each detection window whole or not at all, and expects the number of
   incidents whose t0 is inside it: both are checked as the scenarios are built.
 
-A scenario's role (train, tuning, eval) is its day's: no assignment exists yet; it will be
-looked up by `Scenario.day`.
+A scenario's role (train, tuning, eval) is its day's (`scoring.day_roles`, the one
+assignment): `Scenario.role`, which refuses a window touching days of two roles.
 """
 
 from collections.abc import Sequence
@@ -25,6 +25,7 @@ from datetime import date, datetime, timedelta
 from enum import StrEnum
 
 from replayer.window import ReplayWindow
+from scoring.day_roles import DayRole, window_role
 from scoring.detection import (
     WINDOW_AFTER_T0,
     WINDOW_BEFORE_T0,
@@ -61,6 +62,13 @@ class Scenario:
     @property
     def window(self) -> ReplayWindow:
         return ReplayWindow(self.start, self.end)
+
+    @property
+    def role(self) -> DayRole:
+        """The role of its day, the first its window touches, which every other day it
+        touches must share. Raises `DayRoleError` otherwise, or for a day that is not a
+        dataset day."""
+        return window_role(f"Scenario {self.name}", self.window.days())
 
 
 def derive_scenarios(incidents: Sequence[Incident], days: Sequence[date]) -> list[Scenario]:

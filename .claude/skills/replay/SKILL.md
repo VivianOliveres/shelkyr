@@ -18,13 +18,25 @@ just replay experiments/publish-only.toml \
     --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00
 just scenarios   # regenerate scenarios/bank.toml from the labels
 just replay-scenarios experiments/fixed-rate-15min.toml 2021-03-04-02 2021-03-04-04  # one after the other
+just replay-scenarios experiments/NAME.toml tuning   # the day scenarios of the tuning days
 just aggregate experiments/fixed-rate-15min.toml 2021-03-04-02 2021-03-04-04  # the result
+just aggregate experiments/NAME.toml train           # the result over the train days
 ```
 
 `just replay-scenarios` checks the whole list against the catalogue (`days` names every day
-scenario), then replays one scenario after the other and stops at the first replay that
-fails, with its exit code. Day scenarios may be eval days: which ones to replay is the
-owner's call each time (question 3 below).
+scenario, `train` and `tuning` the day scenarios of that role), then replays one scenario
+after the other and stops at the first replay that fails, with its exit code.
+
+**Eval days are refused.** The role of each day is `DAY_ROLES` in
+`pipelines/src/scoring/day_roles.py`. A scenario of an eval day (`days` holds them) is
+refused by `just replay`, `just replay-scenarios` (for the whole list, before the first
+replay) and `just aggregate`: exit 1, one line naming the eval scenarios and saying that
+scoring the eval days is the owner's decision each time, no traceback, before the reset and
+before anything is read. Only the owner lifts it, per command, with
+`--eval-days-granted-by-owner` (`replay-scenarios` passes it on to every replay); the run
+and the result are then tagged `eval_days_scored=true`, and the result's table says so on
+its first line (question 3 below). A window given by hand (`--start/--end`, publish-only,
+never scored) is not checked.
 
 A replay runs on a **scenario**, a named window of the catalogue `scenarios/bank.toml` that
 cuts no incident's detection window (`.claude/decisions/evaluation.md`, 2026-11-30;
@@ -38,7 +50,8 @@ the labels give.
 
 Exit codes (`replayer/__main__.py`): 0 the run is `done` or `published`; 1 the replay
 stopped, with a one-line message and no traceback when the stop is one the replayer raises
-on purpose (a refusal before the reset, a wait timeout: `EXPECTED_ERRORS`) and with a
+on purpose (a refusal before the reset, an eval scenario without the grant, a wait timeout:
+`EXPECTED_ERRORS`) and with a
 traceback when it is a bug; 2 a usage error, which includes a scored run without
 `--scenario` and an experiment file holding a window, a scenario or an instant; 143 SIGTERM.
 
@@ -168,7 +181,7 @@ a service (`service_versions`) are refused unless `--allow-mixed-builds` is give
    `scoring/matching.json` (`rca-evaluation`, rule 14). A metric with no defined value (a
    rate over no incident) is left out and named by a tag `undefined.<metric>`; a day of
    labels missing on the window's margin is named by the tag `scoring.label_days_missing`.
-   A scenario's name, kind, day and expected number of incidents are params of the run.
+   A scenario's name, kind, day, role and expected number of incidents are params of the run.
    The rows read must be exactly as many as the `detections` the services reported, or
    the run fails before anything is scored or logged (`DetectionCountError`): another
    writer on the run, or rows not committed when it was reported done. The reported count
@@ -273,4 +286,5 @@ the test cluster of `.claude/rules/lang/rust.md`, and one lock makes concurrent
    experiment, or a new experiment?
 2. Is the stack up (`just ps`), is each service under test running (`just detector`), and
    is the GPU free if the explainer runs?
-3. Is this a scored run on eval days? That is the owner's decision each time.
+3. Is this a scored run on eval days? That is the owner's decision each time: without
+   their grant for this command, `--eval-days-granted-by-owner` is not passed.

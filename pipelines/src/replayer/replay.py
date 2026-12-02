@@ -26,8 +26,9 @@ Rows of earlier runs are kept.
 The labels never enter this module or anything it imports: a unit test holds it on the
 import graph of the package. The window check and the score are the steps that read them, so
 they come in as functions of the stack, bound by the caller (`replayer.__main__.open_stack`).
-A scenario arrives resolved (`ReplayRequest.scenario`): its window, and its name, kind, day
-and expected count, which go to the MLflow run and to the score, never to the topic.
+A scenario arrives resolved (`ReplayRequest.scenario`): its window, and its name, kind, day,
+role and expected count, which go to the MLflow run and to the score, never to the topic.
+Whether it may be an eval day is decided before the request reaches this module.
 """
 
 import signal
@@ -114,6 +115,9 @@ class ReplayRequest:
     speed: float | None  # None: as fast as the broker accepts
     wait_timeout_s: float = WAIT_TIMEOUT_S  # per service under test, after the close
     scenario: "Scenario | None" = None  # the scenario replayed; None: a window given by hand
+    # A scored run on an eval day, granted by the owner: set by the entry point once the grant
+    # is checked (`scoring.day_roles.require_eval_days_granted`), and tagged on the run.
+    eval_days_scored: bool = False
 
     def __post_init__(self) -> None:
         if self.scenario is not None and self.scenario.window != self.window:
@@ -213,7 +217,7 @@ def _run(
     `scoring`.
     """
     mlflow.set_experiment(MLFLOW_EXPERIMENT)
-    with mlflow.start_run(run_name=_run_name(request), tags=_tags(request.experiment)) as run:
+    with mlflow.start_run(run_name=_run_name(request), tags=_tags(request)) as run:
         replay_run_id = run.info.run_id
         insert_replay_run(stack.db, replay_run_id, request.experiment, request.window)
         try:
@@ -355,8 +359,12 @@ def _run_name(request: ReplayRequest) -> str:
     return f"{request.experiment.name} {request.window.start:%Y-%m-%dT%H:%M:%SZ}"
 
 
-def _tags(experiment: Experiment) -> dict[str, str]:
-    return {"experiment_id": experiment.experiment_id, "experiment_name": experiment.name}
+def _tags(request: ReplayRequest) -> dict[str, str]:
+    return {
+        "experiment_id": request.experiment.experiment_id,
+        "experiment_name": request.experiment.name,
+        "eval_days_scored": str(request.eval_days_scored).lower(),
+    }
 
 
 def _log_params(request: ReplayRequest, prepared: _Prepared) -> None:
@@ -385,6 +393,7 @@ def _scenario_params(scenario: "Scenario") -> dict[str, str | int]:
         "scenario": scenario.name,
         "scenario_kind": scenario.kind.value,
         "scenario_day": str(scenario.day),
+        "scenario_role": scenario.role.value,
         "scenario_expected_incidents": scenario.expected_incidents,
         "scenario_lead_shortened": str(scenario.lead_shortened).lower(),
     }

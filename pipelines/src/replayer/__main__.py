@@ -23,6 +23,11 @@ An experiment without a service under test waits for no service, is not scored a
 time, both bounds ISO 8601 instants WITH an offset (a naive one is refused, since the
 dataset's days are UTC+8 and its data UTC).
 
+A scenario of an eval day (`scoring.day_roles`) is refused before anything is read or
+touched unless `--eval-days-granted-by-owner` is given: scoring the eval days is the owner's
+decision, each time. The run's MLflow tags then say so (`eval_days_scored`), and its params
+name the scenario's role.
+
 `--speed` paces the replay against available time (60: one hour of data per minute); by
 default it goes as fast as the broker accepts. The speed never changes what is published.
 
@@ -36,6 +41,7 @@ other exception is a bug: Python prints its traceback and exits 1.
 """
 
 import argparse
+import dataclasses
 import math
 import signal
 from collections.abc import Generator
@@ -64,6 +70,7 @@ from replayer.wait import (
 )
 from replayer.window import ReplayWindow, parse_instant
 from scoring.catalogue import catalogue_path, find_scenario
+from scoring.day_roles import EVAL_DAYS_FLAG, EvalDaysNotGrantedError, require_eval_days_granted
 from scoring.detection import CutWindowError, DetectionOutsideReplayError
 from scoring.replay_run import (
     DetectionCountError,
@@ -88,6 +95,7 @@ EXIT_FAILED = 1
 # replayer, the scoring and the storage: a new one is listed here or knowingly left out.
 EXPECTED_ERRORS: tuple[type[Exception], ...] = (
     ForeignEndpointError,  # an endpoint, or an advertised broker, is not Shelkyr's
+    EvalDaysNotGrantedError,  # a scenario of an eval day, without the owner's grant
     MissingPartitionError,  # a bronze day of the window, or a labels day, is absent
     CutWindowError,  # the window cuts a detection window
     ExpectedIncidentsError,  # the labels do not give the scenario's count
@@ -167,19 +175,30 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="Per service, in seconds (default: %(default)s)",  # pragma: no mutate - help wording
     )
+    parser.add_argument(
+        EVAL_DAYS_FLAG,
+        action="store_true",
+        help="The owner granted scoring the eval days, this time",  # pragma: no mutate - help
+    )
     return parser
 
 
 def parse_request(argv: list[str] | None = None) -> ReplayRequest:
+    """The request `argv` gives. Exits 2 on a usage error; raises `EvalDaysNotGrantedError`
+    for a scenario of an eval day without `EVAL_DAYS_FLAG`, before anything is read."""
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
         window, scenario = _window(args)
         experiment = load_experiment(args.experiment)
         # Refuses a scored run without a scenario: the request is the one place that does.
-        return ReplayRequest(experiment, window, args.speed, args.wait_timeout, scenario)
+        request = ReplayRequest(experiment, window, args.speed, args.wait_timeout, scenario)
+        replayed = [] if scenario is None else [scenario]
+        granted = require_eval_days_granted(replayed, args.eval_days_granted_by_owner)
     except ValueError as error:  # ExperimentFileError, CatalogueError, ScoredRunWithout...
         parser.error(str(error))
+    # Tagged on the run when it is scored: a publish-only run on an eval day scores nothing.
+    return dataclasses.replace(request, eval_days_scored=bool(granted and request.scored))
 
 
 def _window(args: argparse.Namespace) -> tuple[ReplayWindow, Scenario | None]:
