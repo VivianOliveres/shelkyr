@@ -1,6 +1,6 @@
 ---
 name: rca-evaluation
-description: Rules for any code that replays incident days, scores the anomaly detector or the root-cause explainer, or reports a detection or RCA metric - replay integrity, metric definitions, baselines, what to report. Load before writing or reviewing a detector, an explainer, the replayer or the backtest.
+description: Rules for any code that replays incident days, scores the anomaly detector or the root-cause explainer, or reports a detection or RCA metric - replay integrity, metric definitions, the score, what to report. Load before writing or reviewing a detector, an explainer, the replayer or the backtest.
 ---
 
 # RCA evaluation: replay and backtest
@@ -129,15 +129,17 @@ detector problem, not an explainer problem.
 
 ## What a result needs before it is believed
 
-**11. Baselines first.** They are built before the first real method and reported in every
-table:
+**11. The bar is a score above zero.** No baseline row is built or reported for detection
+(`.claude/decisions/evaluation.md`, 2026-12-02, "A detection result is read against zero"):
 
-- detection: a static threshold on the business KPIs; a detector that fires at a fixed
-  rate regardless of data;
-- root cause: the most frequent component and the most frequent reason of the train days,
-  with no telemetry read at all.
-
-A method that does not beat these adds nothing, whatever its absolute score.
+- detection: a method is judged on its score (rule 8, "The score"). Zero is a detector that
+  never fires; a method that does not score above zero adds nothing. For scale only,
+  `docs/scoring.md` gives the score of a clock that fires every 15 minutes and reads no
+  telemetry, on the ten day scenarios. The fixed-rate experiments exist to check the scoring
+  path, not to sit in a results table;
+- root cause: the explainer has no score yet. Until it has one, its number to beat is the
+  most frequent component and the most frequent reason of the train days, with no telemetry
+  read at all.
 
 **12. Few incidents, wide margins.** The dataset has 136 incidents and some reasons have
 fewer than ten. Report counts beside every share, a bootstrap interval resampled by
@@ -169,12 +171,12 @@ an artifact.
 1. Which days are train, tuning and eval, and where is that assignment defined?
 2. For every input of the component under test: at what available time does it become
    available, and what guarantees it is not read earlier?
-3. Which baseline does this compete with, and on which metric?
+3. Which earlier experiment does this compete with, and what is that experiment's score?
 4. Is this scored in isolation (detection supplied) or end to end?
 
 ## Delivery evidence
 
 5. The MLflow run id, the days replayed and the number of incidents scored.
-6. The metrics table with counts, intervals and the baselines.
+6. The metrics table with the score first, then the counts and intervals.
 7. Two replays of the same day giving the same detections (or the measured spread).
 8. What the misses have in common, and the reviewer brief of `ml-experiments`.

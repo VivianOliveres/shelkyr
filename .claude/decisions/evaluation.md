@@ -266,3 +266,30 @@ the calibration rule of the entry above; the formula and its other rules stand.
 **Open**: the failures the labels do not list now cost a full detection each. If an analysis
 of the false positives of a real method shows many of them are such failures, the answer is
 to report them apart, not to lower the weight after seeing results.
+
+## 2026-12-02: A detection result is read against zero; no baseline row is built or reported
+
+**Problem**: rule 11 of `rca-evaluation` required two detection baselines (a static threshold
+on the business KPIs, a fixed-rate detector) built first and shown in every table, because a
+detection rate alone could not be read. The score with a false positive weight of 1 (the
+two entries above) makes a detector that fires on a schedule score far below zero, so the
+table no longer needs a row to be read against. Decided by the owner on 2026-12-02.
+**Decided**:
+- The bar for a detection method is a score above zero. Zero is a detector that never
+  fires.
+- No baseline row in the results tables. One number is kept for scale, in
+  `docs/scoring.md`: the score of the clock that fires every 15 minutes over the ten day
+  scenarios.
+- The fixed-rate algorithm and its experiments stay: they check the path from the broker to
+  the score, and their runs are the measurements behind that number.
+- The static threshold on the business KPIs is no longer a baseline: it is the first method
+  that reads telemetry, judged like any other.
+- Rule 11 keeps its number and is rewritten; `docs/anomaly-detector.md` follows.
+- Earlier entries that speak of baselines are left as written: they are the record.
+**Rejected**: keeping the baseline rows beside the score (Claude's position on 2026-12-01):
+two references for one judgement, and the owner does not read a result that way.
+**Open**:
+- The explainer has no score yet. Its number to beat stays the most frequent component and
+  reason of the train days, until a score is defined for it (the owner's call then).
+- The comments of `experiments/fixed-rate-15min.toml` and `fixed-rate-60min.toml` still say
+  "baseline of rule 11": a file that has replay runs is not edited.

@@ -76,7 +76,7 @@ so it cannot meet another stack on the same machine; keep it so.
 | `.claude/rules/pipelines/data-engineering.md`, `data-privacy.md` | pipeline rules | on a file under `pipelines/` (privacy: also migrations) |
 | `.claude/rules/devops/compose.md` | compose and Dockerfile conventions | on a file under `infra-local/`, a Dockerfile |
 | `.claude/skills/replay` | how a replay runs: the two ids, the six steps, the contract of a service | on demand |
-| `.claude/skills/rca-evaluation` | replay integrity, detection and root-cause metrics, baselines | preloaded in the `ml-python` agent |
+| `.claude/skills/rca-evaluation` | replay integrity, detection and root-cause metrics, the score | preloaded in the `ml-python` agent |
 | `.claude/skills/ml-experiments`, `llm-inference` | ML and LLM rules, the explainer | preloaded in the `ml-python` agent |
 | `.claude/skills/commit`, `tdd` | procedures | on demand |
 | `.claude/agents/` | `data-engineer-python`, `ml-python`, `backend-rust`, `devops-local`, `code-reviewer` | when delegated to |

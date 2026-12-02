@@ -35,7 +35,7 @@ pub enum DetectorConfig {
     /// Follows the replay and detects nothing (delivery C of
     /// `.claude/decisions/architecture.md`, 2026-11-27).
     Skeleton {},
-    /// The fixed-rate baseline of `rca-evaluation`, rule 11: fires on a schedule, whatever the
+    /// The fixed-rate detector (`docs/scoring.md`): fires on a schedule, whatever the
     /// data.
     FixedRate(FixedRateParams),
 }

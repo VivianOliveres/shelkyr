@@ -16,8 +16,8 @@ the detection models, the explainer and the backtest that scores them, from the 
 a versioned model exported for the Rust detector.
 
 The `rca-evaluation`, `ml-experiments` and `llm-inference` skills are in your context: they
-are your rules. Start with the simplest method that fits the signal and with the baselines
-of `rca-evaluation`; a deep model is proposed only with the number it has to beat.
+are your rules. Start with the simplest method that fits the signal and with the bar of
+`rca-evaluation`, rule 11; a deep model is proposed only with the number it has to beat.
 
 The owner knows data and backend engineering well and is learning this domain. When you
 deliver, add two or three sentences on what the method assumes and when it fails.

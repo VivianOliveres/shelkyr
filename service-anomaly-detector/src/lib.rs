@@ -2,7 +2,7 @@
 //! (start, rows, end), runs the detector the experiment selects and writes its detections to
 //! Postgres, and reports the run on its status endpoint. Its detectors are the skeleton,
 //! which detects nothing (`.claude/decisions/architecture.md`, 2026-11-27, delivery C), and
-//! the fixed-rate baseline (`rca-evaluation`, rule 11).
+//! the fixed-rate detector, a clock that reads no telemetry (`docs/scoring.md`).
 
 pub mod api;
 pub mod config;

@@ -72,8 +72,8 @@ Detection windows cover a good part of a day: with 10 to 21 incidents, 16 minute
 between 2.7 and 5.6 hours of 24 (less where windows overlap). A detection thrown at random
 has roughly a 10 to 20% chance of falling in a window, and **a detector that fires every
 16 minutes finds every incident** while producing about 90 detections a day. This is why
-the fixed-rate baseline of rule 11 exists, and why a detection rate is never read without
-its false positives and duplicates.
+a detection rate is never read alone: the score of `docs/scoring.md` charges every false
+positive, and such a clock scores far below zero.
 
 ## 3. What the signals allow
 
@@ -107,7 +107,7 @@ traffic (about 1,230 of 1,440 minutes).
 | fact | consequence |
 |---|---|
 | 41 to 50 requests per minute per service on average, on a half-volume day. | `sr` moves in steps of about 2%: one failed request is a visible drop. `mrt` is a mean over a few dozen requests, so heavy-tailed and noisy. |
-| `sr` is below 100 on about 10 minutes of the day per service, `rr` on 9 to 14. | The success rate is almost always exactly 100: its spread is zero, a z-score is meaningless, and a **static threshold** is the natural test. This is the baseline of rule 11, and probably a strong one. |
+| `sr` is below 100 on about 10 minutes of the day per service, `rr` on 9 to 14. | The success rate is almost always exactly 100: its spread is zero, a z-score is meaningless, and a **static threshold** is the natural test. This is the first method to try, and probably a strong one. |
 | Mean `mrt` differs by a factor 3 between services (about 750 to 2,200 ms). | Thresholds on response time are per service, never global. |
 | No row when there is no traffic. | Silence is not zero (see the trap in `docs/bank-dataset.md`): the detector decides what a missing minute means, and the stream has no clock message to tell late from missing (open point of the 2026-11-27 architecture entry). Container metrics arrive continuously, so the replay clock itself moves finely. |
 
@@ -202,15 +202,15 @@ and a verdict for Shelkyr. Verdicts:
 
 | verdict | meaning |
 |---|---|
-| **baseline** | required by rule 11, built before anything else |
+| **reference** | reads no telemetry; checks the scoring path and gives a point of comparison |
 | **first wave** | cheap, fits the signals, a scorer of a few lines in Rust |
 | **second wave** | worth an experiment once the first wave has numbers to beat |
 | **benchmark only** | can be run offline in Python for comparison, not meant to be served |
 | **no** | does not fit this dataset or this evaluation; the reason is in section 7 |
 
-### 5.1 Baselines
+### 5.1 The simplest method and the clock
 
-**Static threshold on the business KPIs** (baseline). Fire when a service's `sr` is under
+**Static threshold on the business KPIs** (first wave). Fire when a service's `sr` is under
 a fixed value, or its `mrt` above a fixed value, for some time.
 *Example*: `sr` of ServiceTest3 reads 100, 100, 95.6, 91.1: under 99 for two minutes, a
 detection at the second minute.
@@ -221,8 +221,9 @@ A refinement from SRE practice is the **burn rate**: fire when the errors of the
 minutes consume the error budget N times faster than allowed. The usual pairing with a
 one-hour window does not fit a 15-minute detection window; only the short window is usable.
 
-**Fixed-rate detector** (baseline). Fires every N minutes whatever the data. It gives the
-chance level of section 2 for any false positive budget.
+**Fixed-rate detector** (reference). Fires every N minutes whatever the data. Built and
+scored (`docs/scoring.md`): every 15 minutes it finds every incident and scores far below
+zero. It checks the scoring path; it is not a row of the results tables.
 
 ### 5.2 Point tests on a trailing window
 
@@ -563,8 +564,8 @@ would help and where duplicates will come from.
 ## 8. What can be tested, and how
 
 Every line is an experiment in the project's sense: a configuration file, replay runs on
-tuning days through the Rust detector, scored by the one scoring module, with the two
-baselines in every table (rules 11 and 14). Rejected on 2026-11-25 and therefore not
+tuning days through the Rust detector, scored by the one scoring module, and judged on a score
+above zero (rule 11). Rejected on 2026-11-25 and therefore not
 proposed: screening methods in a Python batch loop over Parquet.
 
 That decision has a cost worth planning for: each method tried is Rust code. It argues for
@@ -576,7 +577,7 @@ small function behind them, so that the methods of the first wave differ by a fe
 
 | step | experiment | the question it answers |
 |---|---|---|
-| 0 | The two baselines of rule 11 | What is the chance level, and how far does a fixed limit on `sr` and `mrt` go? |
+| 0 | A static threshold on the business KPIs | How far does a fixed limit on `sr` and `mrt` go? (The fixed-rate clock is done: `docs/scoring.md`.) |
 | 1 | Robust z-score and CUSUM on the business KPIs only | **How many incidents are visible from the user side at all?** The ceiling of symptom-first detection, per reason and per component kind. |
 | 2 | Robust z-score on a curated list of resource KPIs per component, agreement rule per component | How many incidents are visible on their own component, and at what false positive cost? |
 | 3 | Same with plain z-score, EWMA, CUSUM, two-window test | Does the choice of test matter, or only the aggregation? |

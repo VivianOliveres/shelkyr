@@ -107,7 +107,12 @@ scenarios, computed from their measured parts:
 | 2 | −474 | −243 | −116 |
 
 Every clock scores below zero from 0.33 on. At 1 they are far below: a result above zero
-is not explained by firing on a schedule, and no baseline row is needed to read it.
+is not explained by firing on a schedule.
+
+**How a result is read.** The bar is a score above zero: zero is a detector that never
+fires. No baseline row sits in the results tables. One number is kept for scale: **a clock
+that fires every 15 minutes scores −192 over the ten day scenarios** (it finds the 136
+incidents and raises 801 false positives).
 
 What `w` = 1 means for a detector that finds all 136 incidents at once, by its false
 positives over the ten days: 10 (one a day) leave it at 96, 50 at 82, 204 (one an hour of
