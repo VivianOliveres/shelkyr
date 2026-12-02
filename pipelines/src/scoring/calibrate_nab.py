@@ -1,12 +1,18 @@
-"""Calibrate NAB's false positive weight on the dataset: `just calibrate-nab`
-(`.claude/decisions/evaluation.md`, 2026-12-02).
+"""A report on NAB's false positive weight: the weight at which a detector firing at random
+would score 0 on average, `just calibrate-nab`.
 
-The weight `w` (`scoring.detection.NAB_A_FP`) is the one at which a detector firing at random
-scores 0 on average, as NAB calibrates its profiles. The random detector: over each day
-scenario of the catalogue, every tick of the replayed window (an instant that is a whole
-multiple of `RANDOM_STEP` since the UTC epoch: every whole minute) fires independently with
-probability `RANDOM_PROBABILITY`, one detection at that tick. Each scenario is scored as one
-run by `scoring.detection` (its matching and `nab_parts`), and the runs are pooled.
+That is how NAB calibrates its standard profile. Shelkyr does not use it: the owner set
+`NAB_A_FP` to 1 (`.claude/decisions/evaluation.md`, 2026-12-02, "The false positive weight of
+the score is 1"), because at the calibrated weight a clock that reads no telemetry scored 40.
+The report stays to show where the stored weight stands against that rule: per step of the
+random detector, the weight at which it scores 0, and its score at the stored `NAB_A_FP`. It
+checks nothing and sets nothing.
+
+The random detector: over each day scenario of the catalogue, every tick of the replayed
+window (an instant that is a whole multiple of the step since the UTC epoch) fires
+independently with probability `RANDOM_PROBABILITY`, one detection at that tick. Each scenario
+is scored as one run by `scoring.detection` (its matching and `nab_parts`), and the runs are
+pooled.
 
 The raw score is linear in `w`, so the expected pooled score is 0 at
 `w = E[credit + NAB_A_FN * detected] / E[unweighted false positive cost]`
@@ -21,13 +27,11 @@ The raw score is linear in `w`, so the expected pooled score is 0 at
   reported with `w`'s.
 
 Read only: it reads the catalogue and the labels of the day scenarios (scoring code, which may
-read every day's labels), writes nothing and replays nothing. It prints `w` at `RANDOM_STEP`,
-and for the owner at the steps of `STEPS_SHOWN`, which are not stored (the step is the open
-point of the decision).
+read every day's labels), writes nothing and replays nothing. It prints one line per step:
+`RANDOM_STEP` (NAB's one draw per data point, here per minute), then `STEPS_SHOWN`.
 
-Exit codes: 0, `NAB_A_FP` is the calibration at `RANDOM_STEP` rounded to `NAB_A_FP_DECIMALS`
-decimals (`rounded_weight`); 3 (`EXIT_DISAGREES`), it is not; 1, a refusal this command raises
-on purpose (`EXPECTED_ERRORS`), logged without a traceback. Any other exception is a bug.
+Exit codes: 0, the report is printed; 1, a refusal this command raises on purpose
+(`EXPECTED_ERRORS`), logged without a traceback. Any other exception is a bug.
 """
 
 import sys
@@ -67,19 +71,16 @@ from utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-# The random detector of the calibration: NAB's rate, one draw per minute, the grain of the
-# labels and of the business KPIs (evaluation.md, 2026-12-02).
+# The random detector of the report: NAB's rate, one draw per minute, the grain of the labels
+# and of the business KPIs (evaluation.md, 2026-12-02).
 RANDOM_STEP = timedelta(minutes=1)
 RANDOM_PROBABILITY = 0.1
-# Printed beside RANDOM_STEP to show how much the step moves w; never stored.
+# Printed beside RANDOM_STEP to show how much the step moves w.
 STEPS_SHOWN = (timedelta(minutes=5), timedelta(seconds=30))
 CALIBRATION_SEED = 42
 # Enough for a standard error of w below 1e-4 at the one-minute step (measured: 7e-5).
 CALIBRATION_TRIALS = 10_000
-# NAB_A_FP is stored rounded to this many decimals.
-NAB_A_FP_DECIMALS = 2
 EXIT_FAILED = 1
-EXIT_DISAGREES = 3
 # The refusals this command raises on purpose, each with a message saying what is wrong.
 EXPECTED_ERRORS: tuple[type[Exception], ...] = (
     ForeignEndpointError,  # an endpoint is not Shelkyr's
@@ -168,30 +169,6 @@ def calibrate(runs: Sequence[CalibrationRun], detector: RandomDetector, trials: 
     )
 
 
-def rounded_weight(weight: float) -> float:
-    """`weight` as NAB_A_FP stores it."""
-    return round(weight, NAB_A_FP_DECIMALS)
-
-
-def check_constant(weight: float) -> int:
-    """The exit code: 0 when NAB_A_FP is `weight` rounded as stored, EXIT_DISAGREES when not."""
-    calibrated = rounded_weight(weight)
-    if calibrated != NAB_A_FP:
-        logger.error(
-            "NAB_A_FP is %s in scoring/detection.py, the calibration gives %s (w = %.5f). "
-            "Expected them equal: the weight is fixed once, before any method reading "
-            "telemetry is scored (evaluation.md, 2026-12-02)",
-            NAB_A_FP,
-            calibrated,
-            weight,
-        )
-        return EXIT_DISAGREES
-    logger.info(
-        "NAB_A_FP = %s is the calibration rounded to %d decimals", NAB_A_FP, NAB_A_FP_DECIMALS
-    )
-    return 0
-
-
 def read_runs(s3: S3Client, scenarios: dict[str, Scenario]) -> list[CalibrationRun]:
     """The day scenarios of the catalogue `scenarios`, with their incidents read from the
     labels and checked as before a replay."""
@@ -207,26 +184,26 @@ def read_runs(s3: S3Client, scenarios: dict[str, Scenario]) -> list[CalibrationR
 
 
 def render(runs: Sequence[CalibrationRun], calibrations: Sequence[Calibration]) -> str:
-    """The calibration as printed: one line per step."""
+    """The report as printed: one line per step."""
     incidents = sum(len(run.incidents) for run in runs)
     hours = sum((run.window.end - run.window.start for run in runs), timedelta(0)) / timedelta(
         hours=1
     )
     first = calibrations[0]
     lines = [
-        f"NAB false positive weight: a random detector over {len(runs)} day scenario(s), "
+        f"The weight at which a random detector scores 0, over {len(runs)} day scenario(s), "
         f"{incidents} incident(s), {hours:.1f} h replayed",
         f"each tick fires with probability {first.detector.probability}; {first.trials} "
         f"trials, seed {CALIBRATION_SEED}; stored NAB_A_FP = {NAB_A_FP}",
         "",
-        f"{'step':>8} {'w':>8} {'w s.e.':>8} {'rounded':>8} {'found':>7} {'false pos.':>10} "
+        f"{'step':>8} {'w':>8} {'w s.e.':>8} {'found':>7} {'false pos.':>10} "
         f"{'credit':>8} {'fp cost':>9} {'score at NAB_A_FP':>18}",
     ]
     for calibration in calibrations:
         expected = calibration.expected
         lines.append(
             f"{_step_text(calibration.detector.step):>8} {calibration.weight:>8.4f} "
-            f"{calibration.weight_se:>8.5f} {rounded_weight(calibration.weight):>8.2f} "
+            f"{calibration.weight_se:>8.5f} "
             f"{expected.detected / expected.incidents:>7.3f} "
             f"{calibration.expected_false_positives:>10.1f} {expected.credit:>8.2f} "
             f"{expected.false_positive_cost:>9.2f} {calibration.expected_score:>18.2f}"
@@ -235,7 +212,8 @@ def render(runs: Sequence[CalibrationRun], calibrations: Sequence[Calibration]) 
         "",
         f"found: the expected share of the {incidents} incidents detected; false pos., credit, "
         "fp cost (unweighted): expected pooled values; score: the expected pooled NAB score",
-        f"stored: the first step ({_step_text(RANDOM_STEP)}); the others are shown, not stored",
+        "w: the weight at which the random detector scores 0 on average, a report only: "
+        "NAB_A_FP is the owner's decision (evaluation.md, 2026-12-02)",
     ]
     return "\n".join(lines) + "\n"
 
@@ -253,8 +231,7 @@ def main() -> int:
         for step in (RANDOM_STEP, *STEPS_SHOWN)
     ]
     sys.stdout.write(render(runs, calibrations))
-    sys.stdout.flush()  # the table before the verdict, which goes to stderr
-    return check_constant(calibrations[0].weight)
+    return 0
 
 
 def _score_every_tick(run: CalibrationRun, step: timedelta) -> _Ticks:

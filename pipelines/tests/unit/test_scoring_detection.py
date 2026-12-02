@@ -122,16 +122,16 @@ def test_score_detections_reports_every_metric_with_its_count():
         "detection.false_positives_per_hour": pytest.approx(60 / 152),
         # NAB, by hand: A matched at 10:13, y = -14/16, credit tanh(2.1875) / tanh(2.5); the
         # duplicate earns 0; the false positive at 12:40 is 121 minutes after B's window
-        # (y > 3), cost 1; B missed. S = credit - 0.18 - 1 over N = 2.
+        # (y > 3), cost 1; B missed. S = credit - 1 x 1 - 1 over N = 2.
         "detection.nab_credit": pytest.approx(0.9883666799890221),
         "detection.nab_false_positive_cost_unweighted": 1.0,
         "detection.nab_missed_cost": 1.0,
-        "detection.nab_raw": pytest.approx(-0.19163332001097788),
-        "detection.nab_score": pytest.approx(45.209166999725554),
+        "detection.nab_raw": pytest.approx(-1.011633320010978),
+        "detection.nab_score": pytest.approx(24.70916699972555),
         # Two incidents resampled, the false positive cost fixed: from both missed,
-        # 100 * (-2 - 0.18 + 2) / 4, to both found as A was, 100 * (2 credit - 0.18 + 2) / 4.
-        "detection.nab_score_incident_ci_low": pytest.approx(-4.5),
-        "detection.nab_score_incident_ci_high": pytest.approx(94.91833399945111),
+        # 100 * (-2 - 1 + 2) / 4, to both found as A was, 100 * (2 credit - 1 + 2) / 4.
+        "detection.nab_score_incident_ci_low": pytest.approx(-25.0),
+        "detection.nab_score_incident_ci_high": pytest.approx(74.41833399945111),
     }
 
 
@@ -573,7 +573,7 @@ def test_nab_interval_resamples_each_incident_points_holding_the_false_positive_
     # Twenty incidents 20 minutes apart; the i-th of the first 17 found i minutes after its
     # window's start, y = (i - 16) / 16, credit tanh(5 (16 - i) / 32) / tanh(2.5); the last
     # three missed (-1 each); one false positive before every window (cost 1). Each
-    # resample: 100 * (sum of its points - 0.18 * 1 + 20) / 40.
+    # resample: 100 * (sum of its points - NAB_A_FP * 1 + 20) / 40.
     incidents = [
         Incident(at(12, 10) + i * timedelta(minutes=20), "Tomcat01", "high CPU usage")
         for i in range(20)

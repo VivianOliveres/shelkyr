@@ -105,12 +105,14 @@ verdicts above (`nab_parts`, `nab_metrics`). The formula, its sources and what i
 say are in `docs/scoring.md`; the module is the definition. It is logged beside the metrics
 of rule 6, which stay: the score does not say which of them moved.
 
-- Its false positive weight (`NAB_A_FP`) is calibrated by `just calibrate-nab`, which fails
-  when the constant and the calibration disagree. It is never changed once a method that
-  reads telemetry has been scored: every earlier result would stop being comparable.
-- A result is read against the scores of the fixed-rate experiments on the same scenarios,
-  never against zero: zero is what a random detector scores, and a clock whose period fits
-  inside the detection window scores well above it.
+- Its false positive weight (`NAB_A_FP`) is the owner's decision
+  (`.claude/decisions/evaluation.md`, 2026-12-02, "The false positive weight of the score is
+  1"). It is never changed once a method that reads telemetry has been scored: every earlier
+  result would stop being comparable. `just calibrate-nab` only reports the weight at which a
+  random detector would score zero; it checks nothing.
+- A result is read against zero: at the stored weight every fixed-rate experiment scores far
+  below it, so a score above zero is not explained by firing on a schedule. The fixed-rate
+  experiments stay as a check of the scoring path.
 - Its interval resamples the incidents only and holds the false positive cost fixed (its
   metric names say `incident`): it is not an interval over the false positives.
 

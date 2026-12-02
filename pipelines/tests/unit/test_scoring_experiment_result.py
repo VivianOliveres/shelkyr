@@ -599,7 +599,7 @@ def test_render_table_shows_each_metric_with_its_counts_and_interval(experiment,
     )
     assert "network latency                  1         0         1" in table
     assert (
-        f"2021-03-12-02    {'busy':<33}     27.24 {3:>9} {1:>9} {3:>10} {2:>10}  "
+        f"2021-03-12-02    {'busy':<33}      0.37 {3:>9} {1:>9} {3:>10} {2:>10}  "
         "service-anomaly-detector=0.1.0+95db749353dc"
     ) in table
 
@@ -615,7 +615,7 @@ def test_render_table_of_no_incident_says_why_the_rate_is_undefined(experiment, 
         in table
     )
     assert (
-        "NAB score                undefined  S 0.00 = credit 0.00 - 0.18 x false positive cost "
+        "NAB score                undefined  S 0.00 = credit 0.00 - 1.0 x false positive cost "
         "0.00 - 1.0 x missed 0 (no incident has its t0 in the replayed window)"
     ) in table
     assert "NAB score interval" not in table
@@ -658,13 +658,13 @@ def test_render_table_prints_the_whole_result_as_a_reader_sees_it(experiment, s3
     # NAB by hand: IG01 found at y = -13/16 and A at y = -14/16, credit tanh(65/32) / tanh(2.5)
     # + tanh(2.1875) / tanh(2.5); false positives 51 minutes after B's window (y > 3: 1) and
     # 13 minutes after Redis01's (tanh(65/32)); B and Redis01 missed. Per run: QUIET
-    # 100 * (c1 + 1) / 2, BUSY 100 * (c2 - 0.18 F - 2 + 3) / 6.
+    # 100 * (c1 + 1) / 2, BUSY 100 * (c2 - F - 2 + 3) / 6 (w = 1).
     assert render_table(result).split("\n") == [
         f"Experiment fixed-rate-test ({experiment.experiment_id}), 2 scenario(s): "
         "2021-03-12-01, 2021-03-12-02",
         "",
         "metric                       value  counts",
-        "NAB score                    45.17  S -0.39 = credit 1.97 - 0.18 x false positive cost "
+        "NAB score                    25.02  S -2.00 = credit 1.97 - 1.0 x false positive cost "
         "1.97 - 1.0 x missed 2",
         f"NAB score interval                  95% CI [{nab_low:.2f}, {nab_high:.2f}] over the "
         "incidents only: the false positive cost is held fixed",
@@ -690,6 +690,6 @@ def test_render_table_prints_the_whole_result_as_a_reader_sees_it(experiment, s3
         "incidents  detected detections false pos.  service versions",
         f"2021-03-12-01    {'quiet':<33}     98.96         1         1          1          0  "
         "service-anomaly-detector=0.1.0+95db749353dc",
-        f"2021-03-12-02    {'busy':<33}     27.24         3         1          3          2  "
+        f"2021-03-12-02    {'busy':<33}      0.37         3         1          3          2  "
         "service-anomaly-detector=0.1.0+95db749353dc",
     ]

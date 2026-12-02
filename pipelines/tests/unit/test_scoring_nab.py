@@ -137,6 +137,17 @@ def test_nab_metrics_hold_the_raw_parts_and_the_score_at_the_stored_weight():
     }
 
 
+def test_nab_one_false_positive_cancels_one_incident_found_at_its_window_start():
+    # The owner's weight (evaluation.md, 2026-12-02): A and C found at their window's start
+    # (2), two false positives with no window before them (2 at the whole weight). At w = 1,
+    # S = 2 - 2 = 0, halfway between never firing (-2) and perfect (2): 100 * (0 + 2) / 4.
+    # Fails if NAB_A_FP moves from 1.
+    metrics, _ = nab_metrics(parts([A, C], (10, 2), (10, 5), (10, 11), (10, 59)))
+
+    assert metrics["detection.nab_raw"] == 0.0
+    assert metrics["detection.nab_score"] == 50.0
+
+
 def test_nab_score_without_incident_is_undefined_and_its_parts_defined():
     metrics, undefined = nab_metrics(parts([], (10, 5)))
 

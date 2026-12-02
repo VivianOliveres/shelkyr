@@ -1,4 +1,5 @@
-"""The calibration of NAB's false positive weight (`scoring.calibrate_nab`), on synthetic runs
+"""The report of the weight at which a random detector scores 0 (`scoring.calibrate_nab`),
+on synthetic runs
 whose expectation is computed by hand, and its reading of the labels from real Parquet under
 `tmp_path`. Hand values use `s(y) = -tanh(5 y / 2)`."""
 
@@ -12,14 +13,11 @@ from scoring_labels import D12, label, write_labels
 from replayer.window import ReplayWindow
 from scoring.calibrate_nab import (
     CALIBRATION_SEED,
-    EXIT_DISAGREES,
     CalibrationRun,
     RandomDetector,
     calibrate,
-    check_constant,
     read_runs,
     render,
-    rounded_weight,
     ticks,
 )
 from scoring.detection import NAB_A_FP, Incident
@@ -106,20 +104,6 @@ def test_calibrate_pools_the_runs():
     assert calibration.weight == pytest.approx(4 / (2 * FALSE_POSITIVE_COST), rel=1e-12)
 
 
-def test_rounded_weight_keeps_two_decimals():
-    assert (rounded_weight(0.17948), rounded_weight(0.1749)) == (0.18, 0.17)
-
-
-@pytest.mark.parametrize("offset", [0.0, 0.004, -0.004])
-def test_check_constant_of_a_weight_rounding_to_the_stored_one_exits_zero(offset):
-    assert check_constant(NAB_A_FP + offset) == 0
-
-
-@pytest.mark.parametrize("offset", [0.006, -0.006])
-def test_check_constant_of_a_weight_rounding_elsewhere_exits_disagreeing(offset):
-    assert check_constant(NAB_A_FP + offset) == EXIT_DISAGREES
-
-
 def test_read_runs_reads_the_incidents_of_the_day_scenarios_only(tmp_path):
     s3 = S3Client.for_directory(tmp_path / "lake")
     (tmp_path / "lake" / RAW_BANK_TELEMETRY / "2021_03_12").mkdir(parents=True)
@@ -153,19 +137,13 @@ def test_render_prints_one_line_per_step_with_its_weight():
 
 def test_render_prints_the_expected_counts_and_score_of_a_step():
     # Every tick fires: both incidents found at their window's start (credit 2); false
-    # positives: 11 ticks before A's window, 11 between the two, 4 after D's.
+    # positives: 11 ticks before A's window (1 each), 11 at k/16 after A's (k = 1..11), 4
+    # after D's (k = 1..4), each tanh(5 k / 32). w = (2 + 2) / cost; the score at the stored
+    # weight, 1: 100 * (2 + 2 - cost) / 4.
     later = Incident(at(12, 10, 40), "Mysql02", "network latency")  # window 10:39 to 10:55
     run = CalibrationRun("2021-03-12-day", RUN.window, (A, later))
     calibration = calibrate([run], RandomDetector(MINUTE, 1.0), trials=2)
 
     row = render([run], [calibration]).splitlines()[4].split()
 
-    assert row[3:] == [
-        "0.00000",
-        f"{rounded_weight(calibration.weight):.2f}",
-        "1.000",
-        "26.0",
-        "2.00",
-        f"{calibration.expected.false_positive_cost:.2f}",
-        f"{calibration.expected_score:.2f}",
-    ]
+    assert row[2:] == ["0.2033", "0.00000", "1.000", "26.0", "2.00", "19.67", "-391.83"]

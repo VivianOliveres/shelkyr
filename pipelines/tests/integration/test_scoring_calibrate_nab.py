@@ -1,35 +1,29 @@
-"""NAB's false positive weight is the calibration on the day scenarios: the stored constant
-cannot drift from the labels (`.claude/decisions/evaluation.md`, 2026-12-02).
+"""The report of `just calibrate-nab` runs against the stack and reproduces the weight measured
+on 2026-12-02 (`docs/scoring.md`, "The weight of a false positive"): the page's numbers stay
+true while the labels and the scoring do not change.
 
 Needs `just up` and the bronze labels (`normalize_bank`), and the environment of
-`infra-local/.env` (`just test-integration` loads it). Reads only; about ten seconds.
+`infra-local/.env` (`just test-integration` loads it). Reads only; about thirty seconds.
 """
 
 import pytest
-from replayer_stack import checked_config
 
-from scoring.calibrate_nab import (
-    CALIBRATION_TRIALS,
-    RANDOM_PROBABILITY,
-    RANDOM_STEP,
-    RandomDetector,
-    calibrate,
-    check_constant,
-    read_runs,
-)
-from scoring.catalogue import catalogue_path, read_catalogue
-from storage.s3_client import S3Client
+from scoring.calibrate_nab import main
 
 pytestmark = pytest.mark.integration
 
+# The weight at which the random detector scores 0 at a one-minute step, measured on
+# 2026-12-02 (standard error 7e-5).
+MEASURED_WEIGHT = 0.1795
+# The seed fixes the draws, so unchanged labels and code print the same value. The tolerance,
+# about seven standard errors, lets a new random stream of numpy pass and fails on a change of
+# the labels, the matching or the score that moves the weight more than its noise could.
+TOLERANCE = 0.0005
 
-def test_the_stored_false_positive_weight_is_the_calibration_on_the_day_scenarios():
-    runs = read_runs(S3Client.from_config(checked_config()), read_catalogue(catalogue_path()))
 
-    calibration = calibrate(
-        runs, RandomDetector(RANDOM_STEP, RANDOM_PROBABILITY), CALIBRATION_TRIALS
-    )
+def test_the_report_runs_on_the_day_scenarios_and_reproduces_the_measured_weight(capsys):
+    assert main() == 0
 
-    assert check_constant(calibration.weight) == 0, (
-        f"w = {calibration.weight:.5f}: run `just calibrate-nab`"
-    )
+    rows = [line.split() for line in capsys.readouterr().out.splitlines()]
+    (one_minute,) = [row for row in rows if row[:2] == ["1", "min"]]
+    assert abs(float(one_minute[2]) - MEASURED_WEIGHT) < TOLERANCE, one_minute

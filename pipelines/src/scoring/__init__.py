@@ -3,6 +3,7 @@
 `scoring.detection` is the pure core (no IO, no label reader); `scoring.labels` is the only
 reader of the labels; `scoring.replay_run` is step 6 of a replay; `scoring.experiment_result`
 pools the runs of an experiment into its result (`scoring.aggregate`); `scoring.calibrate_nab`
-calibrates the false positive weight of NAB's score on the day scenarios. The replayer's
-publishing code reaches none but the pure core (`tests/unit/test_replayer_labels_guard.py`).
+reports the weight at which a random detector would score 0 on the day scenarios. The
+replayer's publishing code reaches none but the pure core
+(`tests/unit/test_replayer_labels_guard.py`).
 """

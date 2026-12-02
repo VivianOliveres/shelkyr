@@ -20,8 +20,9 @@ incident and the metrics out. It reads no label itself: the incidents arrive as 
   incidents, detections and normal periods, each metric then computed once on the pool by
   the same function as one run's (`.claude/decisions/evaluation.md`, 2026-12-01).
 - One score per experiment is NAB's (`nab_parts`, `nab_metrics`; `.claude/decisions/
-  evaluation.md`, 2026-12-02), computed from the verdicts above: no second matching. Its
-  false positive weight `NAB_A_FP` is calibrated by `scoring.calibrate_nab`.
+  evaluation.md`, 2026-12-02; `docs/scoring.md`), computed from the verdicts above: no
+  second matching. Its false positive weight `NAB_A_FP` is the owner's decision; the weight
+  at which a random detector would score 0 is reported by `scoring.calibrate_nab`.
 
 A metric with no defined value (a rate over zero incidents, a delay with no detection) is
 absent from `metrics` and named in `undefined` with the reason: never a silent 0. The normal
@@ -57,11 +58,12 @@ _HOUR = timedelta(hours=1)
 # start of its window earns what missing it costs.
 NAB_A_TP = 1.0
 NAB_A_FN = 1.0
-# A_FP: the weight at which a detector firing at random scores 0 on average, as NAB
-# calibrates its profiles, here on the ten day scenarios (`scoring.calibrate_nab`, which
-# exits non-zero when this value is not its result rounded to 2 decimals). Fixed before any
-# method reading telemetry is scored, and not changed after (evaluation.md, 2026-12-02).
-NAB_A_FP = 0.18
+# A_FP: set to 1 by the owner (`.claude/decisions/evaluation.md`, 2026-12-02, "The false
+# positive weight of the score is 1"): one false positive cancels one incident detected at
+# once, the strictest weight NAB's formula allows (the paper bounds it at 1). Not the value
+# at which a random detector scores 0, which `scoring.calibrate_nab` only reports. Frozen:
+# never changed once a method that reads telemetry has been scored.
+NAB_A_FP = 1.0
 # NAB's scaled sigmoid (`nab/sweeper.py`, `scaledSigmoid`): its slope, and the relative
 # position after a window beyond which a false positive costs the whole weight.
 _NAB_SLOPE = 5.0
