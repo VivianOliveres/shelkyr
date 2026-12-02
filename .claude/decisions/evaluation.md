@@ -187,3 +187,45 @@ of a quiet scenario more than one of a busy day. Proposed by Claude, accepted by
   fixed in committed experiment files, so nothing can be tuned on what it scores; such a run
   is not the one scoring of a future eval day. The grant covers the fixed-rate experiments
   only: a method with a fitted or chosen parameter waits for the assignment of the days.
+
+## 2026-12-02: One score per experiment, NAB's formula, the false positive weight calibrated on the dataset
+
+**Problem**: three metrics (detection rate, delay, false positives per hour) do not rank two
+experiments, and reading them needed a baseline row beside every result. The owner asked for
+one normalised score: points for a detection, more when it is early, points lost for a
+false positive, 100 for every incident detected at once with no false positive. Proposed by
+the owner on 2026-12-01; the formula and its sources are in `docs/scoring.md`.
+**Decided**:
+- The score is the one of the Numenta Anomaly Benchmark (Lavin and Ahmad, 2015), as its
+  reference code computes it, on Shelkyr's detection windows and matching rule
+  (`pipelines/src/scoring/`): a matched detection earns a credit that falls along NAB's
+  scaled sigmoid from the window's start to zero at its end; a duplicate earns and costs
+  nothing; a false positive costs the weight `w`, less just after a window, as in NAB; a
+  missed incident costs NAB's standard weight. The score is normalised between a detector
+  that never fires (0) and one that fires at the start of every window (100); it can be
+  negative.
+- `w` is calibrated as NAB's standard profile is: the value at which a detector firing at
+  random 10% of the time scores zero on average, here one draw per minute over the ten day
+  scenarios. The calibration is a command of the scoring module; the value is a constant of
+  that module, and a check fails when the two disagree.
+- The score is logged with a run's metrics and with an experiment's result, beside the three
+  metrics, which stay: the score does not say which of them moved.
+- `w` is fixed before any method that reads telemetry is scored, and is not changed after.
+**Rejected**:
+- A fixed-rate baseline as the reference to read results against (the owner, 2026-12-01):
+  it stays as a check of the scoring path, not as the measure.
+- `w` of 2 or more, so that a false alert outweighs a perfect detection (the owner's first
+  position, for the trust of on-call engineers): left for the calibrated value, which has a
+  rule behind it. The same concern is why the stricter profile of NAB exists; a second
+  profile can be added without changing this one.
+- A straight line from 1 at t0 to 0 at the window's end (Claude's first proposal): no
+  reason to differ from the published curve.
+- Penalising a duplicate like a false positive (Claude's proposal): NAB ignores a second
+  detection in a window, and the duplicates stay counted in the table.
+**Open**:
+- The step of the random detector (one minute) sets `w`: a finer step makes more false
+  positives for the same windows found and so a smaller `w`. NAB's step is one data point.
+  One minute is the grain of the labels and of the business KPIs. The owner's call if
+  another is wanted.
+- The telemetry holds failures the labels do not list (`docs/bank-dataset.md`): a detection
+  of one of them costs `w`. The score understates a good detector by an amount nobody knows.
