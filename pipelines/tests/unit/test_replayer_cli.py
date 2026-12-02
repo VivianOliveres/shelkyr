@@ -32,6 +32,7 @@ from scoring.detection import OverlappingWindowsError
 from scoring.experiment_result import ExcludedExperimentError, MissingRunsError, MixedBuildsError
 from scoring.replay_run import ScoringRunMismatchError, check_replay_window, score_replay_run
 from scoring.scenarios import Scenario, ScenarioError, ScenarioKind
+from scoring.train_profile import TrainDaysOnlyError
 from storage.datasets import DatasetContractError
 
 # Has a [detector] section: its runs are scored.
@@ -491,6 +492,7 @@ NOT_EXPECTED: dict[type[BaseException], str] = {
     MissingRunsError: "raised by the aggregation (scoring.aggregate.EXPECTED_ERRORS)",
     ExcludedExperimentError: "raised by the aggregation (scoring.aggregate.EXPECTED_ERRORS)",
     MixedBuildsError: "raised by the aggregation (scoring.aggregate.EXPECTED_ERRORS)",
+    TrainDaysOnlyError: "raised by the train-day profile (scoring.train_profile.EXPECTED_ERRORS)",
 }
 
 

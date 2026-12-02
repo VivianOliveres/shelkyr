@@ -48,6 +48,10 @@ aggregate experiment +args:
 calibrate-nab:
     cd pipelines/src && uv run python -m scoring.calibrate_nab
 
+# Profile the train days, offline and label-aware: incident visibility on container metrics and business KPIs, user-facing episodes. `just train-profile [2021-03-04 ...] [--output DIR]` (default: every train day, files under ~/.local/state/shelkyr/train-profile/); any day that is not a train day is refused. Reads bronze and the labels, writes local files only (needs `just up`)
+train-profile *args:
+    cd pipelines/src && uv run python -m scoring.train_profile {{args}}
+
 # Write the catalogue of replay scenarios, scenarios/bank.toml, from the labels (needs `just up`)
 scenarios:
     cd pipelines/src && uv run python -m scoring.build_catalogue
