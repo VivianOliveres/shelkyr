@@ -222,7 +222,13 @@ the owner on 2026-12-01; the formula and its sources are in `docs/scoring.md`.
   reason to differ from the published curve.
 - Penalising a duplicate like a false positive (Claude's proposal): NAB ignores a second
   detection in a window, and the duplicates stay counted in the table.
+**Accepted by the owner on 2026-12-02**: a duplicate costs nothing, and a false positive just
+after a window costs less than a full one, both as NAB's code does.
 **Open**:
+- A clock does not score zero: the calibration sets the *random* detector to zero, and a
+  fixed rate whose period fits inside the window finds every incident with fewer
+  detections. `docs/scoring.md` gives the scores of the fixed-rate experiments: a method is
+  read against those, not against zero.
 - The step of the random detector (one minute) sets `w`: a finer step makes more false
   positives for the same windows found and so a smaller `w`. NAB's step is one data point.
   One minute is the grain of the labels and of the business KPIs. The owner's call if
