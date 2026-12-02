@@ -363,3 +363,40 @@ which at a weight of 1 cancels a perfect detection. The owner keeps the Bank dat
 - The rules only find a failure visible on the business KPIs: another unlabelled failure
   stays a false positive.
 - The list of the eval days' episodes is known before the final evaluation.
+
+## 2026-12-02: The exclusion windows of the unlabelled failures, as approved
+
+**Problem**: the entry above asks for one window per episode, set by hand. The evidence
+(`just episode-evidence`) gave 17 episodes on the ten days; five choices were left to the
+owner, who approved Claude's recommendation on each on 2026-12-02.
+**Decided**:
+- The windows are those of `scenarios/bank-exclusions.toml`. A window runs from one minute
+  before the first minute visibly wrong to 15 minutes after the first minute back at
+  level: the margins of an incident's detection window, so a detector reacting late to a
+  recovery is treated as it is after a t0.
+- The 03-09 morning (the system degraded from the day's first row to 10:30) is one window,
+  less the labelled windows inside it.
+- The 03-04 episode starts where the telemetry shows it (the Tomcat threads), before the
+  business KPIs move.
+- Where an exclusion meets a labelled window the labelled window wins, the outage of 03-24
+  14:20 included, which sits between two of them.
+- The two episodes on thin night traffic (03-24 02:07, the night of 03-09) are kept.
+- The telemetry inside the windows is not deleted from the dataset or from a copy: the
+  replayed stream stays whole. A method that learns a normal state from the train days may
+  leave those windows out of what it learns from.
+**Rejected**:
+- Excluding only the fragments of the 03-09 morning that the rules catch: a detection
+  between two fragments would pay for the same failure. Removing that morning from the
+  tuning scenarios: it changes the catalogue.
+- A 5 minute allowance after the recovery.
+- Carving the 03-24 14:20 outage out of the two labelled windows around it: it changes what
+  an incident's window is for one case.
+- Deleting the telemetry inside the windows (raised by the owner): the episodes of the eval
+  days must be found all the same, the build-up and the recovery stay at the edges of the
+  hole, and every method with a rolling window would have to handle the gap.
+**Open**:
+- The five incidents inside the 03-09 morning are scored on a system already degraded, and
+  the exclusion takes about a fifth of the tuning days' normal period.
+- A late reaction to the 03-24 14:20 outage after 14:29 is matched to the `Tomcat02`
+  incident of 14:30.
+- One reading set every window, from business KPIs and light telemetry.
