@@ -87,7 +87,7 @@ positive, and such a clock scores far below zero.
 | 2021-03-05 has no traffic for nine hours and no incident. | `docs/bank-dataset.md` | The only label-free day is not a normal day; it cannot serve as "the normal state". |
 | Each replay run is one time window and starts with empty run state. | architecture decisions | A trailing window is empty at the start of a run. Either the first incidents of a day are sacrificed, or the run is seeded from a normal state fitted on train days, or the replay window starts before the scored one. |
 | Train days contain 10 to 21 incidents each, with a start and no end. | `docs/bank-dataset.md` | There is no clean normal data to fit on. Anything fitted offline must be robust to contamination (medians, quantiles), and incident periods cannot be cut out exactly since their duration is unknown. |
-| The labels are a subset of the real failures. | `docs/bank-dataset.md` | A method cannot be tuned to "zero false positives": some are real unlabelled failures. |
+| The labels are a subset of the real failures. | `docs/bank-dataset.md` | A method cannot be tuned to "zero false positives": some are real unlabelled failures. Those visible on the business KPIs are left out of the score (`docs/scoring.md`); the others still count. |
 
 ### 3.2 The series
 
@@ -603,8 +603,8 @@ Beyond the three metrics of rule 6:
 - **False positives by hour of day and by component**: ramps, night silence and the start
   of a replay each leave a signature.
 - **Duplicates**: the measure of the grouping rule, and of symptoms spreading to callers.
-- **A sample of false positives read by hand** (rule 13): some will be the unlabelled
-  failures the OpenRCA authors removed.
+- **A sample of false positives read by hand** (rule 13): some will be unlabelled
+  failures that the exclusions do not list (they hold those visible on the business KPIs).
 - **Misses against signal coverage**: a miss on a component without spans or logs is a
   different finding from a miss on a Tomcat.
 

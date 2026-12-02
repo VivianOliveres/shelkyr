@@ -19,7 +19,8 @@ future**, and a simple method measured honestly beats a clever one measured loos
 | detection | the detector's decision, at a replay time, that an incident is under way |
 | detection window | the interval around t0 inside which a detection counts as finding the incident |
 | detection delay | detection time minus t0, for a detected incident |
-| normal period | replayed time outside every incident's window; a detection there is a false positive |
+| exclusion | the window of an unlabelled failure the users felt, listed by hand; a detection there is neither found nor false |
+| normal period | replayed time outside every incident's window and every exclusion; a detection there is a false positive |
 | available time | the instant a telemetry row could first be known (`available_time` in bronze): its event time, plus a span's duration or a business KPI's minute |
 | replay | emitting the telemetry of a day in available-time order, as if it were live |
 | experiment | one configuration under test (algorithms, parameters, normal state, architecture); has an experiment id |
@@ -56,8 +57,9 @@ Python trains and benchmarks; Rust serves. Why, and the build order:
 | raw dataset: files, columns, units, traps | `docs/bank-dataset.md` (a dated profile; the files themselves win) |
 | replay scenarios (windows, expected incidents) | `scenarios/bank.toml`, written by `just scenarios`; the rules in `pipelines/src/scoring/scenarios.py` |
 | the role of each dataset day (train, tuning, eval) and the eval guard | `DAY_ROLES` in `pipelines/src/scoring/day_roles.py` |
+| exclusions (unlabelled failures left out of the score) | `scenarios/bank-exclusions.toml`, written by hand from `just episode-evidence`; read by `pipelines/src/scoring/exclusions.py` only |
 | incidents and their labels | the dataset `bronze_labels_bank_incident` of the registry (from `record.csv`) |
-| metric definitions (window, delay, false positive, the score and its weights) | `pipelines/src/scoring/detection.py`, the ONE scoring module; the rules around it in the `rca-evaluation` skill |
+| metric definitions (window, delay, false positive, excluded detection, the score and its weights) | `pipelines/src/scoring/detection.py`, the ONE scoring module; the rules around it in the `rca-evaluation` skill |
 | the score of an experiment: formula, sources, calibration, limits | `docs/scoring.md` (a dated page; the code wins) |
 | experiments (the configurations under test) | `experiments/*.toml`; a file that has replay runs is not edited |
 | live models, thresholds, prompt versions | not created yet: the ONE config module the services and the backtest both import |

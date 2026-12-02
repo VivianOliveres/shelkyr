@@ -79,18 +79,22 @@ else. The flag is never passed without the owner's grant for that command.
 | detected | a detection is matched to the incident (rule 8): it lies inside the detection window `[t0 - 1 min, t0 + 15 min]` |
 | detection rate | detected incidents / incidents, as a count and a share |
 | detection delay | the matched detection's time minus t0; negative when it comes before t0 |
-| false positive | a detection outside every incident's detection window |
+| false positive | a detection outside every incident's detection window and outside every exclusion |
+| excluded | a detection outside every incident's detection window and inside an exclusion: the window of an unlabelled user-facing failure listed by hand (the file and its rule: `docs/scoring.md`). Neither found nor false |
 | duplicate | a further detection for an incident already matched (rule 8) |
 
 **The labels are a subset of the failures in the telemetry** (`docs/bank-dataset.md`): a
-false positive is a detection the labels do not explain, not a proven mistake. Report the
+false positive is a detection that neither the labels nor the exclusions explain, not a
+proven mistake: the exclusions hold only the failures visible on the business KPIs. Report the
 count, and read a sample of them (rule 13) before calling a detector noisy. The day
 without incident has almost no traffic for nine hours, so its false-positive rate says
 little about a busy day.
 
 Report the delay as median and 90th percentile over detected incidents, never as a mean
 over all incidents. Report false positives as a count and a rate per hour of normal
-period, and separately for the day without incident.
+period (the exclusions are not normal period), and separately for the day without
+incident. Report the excluded detections as their own count, and per category how many
+exclusions hold one, out of those the scored windows reach.
 
 **7. One row, one detection; the detector groups.** A detector that stays raised for ten
 minutes produced one detection, at the time it first raised: it writes a `detection` row
@@ -109,7 +113,11 @@ taken in order of `detected_at`, then `sequence`, and each is exactly one of:
 |---|---|
 | match | goes to the earliest incident not yet matched whose detection window contains it |
 | duplicate | inside at least one window, but every such incident is already matched |
-| false positive | outside every incident's detection window |
+| excluded | outside every incident's detection window, inside an exclusion |
+| false positive | outside every incident's detection window and every exclusion |
+
+An incident's window wins over an exclusion. The exclusion list is read by the scoring
+only, like the labels: no publishing code and no component under test reads it.
 
 Duplicates are reported as their own count, never folded into the false positives: they
 measure bad grouping. The component of a detection is not read here (that is rule 9). The
@@ -178,7 +186,7 @@ logs or traces, an overlap with the previous incident).
 
 **14. Every backtest is an MLflow run** with: the days replayed and their role, the
 detector and explainer versions and parameters, the scoring parameters (the detection
-window, NAB's weights),
+window, NAB's weights, the version of the exclusion list),
 the code provenance, the metrics above, and the list of detections with their matching as
 an artifact.
 

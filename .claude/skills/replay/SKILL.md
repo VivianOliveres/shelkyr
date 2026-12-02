@@ -85,7 +85,7 @@ a service (`service_versions`) are refused unless `--allow-mixed-builds` is give
   does not change it.
 - The replay run id is the MLflow run id of the replay (MLflow experiment
   `replay.MLFLOW_EXPERIMENT`; the experiment id and name are tags of the run).
-- Not in an experiment: the scoring parameters (the detection window), which are the
+- Not in an experiment: the scoring parameters (the detection window, the list of exclusions), which are the
   same for every experiment compared, and the replay speed, which must not change a result.
   A result that moves with the speed is a bug to find.
 
@@ -116,8 +116,8 @@ a service (`service_versions`) are refused unless `--allow-mixed-builds` is give
    one stops the replay with nothing touched) and counted, and the experiment id is checked
    against the `experiment` table. A scored run is refused there too, with nothing
    touched, when its window cuts an incident's detection window, when the labels do not
-   give the scenario's expected number of incidents, or when a dataset day on the window's
-   margin has no labels (`scoring/replay_run.py`, `check_replay_window`). From the reset to the close the replayer holds a lock
+   give the scenario's expected number of incidents, when a dataset day on the window's
+   margin has no labels, or when the exclusion file is invalid (`scoring/replay_run.py`, `check_replay_window`). From the reset to the close the replayer holds a lock
    on the topic (`storage.locks.step_lock`, this host only): a second replay is refused.
 2. **Start** (`replayer/replay.py`, `replayer/run_registry.py`). Register the schema, write
    the `experiment` row (once per id), open the MLflow run, write the `replay_run` row as

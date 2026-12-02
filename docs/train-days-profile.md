@@ -94,10 +94,9 @@ service), which would explain why they are in no label.
 - **The dataset's incidents are faults of one component's resources that mostly do not
   reach the users.** Detecting them means watching the components' own metrics; watching
   the user side finds the unlabelled failures instead.
-- **The unlabelled failures are few**: about one strict episode a day. Under the score each
-  costs one point, against 43 incidents: a known, bounded loss, not a reason by itself to
-  drop the dataset. Whether they are reported apart from false positives is the owner's
-  call (a metric definition).
+- **The unlabelled failures are few**: about one strict episode a day. When this
+  was measured each cost one point under the score, against 43 incidents. Since 2026-12-02
+  a detection inside one is left out of the score (`docs/scoring.md`); the dataset is kept.
 - **The hard part is the noise, not the signal**: the right series move during an incident
   and also in 43% of quiet windows. With a false positive weighted like a detection, a
   method has to be selective to score above zero.

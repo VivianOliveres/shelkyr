@@ -34,7 +34,8 @@ which of them moved.
 ## The formula
 
 It is NAB's, as its code computes it, on Shelkyr's detection window and matching rule (the
-`rca-evaluation` skill: the window, a match, a duplicate, a false positive).
+`rca-evaluation` skill: the window, a match, a duplicate, an excluded detection, a false
+positive).
 
 `s(y) = 2 / (1 + e^(5y)) − 1`, and `s(y) = −1` when `y > 3`.
 
@@ -42,7 +43,8 @@ It is NAB's, as its code computes it, on Shelkyr's detection window and matching
 |---|---|
 | a detection matched to an incident | `s(y) / s(−1)`, with `y` its position in the incident's window: −1 at the window's start, 0 at its end. The start earns exactly 1, the end 0 |
 | a duplicate (a detection inside a window whose incidents are all matched) | 0 |
-| a false positive | `w · s(y)`, a loss, with `y` the time since the end of the latest window before it, counted in window lengths: almost nothing just after a window, the full `w` from three window lengths on, and the full `w` when no window came before it in the run |
+| an excluded detection (inside an unlabelled failure, below) | 0, and it is absent from `S` |
+| a false positive | `w · s(y)`, a loss, with `y` the time since the end of the latest incident's window before it, counted in window lengths: almost nothing just after a window, the full `w` from three window lengths on, and the full `w` when no window came before it in the run |
 | a missed incident | −1 |
 
 `S` is the sum of the points over the experiment's runs, `N` the number of incidents.
@@ -68,6 +70,27 @@ Two rules that are NAB's and that the owner accepted on 2026-12-02:
 - **A false positive just after a window costs less than a full one.** A detection one
   minute after the window closed is a late detection more than a false alarm.
 
+## The unlabelled failures are left out
+
+Decided by the owner on 2026-12-02. The telemetry holds failures every user felt that
+`record.csv` does not list. A detector should fire on them, so a detection there is not
+scored at all.
+
+- The list is `scenarios/bank-exclusions.toml`: 17 episodes over the ten days, each
+  examined by hand (`just episode-evidence`), in two categories. **Strict** (10): at least 6
+  of the 11 services failing for 5 minutes. **Loose** (7): a milder failure of at least 3
+  services.
+- An episode's window runs from one minute before the first minute visibly wrong to 15
+  minutes after the first minute back at level: the margins of an incident's window.
+- A detection inside it and outside every incident's window is **excluded**: neither a
+  match nor a false positive. Where the two windows overlap, the incident's wins.
+- The excluded time leaves the normal period (15.5 of 204.1 hours on the ten day
+  scenarios).
+- Every table says, per category, how many episodes hold an excluded detection, out of
+  those the scored windows reach. It is information, not part of the score.
+- A result records the version of the list it was scored with (`scoring.exclusions_sha256`);
+  results scored with two lists are not pooled.
+
 Where this differs from NAB's code: time is continuous here and NAB counts rows; NAB keeps
 the best detection of a window, Shelkyr the matched one, which is the earliest; NAB leaves
 out a learning period at the start of each file and Shelkyr has none; a false positive looks
@@ -84,7 +107,9 @@ It is the strictest weight NAB's formula allows: the paper bounds the false posi
 at 1 [1]. The owner's first position was 2 or more; 1 was kept because it stays inside the
 published method, and because some false positives of this dataset are not false (below).
 
-How the value was reached. NAB's own rule was tried first: the weight at which a detector
+How the value was reached. The numbers of this part were measured before the unlabelled
+failures were left out, and are kept as they were when the decision was taken. NAB's own
+rule was tried first: the weight at which a detector
 firing at random 10% of the time scores zero on average. `just calibrate-nab` computes it.
 Measured on 2026-12-02 over the ten day scenarios (10,000 draws, 136 incidents, 240 hours):
 
@@ -109,22 +134,30 @@ scenarios, computed from their measured parts:
 Every clock scores below zero from 0.33 on. At 1 they are far below: a result above zero
 is not explained by firing on a schedule.
 
+With the unlabelled failures left out (measured on 2026-12-02), the three clocks score
+−170, −92 and −42 at `w` = 1, and the weight at which the random detector of one minute
+scores zero is 0.19.
+
 **How a result is read.** The bar is a score above zero: zero is a detector that never
 fires. No baseline row sits in the results tables. One number is kept for scale: **a clock
-that fires every 15 minutes scores −192 over the ten day scenarios** (it finds the 136
-incidents and raises 801 false positives).
+that fires every 15 minutes scores −170 over the ten day scenarios** (it finds the 136
+incidents and raises 739 false positives; 62 more of its detections fall in unlabelled
+failures and are excluded). Before the exclusions it scored −192.
 
 What `w` = 1 means for a detector that finds all 136 incidents at once, by its false
-positives over the ten days: 10 (one a day) leave it at 96, 50 at 82, 204 (one an hour of
-normal period) at 25.
+positives over the ten days: 10 (one a day) leave it at 96, 50 at 82, 189 (one an hour of
+normal period) at 31.
 
 ## What the score does not say
 
 - **Which part moved.** Two experiments with the same score can differ in everything: the
   table keeps the detection rate, the delay and the false positives beside it.
-- **Some false positives are not false.** The telemetry holds failures that the labels do
-  not list (`docs/bank-dataset.md`): detecting one costs a whole perfect detection. The
-  score understates a good detector by an amount nobody knows.
+- **Some false positives are still not false.** The exclusions cover the unlabelled
+  failures visible on the business KPIs of several services. A failure that only one
+  component's telemetry shows is not in the list: detecting it costs a whole perfect
+  detection. The score understates a good detector by an amount nobody knows.
+- **The exclusion windows were set by one reading.** A window set too wide gives a detector
+  time where it cannot be wrong; the 03-09 morning alone is about 9.5 hours.
 - **The interval covers the incidents only** (above).
 - **`w` is frozen.** It was chosen on 2026-12-02 from the positions of the incidents of all
   ten days and from the fixed-rate experiments, which read no telemetry. It is not changed
