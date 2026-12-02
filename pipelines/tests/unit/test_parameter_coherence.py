@@ -39,7 +39,14 @@ class ParameterBinding:
 
 
 # One ParameterBinding per production parameter.
-_WINDOW_READERS = ("scoring.labels", "scoring.scenarios", "scoring.catalogue", "scoring.visibility")
+_WINDOW_READERS = (
+    "scoring.labels",
+    "scoring.scenarios",
+    "scoring.catalogue",
+    "scoring.visibility",
+    # The exclusion windows of the unlabelled episodes: the same margins around a failure.
+    "scoring.episode_cases",
+)
 REGISTRY: tuple[ParameterBinding, ...] = (
     # The detection window: the label reader reads the days it reaches around a replay, the
     # scenarios are checked against it, the catalogue states it in its header, the train-day

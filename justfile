@@ -52,6 +52,10 @@ calibrate-nab:
 train-profile *args:
     cd pipelines/src && uv run python -m scoring.train_profile {{args}}
 
+# Evidence for the exclusion windows of the unlabelled user-facing episodes, on all ten days (the tuning and eval days' KPIs and telemetry read under the owner's grant of 2026-12-02; nothing scored): `just episode-evidence [2021-03-04 ...] [--output DIR]` (default: every dataset day, files under ~/.local/state/shelkyr/user-episodes/). Reads bronze and the labels, writes local files only (needs `just up`)
+episode-evidence *args:
+    cd pipelines/src && uv run python -m scoring.episode_evidence {{args}}
+
 # Write the catalogue of replay scenarios, scenarios/bank.toml, from the labels (needs `just up`)
 scenarios:
     cd pipelines/src && uv run python -m scoring.build_catalogue

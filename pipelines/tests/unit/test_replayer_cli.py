@@ -29,6 +29,7 @@ from replayer.wait import DETECTOR, WAIT_TIMEOUT_S, FetchError, Service
 from scoring.catalogue import CatalogueError, render
 from scoring.day_roles import EVAL_DAYS_FLAG, DayRoleError, EvalDaysNotGrantedError
 from scoring.detection import OverlappingWindowsError
+from scoring.episode_evidence import UnknownDayError
 from scoring.experiment_result import ExcludedExperimentError, MissingRunsError, MixedBuildsError
 from scoring.replay_run import ScoringRunMismatchError, check_replay_window, score_replay_run
 from scoring.scenarios import Scenario, ScenarioError, ScenarioKind
@@ -493,6 +494,7 @@ NOT_EXPECTED: dict[type[BaseException], str] = {
     ExcludedExperimentError: "raised by the aggregation (scoring.aggregate.EXPECTED_ERRORS)",
     MixedBuildsError: "raised by the aggregation (scoring.aggregate.EXPECTED_ERRORS)",
     TrainDaysOnlyError: "raised by the train-day profile (scoring.train_profile.EXPECTED_ERRORS)",
+    UnknownDayError: "raised by the episode evidence (scoring.episode_evidence.EXPECTED_ERRORS)",
 }
 
 
