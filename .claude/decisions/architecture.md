@@ -355,3 +355,40 @@ the code shows what was kept and not what was dropped.
   aggregation is written.
 - `just psql` connects with the stack's admin role, so it can write. A read-only role is
   not created.
+
+## 2026-12-02: The static threshold: one episode for the whole system, a missing minute is not a value
+
+**Problem**: the first detector that reads telemetry (`static_threshold`,
+`service-anomaly-detector/src/static_threshold.rs`) had to settle what later methods will
+inherit: how detections are grouped, and what a minute without a row means. Proposed by the
+implementing agent from the business KPIs of 2021-03-04, the only day it looked at;
+recorded by Claude, not yet reviewed by the owner line by line.
+**Decided**:
+- **Grouping is a layer of its own** (`src/grouping.rs`), apart from the test that decides:
+  a decision opens a new detection when the last decision, of any service, is at least the
+  quiet period behind on the replay clock; otherwise it extends the open episode. One
+  episode covers the whole system: on 03-04 the failures that reach the business KPIs hit
+  many services in the same minutes.
+- **The quiet period counts from the last decision**, not from a "cleared" event: a service
+  that goes silent while breaching never sends one.
+- **A missing minute is no traffic**: not a breach, not a zero, not a return to normal. It
+  breaks a run of consecutive breaching minutes. The test acts on rows only, never on the
+  clock passing a minute without a row.
+- **A detection of this method names no component** (the column stays null: a
+  `ServiceTestN` is not a `cmdb_id`) and has no score (a percentage and a duration share no
+  unit). The services, values and limits are in the evidence.
+- `detected_at` is the replay clock at the row that completes the condition: the end of the
+  breaching minute, since a business KPI row is available one minute after its event time.
+**Rejected**:
+- One episode per service: about eleven rows for one system-wide failure, ten of them
+  duplicates or false positives under the score.
+- Reading a missing minute as zero traffic or zero success: 03-04 has gaps of up to 21
+  minutes at night.
+**Open**:
+- One response-time limit for every service or one per service (their normal medians go
+  from 63 to 629 ms on 03-04): the owner's call before any tuning.
+- What 03-04 showed (one train day, a small sample): the success rate moves in none of the
+  16 detection windows, the response time clearly in one. Whether to spend more on the
+  business KPIs or move to the KPIs of the components is the owner's call.
+- A method that must act on absence (silence) meets the open point of 2026-11-27 on a
+  missing versus a late minute; this one does not.

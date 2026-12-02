@@ -293,3 +293,34 @@ two references for one judgement, and the owner does not read a result that way.
   reason of the train days, until a score is defined for it (the owner's call then).
 - The comments of `experiments/fixed-rate-15min.toml` and `fixed-rate-60min.toml` still say
   "baseline of rule 11": a file that has replay runs is not edited.
+
+## 2026-12-02: The ten days are split in time: four train, three tuning, three eval
+
+**Problem**: the first method with a parameter chosen on data needs days whose score it may
+look at and days it may not. Open since 2026-11-25. Proposed by Claude, decided by the owner
+on 2026-12-02.
+**Decided**:
+- train: 2021-03-04, 03-05, 03-06, 03-07. tuning: 03-09, 03-10, 03-12. eval: 03-23, 03-24,
+  03-25. Counted on `record.csv` that day: 43, 50 and 43 incidents.
+- The order is the order of time: nothing is learned from days after the ones a method is
+  judged on.
+- Each pair of days joined by a scenario that crosses midnight (03-06/07, 03-09/10,
+  03-24/25) is in one role, and 03-04, which the integration tests score on every run, is
+  train. 03-05, the day without incident, is train: a quiet day to learn normal from.
+- The roles get one definition in the code, beside the scenario catalogue, and the
+  aggregation refuses an eval day unless asked explicitly: every scoring of the eval days
+  is the owner's call. Until that exists, nobody scores a method that reads telemetry on
+  03-23, 03-24 or 03-25.
+- The fixed-rate runs of 2026-12-01 on the eval days stand (granted that day): they read no
+  telemetry.
+**Rejected**: eval on 03-09, 03-10 and 03-12 with tuning on 03-23 to 03-25. It would put
+incidents of every reason in eval, but the tuning would use days that come after the eval
+days.
+**Open** (costs accepted with the split):
+- No "JVM Out of Memory (OOM) Heap" and no "high JVM CPU load" incident falls on an eval
+  day (7 and 3 incidents, all between 03-04 and 03-10): the eval score says nothing of
+  them, the tuning days do.
+- The eval days are instrumented differently (traces in seconds, container metrics of
+  several docker hosts missing, `docs/bank-dataset.md`): a method leaning on those signals
+  is tested harder there than on the tuning days.
+- `IG01`, `Mysql01` and `Redis01` have no incident on an eval day.
