@@ -26,6 +26,7 @@ from replayer.window import ReplayWindow
 from scoring.detection import (
     Detection,
     DetectionScore,
+    Incident,
     incidents_inside,
     matching_record,
     require_whole_detection_windows,
@@ -61,7 +62,16 @@ class DetectionCountError(RuntimeError):
 
 def check_replay_window(s3: S3Client, window: ReplayWindow, expected_incidents: int) -> None:
     """Read only, run before the reset of a scored run, on its scenario's window and expected
-    incident count. Raises:
+    incident count. Raises as `read_scenario_incidents`; returns nothing, so no label value
+    reaches the replayer."""
+    read_scenario_incidents(s3, window, expected_incidents)
+
+
+def read_scenario_incidents(
+    s3: S3Client, window: ReplayWindow, expected_incidents: int
+) -> list[Incident]:
+    """The incidents a scenario's window scores, earliest first, checked as before a replay.
+    Raises:
 
     - `MissingPartitionError` when a day only the detection windows reach is a dataset day
       with no labels partition: an incident there could be cut by the window unseen;
@@ -71,7 +81,9 @@ def check_replay_window(s3: S3Client, window: ReplayWindow, expected_incidents: 
     incidents, missing = read_incidents(s3, window)
     require_labelled_dataset_days(s3, missing)
     require_whole_detection_windows(incidents, window)
-    require_expected_incidents(len(incidents_inside(incidents, window)), expected_incidents, window)
+    inside = incidents_inside(incidents, window)
+    require_expected_incidents(len(inside), expected_incidents, window)
+    return inside
 
 
 def read_detections(db: Any, replay_run_id: str) -> list[Detection]:

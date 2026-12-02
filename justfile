@@ -43,6 +43,10 @@ replay-scenarios experiment +scenarios:
 aggregate experiment +args:
     experiment="$(realpath -- {{quote(experiment)}})" && cd pipelines/src && uv run python -m scoring.aggregate "$experiment" {{args}}
 
+# Calibrate NAB's false positive weight on the day scenarios and check it against NAB_A_FP (needs `just up`; reads the labels and the catalogue, writes nothing); exits 3 when they differ
+calibrate-nab:
+    cd pipelines/src && uv run python -m scoring.calibrate_nab
+
 # Write the catalogue of replay scenarios, scenarios/bank.toml, from the labels (needs `just up`)
 scenarios:
     cd pipelines/src && uv run python -m scoring.build_catalogue

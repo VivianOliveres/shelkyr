@@ -12,7 +12,7 @@ from scoring_labels import D11, D12, label, write_labels
 
 from replayer.window import ReplayWindow
 from scoring import replay_run
-from scoring.detection import CutWindowError, Detection, Verdict, scoring_params
+from scoring.detection import CutWindowError, Detection, Incident, Verdict, scoring_params
 from scoring.replay_run import (
     MATCHING_ARTIFACT,
     DetectionCountError,
@@ -21,6 +21,7 @@ from scoring.replay_run import (
     check_replay_window,
     log_score,
     read_detections,
+    read_scenario_incidents,
     score_replay_run,
 )
 from storage.paths import RAW_BANK_TELEMETRY
@@ -263,6 +264,30 @@ def test_check_replay_window_holding_every_detection_window_whole_passes(s3):
 
 def test_check_replay_window_of_a_scenario_with_its_count_passes(s3):
     check_replay_window(s3, WINDOW, 2)
+
+
+def test_read_scenario_incidents_returns_the_incidents_of_the_window_earliest_first(s3):
+    write_labels(
+        s3,
+        D12,
+        [
+            label(at(12, 14), "Redis01", "high memory usage"),  # after the window
+            label(at(12, 10, 24), "Mysql02", "network latency"),
+            label(at(12, 10, 12), "Tomcat01", "high CPU usage"),
+        ],
+    )
+
+    incidents = read_scenario_incidents(s3, WINDOW, 2)
+
+    assert incidents == [
+        Incident(at(12, 10, 12), "Tomcat01", "high CPU usage"),
+        Incident(at(12, 10, 24), "Mysql02", "network latency"),
+    ]
+
+
+def test_read_scenario_incidents_of_a_scenario_with_another_count_raises(s3):
+    with pytest.raises(ExpectedIncidentsError, match="^2 incident.*expects 3"):
+        read_scenario_incidents(s3, WINDOW, 3)
 
 
 @pytest.mark.parametrize("expected", [1, 3])

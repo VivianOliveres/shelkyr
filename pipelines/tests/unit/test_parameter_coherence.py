@@ -49,6 +49,10 @@ REGISTRY: tuple[ParameterBinding, ...] = (
     ParameterBinding(
         "detection window after t0", "scoring.detection", "WINDOW_AFTER_T0", _WINDOW_READERS
     ),
+    # NAB's false positive weight: the calibration checks it against its own result.
+    ParameterBinding(
+        "NAB false positive weight", "scoring.detection", "NAB_A_FP", ("scoring.calibrate_nab",)
+    ),
     # The scenario parameters: the catalogue states them in its header.
     *(
         ParameterBinding(

@@ -19,6 +19,9 @@ incident and the metrics out. It reads no label itself: the incidents arrive as 
 - An experiment's result pools the runs of several disjoint windows (`pool_scores`): their
   incidents, detections and normal periods, each metric then computed once on the pool by
   the same function as one run's (`.claude/decisions/evaluation.md`, 2026-12-01).
+- One score per experiment is NAB's (`nab_parts`, `nab_metrics`; `.claude/decisions/
+  evaluation.md`, 2026-12-02), computed from the verdicts above: no second matching. Its
+  false positive weight `NAB_A_FP` is calibrated by `scoring.calibrate_nab`.
 
 A metric with no defined value (a rate over zero incidents, a delay with no detection) is
 absent from `metrics` and named in `undefined` with the reason: never a silent 0. The normal
@@ -26,6 +29,7 @@ period is never empty, since a valid window holds each closed detection window w
 end excluded.
 """
 
+import math
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -48,6 +52,22 @@ BOOTSTRAP_CONFIDENCE = 0.95
 DELAY_QUANTILE_METHOD = "linear"
 DELAY_QUANTILES = {"median": 0.5, "p90": 0.9}
 _HOUR = timedelta(hours=1)
+# NAB's weights (Lavin and Ahmad, 2015). A_TP and A_FN: the "standard" application profile
+# of NAB's `config/profiles.json` (tpWeight 1.0, fnWeight 1.0): finding an incident at the
+# start of its window earns what missing it costs.
+NAB_A_TP = 1.0
+NAB_A_FN = 1.0
+# A_FP: the weight at which a detector firing at random scores 0 on average, as NAB
+# calibrates its profiles, here on the ten day scenarios (`scoring.calibrate_nab`, which
+# exits non-zero when this value is not its result rounded to 2 decimals). Fixed before any
+# method reading telemetry is scored, and not changed after (evaluation.md, 2026-12-02).
+NAB_A_FP = 0.18
+# NAB's scaled sigmoid (`nab/sweeper.py`, `scaledSigmoid`): its slope, and the relative
+# position after a window beyond which a false positive costs the whole weight.
+_NAB_SLOPE = 5.0
+_NAB_FAR_AFTER = 3.0
+_NAB_SCALE = 100.0  # the score of a perfect detector
+_NO_INCIDENT = "no incident has its t0 in the replayed window"
 
 
 class Verdict(StrEnum):
@@ -219,6 +239,132 @@ def _counts_by(
     }
 
 
+@dataclass(frozen=True)
+class NabParts:
+    """The raw parts of NAB's score over a set of incidents (`nab_parts`). The raw score is
+    linear in the false positive weight `w`: `S = credit - w * false_positive_cost - NAB_A_FN
+    * missed`. The parts of disjoint runs add up (`pool_nab_parts`); the calibration builds
+    parts of expectations, where `missed` is fractional."""
+
+    incidents: int
+    credit: float  # NAB_A_TP * s(y) / s(-1), summed over the matched detections
+    false_positive_cost: float  # -s(y), summed over the false positives: unweighted, >= 0
+    missed: float  # incidents without a matched detection
+
+    @property
+    def detected(self) -> float:
+        return self.incidents - self.missed
+
+    def raw(self, a_fp: float) -> float:
+        """S, at the false positive weight `a_fp`."""
+        return self.credit - a_fp * self.false_positive_cost - NAB_A_FN * self.missed
+
+
+def nab_sigmoid(position: float) -> float:
+    """NAB's scaled sigmoid, `s(y) = 2 / (1 + exp(5 y)) - 1`, and -1 for `y > 3`: 0.987 at a
+    window's start (y = -1), 0 at its end (y = 0), towards -1 after it."""
+    if position > _NAB_FAR_AFTER:
+        return -1.0
+    return 2.0 / (1.0 + math.exp(_NAB_SLOPE * position)) - 1.0
+
+
+def nab_parts(incidents: Sequence[Incident], verdicts: Sequence[DetectionVerdict]) -> NabParts:
+    """NAB's raw parts for the verdicts of one replay run (`match_detections`), on the
+    incidents of its window (`incidents_inside`). With `L` a detection window's length:
+
+    - a match at time t on incident i earns `NAB_A_TP * s(y) / s(-1)`, `y = (t - end_i) / L`
+      in [-1, 0]: exactly NAB_A_TP at the window's start, 0 at its end;
+    - a duplicate earns and costs nothing;
+    - a false positive at time t costs `w * s(y)` (unweighted here: `-s(y)`), with
+      `y = (t - e) / L` and `e` the end of the latest detection window of `incidents` that
+      ended before t; the whole weight when no window did;
+    - a missed incident costs NAB_A_FN.
+
+    Where this departs from NAB's reference code (`nab/sweeper.py`, `nab/runner.py`), which
+    scores the rows of a series:
+
+    - continuous time instead of rows: y is a ratio of durations, and a window's last instant
+      is at y = 0, where NAB's last row is at -1/W (W rows in the window);
+    - NAB scores the best detection of a window; this credits the matched one, the earliest
+      the matching gave the incident (the same detection when windows do not overlap);
+    - NAB ignores its probationary period (the first 15% of a series); there is none here:
+      a scenario's lead is scored, its false positives included;
+    - the preceding window of a false positive is looked for among the run's incidents only:
+      runs are scored one by one, then their parts are pooled.
+    """
+    ordered = sorted(incidents)
+    credit = cost = 0.0
+    matches = 0
+    start_value = nab_sigmoid(-1.0)
+    for verdict in verdicts:
+        moment = verdict.detection.detected_at
+        if verdict.incident is not None:  # only a match carries its incident
+            matches += 1
+            credit += NAB_A_TP * nab_sigmoid(_nab_position(moment, verdict.incident)) / start_value
+        elif verdict.verdict is Verdict.FALSE_POSITIVE:
+            cost -= _false_positive_sigmoid(moment, ordered)
+    return NabParts(len(ordered), credit, cost, len(ordered) - matches)
+
+
+def pool_nab_parts(parts: Sequence[NabParts]) -> NabParts:
+    """The parts of disjoint runs summed: the pool is normalised once (`nab_metrics`), never
+    a mean of the runs' scores."""
+    return NabParts(
+        sum(part.incidents for part in parts),
+        math.fsum(part.credit for part in parts),
+        math.fsum(part.false_positive_cost for part in parts),
+        math.fsum(part.missed for part in parts),
+    )
+
+
+def nab_metrics(parts: NabParts) -> tuple[dict[str, float], dict[str, str]]:
+    """NAB's score at `NAB_A_FP` and its raw parts, as metrics, and the undefined ones.
+
+    `score = 100 * (S - S_null) / (S_perfect - S_null)`, with `S_null = -NAB_A_FN * N` (a
+    detector that never fires scores 0) and `S_perfect = NAB_A_TP * N` (one detection at the
+    start of every window and no false positive scores 100). Below 0 when the false
+    positives cost more than the detections earn. Undefined with no incident (N = 0); the
+    parts are always defined."""
+    metrics = {
+        "detection.nab_raw": parts.raw(NAB_A_FP),
+        "detection.nab_credit": parts.credit,
+        "detection.nab_false_positive_cost_unweighted": parts.false_positive_cost,
+        "detection.nab_missed_cost": NAB_A_FN * parts.missed,
+    }
+    if not parts.incidents:
+        return metrics, {"detection.nab_score": _NO_INCIDENT}
+    null = -NAB_A_FN * parts.incidents
+    perfect = NAB_A_TP * parts.incidents
+    metrics["detection.nab_score"] = _NAB_SCALE * (parts.raw(NAB_A_FP) - null) / (perfect - null)
+    return metrics, {}
+
+
+def nab_neutral_fp_weight(parts: NabParts) -> float:
+    """The false positive weight at which `parts` score 0, as a detector that never fires:
+    S = S_null, so `w = (credit + NAB_A_FN * detected) / false_positive_cost`."""
+    if parts.false_positive_cost <= 0:
+        raise ValueError(
+            f"False positive cost {parts.false_positive_cost}: no weight makes these parts "
+            "score 0. Expected parts with false positives"  # pragma: no mutate - error wording
+        )
+    return (parts.credit + NAB_A_FN * parts.detected) / parts.false_positive_cost
+
+
+def _nab_position(moment: datetime, incident: Incident) -> float:
+    """y: the time from the end of the incident's detection window, in window lengths."""
+    length = incident.window_end - incident.window_start
+    return (moment - incident.window_end) / length
+
+
+def _false_positive_sigmoid(moment: datetime, incidents: Sequence[Incident]) -> float:
+    """s(y) after the latest detection window of `incidents` that ended before `moment`, -1
+    when none did."""
+    ended = [incident for incident in incidents if incident.window_end < moment]
+    if not ended:
+        return -1.0
+    return nab_sigmoid(_nab_position(moment, max(ended, key=lambda i: i.window_end)))
+
+
 def match_detections(
     incidents: Sequence[Incident], detections: Sequence[Detection]
 ) -> tuple[DetectionVerdict, ...]:
@@ -361,9 +507,8 @@ def _metrics(
             "detection.rate_ci_high": high,
         }
     else:
-        no_incident = "no incident has its t0 in the replayed window"
         undefined |= dict.fromkeys(
-            ("detection.rate", "detection.rate_ci_low", "detection.rate_ci_high"), no_incident
+            ("detection.rate", "detection.rate_ci_low", "detection.rate_ci_high"), _NO_INCIDENT
         )
     metrics |= _delays(detected, undefined)
     # Never empty: a window holds each closed detection window with its own end excluded.
