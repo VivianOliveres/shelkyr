@@ -53,6 +53,7 @@ from scoring.detection import (
     DetectionOutsideReplayError,
     require_disjoint_windows,
 )
+from scoring.exclusions import ExclusionFileError
 from scoring.experiment_result import (
     ExcludedExperimentError,
     MissingRunsError,
@@ -82,6 +83,7 @@ EXPECTED_ERRORS: tuple[type[Exception], ...] = (
     CutWindowError,  # the labels changed since: a scenario now cuts a detection window
     ExpectedIncidentsError,  # the labels changed since: another count than the scenario's
     DetectionOutsideReplayError,  # a stored detection the replay clock never reached
+    ExclusionFileError,  # the exclusion file is invalid
 )
 
 

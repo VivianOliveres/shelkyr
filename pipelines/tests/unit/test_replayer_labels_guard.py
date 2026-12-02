@@ -13,6 +13,9 @@ runs. What the publishing code loads at run time is held separately (no scoring 
 The replayer also scores (step 6), which reads the labels. One module of the package may
 reach them, the entry point `replayer.__main__`, which binds the scoring into the stack, and
 only through the label reader `scoring.labels`: without it, its graph is clean too.
+
+The exclusions of the unlabelled failures (`scenarios/bank-exclusions.toml`) are scoring-side
+truth like the labels, held the same way: only through their reader `scoring.exclusions`.
 """
 
 import ast
@@ -27,9 +30,17 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 REGISTRY_MODULES = frozenset({"storage.datasets", "storage.paths"})
 LABEL_MODULES = frozenset({"steps.normalize_bank"})  # reads record.csv into the labels dataset
 LABEL_NAMES = frozenset({"LABELS", "RAW_BANK_RECORD"})
-LABEL_TEXT = ("bronze_labels_bank_incident", "labels/Bank", "record.csv", "query.csv")
+LABEL_TEXT = (
+    "bronze_labels_bank_incident",
+    "labels/Bank",
+    "record.csv",
+    "query.csv",
+    "bank-exclusions",  # the exclusion file, scoring-side like the labels
+)
 ENTRY_POINT = "replayer.__main__"  # binds the scoring: the one module allowed to reach the reader
 LABEL_READER = "scoring.labels"
+EXCLUSION_READER = "scoring.exclusions"
+READERS = frozenset({LABEL_READER, EXCLUSION_READER})
 
 
 def _source(module: str, root: Path) -> Path | None:
@@ -106,6 +117,7 @@ def test_replayer_import_graph_never_reaches_the_labels():
 
     assert {"replayer.publish", "replayer.replay", "storage.s3_client"} <= closure.keys()
     assert "scoring.detection" in closure  # the pure core of the score: it reads nothing
+    assert EXCLUSION_READER not in closure
     assert label_references(closure) == []
 
 
@@ -126,10 +138,12 @@ def test_replayer_replay_loads_no_scoring_module_at_run_time():
 
 def test_replayer_entry_point_reaches_the_labels_only_through_the_label_reader():
     with_reader = project_closure([ENTRY_POINT])
-    without_reader = project_closure([ENTRY_POINT], excluded=frozenset({LABEL_READER}))
+    without_reader = project_closure([ENTRY_POINT], excluded=READERS)
 
-    # The entry point does reach the labels: the check below is not vacuous.
-    assert f"{LABEL_READER}:" in " ".join(label_references(with_reader))
+    # The entry point does reach the labels and the exclusions: the check below is not vacuous.
+    references = " ".join(label_references(with_reader))
+    assert f"{LABEL_READER}:" in references
+    assert f"{EXCLUSION_READER}:" in references
     assert "scoring.replay_run" in without_reader
     # The scenario catalogue is read without the labels: it holds windows and counts only.
     assert "scoring.catalogue" in without_reader

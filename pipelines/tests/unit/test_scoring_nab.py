@@ -22,6 +22,8 @@ from scoring.detection import (
     score_detections,
 )
 
+NO_EXCLUSIONS = ()  # no unlabelled failure is excluded in these tests
+
 A = Incident(at(12, 10, 12), "Tomcat01", "high CPU usage")  # window 10:11 to 10:27
 B = Incident(at(12, 10, 24), "Mysql02", "network latency")  # window 10:23 to 10:39
 C = Incident(at(12, 11), "Redis01", "high memory usage")  # window 10:59 to 11:15
@@ -41,7 +43,7 @@ def parts(incidents: list[Incident], *moments: tuple, window: ReplayWindow = WIN
         Detection(sequence, at(12, *moment), "skeleton", "Tomcat01")
         for sequence, moment in enumerate(moments)
     ]
-    score = score_detections(incidents, detections, window)
+    score = score_detections(incidents, detections, window, NO_EXCLUSIONS)
     return nab_parts([outcome.incident for outcome in score.outcomes], score.verdicts)
 
 

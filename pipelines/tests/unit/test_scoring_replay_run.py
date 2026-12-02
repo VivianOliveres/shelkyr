@@ -12,7 +12,15 @@ from scoring_labels import D11, D12, label, write_labels
 
 from replayer.window import ReplayWindow
 from scoring import replay_run
-from scoring.detection import CutWindowError, Detection, Incident, Verdict, scoring_params
+from scoring.detection import (
+    CutWindowError,
+    Detection,
+    Incident,
+    Verdict,
+    exclusions_version,
+    scoring_params,
+)
+from scoring.exclusions import ExclusionFileError, exclusions_path, read_exclusions
 from scoring.replay_run import (
     MATCHING_ARTIFACT,
     DetectionCountError,
@@ -143,7 +151,8 @@ def test_score_replay_run_logs_params_days_metrics_and_the_matching(s3, mlflow, 
 
     score = score_replay_run(db, s3, RUN_ID, WINDOW, 2, 3)
 
-    assert mlflow.params == scoring_params() | {"replayed_days": "2021-03-12"}
+    committed = exclusions_version(read_exclusions(exclusions_path()))
+    assert mlflow.params == scoring_params(committed) | {"replayed_days": "2021-03-12"}
     assert mlflow.metrics == score.metrics
     assert mlflow.tags == {}
     record = mlflow.dicts[MATCHING_ARTIFACT]
@@ -151,8 +160,23 @@ def test_score_replay_run_logs_params_days_metrics_and_the_matching(s3, mlflow, 
     assert [i["detected"] for i in record["incidents"]] == [True, False]
     assert (
         f"Replay run {RUN_ID} scored: 1/2 incident(s) detected, 3 detection(s): 1 match(es), "
-        "1 duplicate(s), 1 false positive(s)"
+        "1 duplicate(s), 1 false positive(s), 0 excluded"
     ) in records
+
+
+def test_score_replay_run_excludes_a_detection_inside_a_committed_exclusion(s3, mlflow):
+    # 03-12 11:40 lies in the committed exclusion 2021-03-12-1137 (11:36 to 11:57, UTC+8).
+    rows = [row(0, at(12, 10, 13)), row(1, at(12, 11, 40)), row(2, at(12, 12))]
+
+    score = score_replay_run(FakeConnection(rows=rows), s3, RUN_ID, WINDOW, 2, 3)
+
+    assert [v.verdict for v in score.verdicts] == [
+        Verdict.MATCH,
+        Verdict.EXCLUDED,
+        Verdict.FALSE_POSITIVE,
+    ]
+    assert [o.exclusion.name for o in score.exclusions] == ["2021-03-12-1137"]
+    assert score.metrics["detection.exclusions_loose_detected"] == 1
 
 
 def test_score_replay_run_with_no_detection_tags_the_undefined_metrics(s3, mlflow):
@@ -278,6 +302,17 @@ def test_check_replay_window_holding_every_detection_window_whole_passes(s3):
 
 def test_check_replay_window_of_a_scenario_with_its_count_passes(s3):
     check_replay_window(s3, WINDOW, 2)
+
+
+def test_check_replay_window_with_an_invalid_exclusion_file_raises_naming_it(
+    s3, tmp_path, monkeypatch
+):
+    bad = tmp_path / "bank-exclusions.toml"
+    bad.write_text('[[exclusion]]\nname = "x"\n', encoding="utf-8")
+    monkeypatch.setattr(replay_run, "exclusions_path", lambda: bad)
+
+    with pytest.raises(ExclusionFileError, match="missing"):
+        check_replay_window(s3, WINDOW, 2)
 
 
 def test_read_scenario_incidents_returns_the_incidents_of_the_window_earliest_first(s3):

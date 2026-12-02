@@ -30,6 +30,7 @@ from scoring.detection import (
     Verdict,
     _normal_period,
     cut_incidents,
+    exclusions_version,
     match_detections,
     matching_record,
     outcome_breakdown,
@@ -39,6 +40,8 @@ from scoring.detection import (
     score_detections,
     scoring_params,
 )
+
+NO_EXCLUSIONS = ()  # no unlabelled failure is excluded in these tests
 
 MS = timedelta(milliseconds=1)
 # The worked example of 2021-03-12, UTC+8: two incidents 12 minutes apart.
@@ -57,7 +60,9 @@ def verdicts_of(score) -> list[tuple[int, Verdict, Incident | None]]:
 
 
 def test_worked_example_one_detection_per_incident_matches_each_one_minute_late():
-    score = score_detections([A, B], [detection(0, 10, 13), detection(1, 10, 25)], WINDOW)
+    score = score_detections(
+        [A, B], [detection(0, 10, 13), detection(1, 10, 25)], WINDOW, NO_EXCLUSIONS
+    )
 
     assert verdicts_of(score) == [(0, Verdict.MATCH, A), (1, Verdict.MATCH, B)]
     assert [o.delay for o in score.outcomes] == [timedelta(minutes=1)] * 2
@@ -69,7 +74,7 @@ def test_worked_example_one_detection_per_incident_matches_each_one_minute_late(
 def test_worked_example_three_detections_in_the_first_window_match_once_and_miss_the_second():
     detections = [detection(0, 10, 13), detection(1, 10, 17), detection(2, 10, 21)]
 
-    score = score_detections([A, B], detections, WINDOW)
+    score = score_detections([A, B], detections, WINDOW, NO_EXCLUSIONS)
 
     assert verdicts_of(score) == [
         (0, Verdict.MATCH, A),
@@ -83,14 +88,14 @@ def test_worked_example_three_detections_in_the_first_window_match_once_and_miss
 
 
 def test_worked_example_one_detection_matches_the_first_and_misses_the_second():
-    score = score_detections([A, B], [detection(0, 10, 13)], WINDOW)
+    score = score_detections([A, B], [detection(0, 10, 13)], WINDOW, NO_EXCLUSIONS)
 
     assert [o.match is not None for o in score.outcomes] == [True, False]
     assert score.metrics["detection.incidents_missed"] == 1
 
 
 def test_worked_example_a_detection_far_from_every_window_is_a_false_positive():
-    score = score_detections([A, B], [detection(0, 12, 40)], WINDOW)
+    score = score_detections([A, B], [detection(0, 12, 40)], WINDOW, NO_EXCLUSIONS)
 
     assert verdicts_of(score) == [(0, Verdict.FALSE_POSITIVE, None)]
     assert score.verdicts[0].within == ()
@@ -102,7 +107,7 @@ def test_worked_example_a_detection_far_from_every_window_is_a_false_positive():
 def test_score_detections_reports_every_metric_with_its_count():
     detections = [detection(0, 10, 13), detection(1, 10, 17), detection(2, 12, 40)]
 
-    metrics = score_detections([A, B], detections, WINDOW).metrics
+    metrics = score_detections([A, B], detections, WINDOW, NO_EXCLUSIONS).metrics
 
     assert metrics == {
         "detection.incidents": 2,
@@ -112,8 +117,14 @@ def test_score_detections_reports_every_metric_with_its_count():
         "detection.matches": 1,
         "detection.duplicates": 1,
         "detection.false_positives": 1,
+        "detection.excluded": 0,
         "detection.replayed_hours": 3.0,
         "detection.normal_period_hours": pytest.approx(152 / 60),
+        "detection.excluded_hours": 0.0,
+        "detection.exclusions_strict": 0,
+        "detection.exclusions_strict_detected": 0,
+        "detection.exclusions_loose": 0,
+        "detection.exclusions_loose_detected": 0,
         "detection.rate": 0.5,
         "detection.rate_ci_low": 0.0,
         "detection.rate_ci_high": 1.0,
@@ -139,7 +150,7 @@ def test_a_detection_in_the_overlap_goes_to_the_earliest_incident_not_yet_matche
     # 10:24 lies in both windows: A is already matched, so it is B's.
     detections = [detection(0, 10, 13), detection(1, 10, 24), detection(2, 10, 26)]
 
-    score = score_detections([A, B], detections, WINDOW)
+    score = score_detections([A, B], detections, WINDOW, NO_EXCLUSIONS)
 
     assert verdicts_of(score) == [
         (0, Verdict.MATCH, A),
@@ -150,7 +161,7 @@ def test_a_detection_in_the_overlap_goes_to_the_earliest_incident_not_yet_matche
 
 
 def test_a_first_detection_in_the_overlap_goes_to_the_earlier_incident():
-    score = score_detections([B, A], [detection(0, 10, 24)], WINDOW)
+    score = score_detections([B, A], [detection(0, 10, 24)], WINDOW, NO_EXCLUSIONS)
 
     assert verdicts_of(score) == [(0, Verdict.MATCH, A)]
     assert score.verdicts[0].within == (A, B)
@@ -168,13 +179,15 @@ def test_a_first_detection_in_the_overlap_goes_to_the_earlier_incident():
 def test_detection_window_bounds_are_included_and_nothing_beyond(offset, verdict):
     lone = Incident(at(12, 11), "Redis01", "high memory usage")
 
-    score = score_detections([lone], [Detection(0, lone.t0 + offset, "skeleton", None)], WINDOW)
+    score = score_detections(
+        [lone], [Detection(0, lone.t0 + offset, "skeleton", None)], WINDOW, NO_EXCLUSIONS
+    )
 
     assert score.verdicts[0].verdict is verdict
 
 
 def test_detection_before_t0_inside_the_window_has_a_negative_delay():
-    score = score_detections([A], [detection(0, 10, 11, 30)], WINDOW)
+    score = score_detections([A], [detection(0, 10, 11, 30)], WINDOW, NO_EXCLUSIONS)
 
     assert score.outcomes[0].delay == timedelta(seconds=-30)
     assert score.metrics["detection.delay_median_s"] == -30.0
@@ -184,7 +197,7 @@ def test_detections_taken_by_time_first_then_by_sequence():
     # Given out of order: the earliest time wins, then the lowest sequence on a tie.
     detections = [detection(5, 10, 20), detection(9, 10, 14), detection(3, 10, 14)]
 
-    score = score_detections([A], detections, WINDOW)
+    score = score_detections([A], detections, WINDOW, NO_EXCLUSIONS)
 
     assert verdicts_of(score) == [
         (3, Verdict.MATCH, A),
@@ -197,13 +210,15 @@ def test_incidents_with_the_same_t0_are_two_incidents_taken_by_component():
     tomcat = Incident(A.t0, "Tomcat01", "high CPU usage")
     apache = Incident(A.t0, "apache01", "network packet loss")
 
-    score = score_detections([tomcat, apache], [detection(0, 10, 13), detection(1, 10, 14)], WINDOW)
+    score = score_detections(
+        [tomcat, apache], [detection(0, 10, 13), detection(1, 10, 14)], WINDOW, NO_EXCLUSIONS
+    )
 
     assert verdicts_of(score) == [(0, Verdict.MATCH, tomcat), (1, Verdict.MATCH, apache)]
 
 
 def test_the_same_incident_given_twice_is_two_incidents_and_one_match_detects_one():
-    score = score_detections([A, A], [detection(0, 10, 13)], WINDOW)
+    score = score_detections([A, A], [detection(0, 10, 13)], WINDOW, NO_EXCLUSIONS)
 
     assert [o.match is not None for o in score.outcomes] == [True, False]
     assert score.metrics["detection.incidents_detected"] == 1
@@ -213,13 +228,13 @@ def test_the_component_of_a_detection_is_never_read():
     named = [detection(0, 10, 13, component="Mysql02"), detection(1, 10, 25, component=None)]
     other = [detection(0, 10, 13, component="Tomcat01"), detection(1, 10, 25, component="IG01")]
 
-    assert verdicts_of(score_detections([A, B], named, WINDOW)) == verdicts_of(
-        score_detections([A, B], other, WINDOW)
+    assert verdicts_of(score_detections([A, B], named, WINDOW, NO_EXCLUSIONS)) == verdicts_of(
+        score_detections([A, B], other, WINDOW, NO_EXCLUSIONS)
     )
 
 
 def test_zero_detections_give_a_defined_zero_rate_and_no_delay():
-    score = score_detections([A, B], [], WINDOW)
+    score = score_detections([A, B], [], WINDOW, NO_EXCLUSIONS)
 
     assert score.verdicts == ()
     assert score.metrics["detection.rate"] == 0.0
@@ -232,7 +247,9 @@ def test_zero_detections_give_a_defined_zero_rate_and_no_delay():
 
 
 def test_zero_incidents_leave_the_rate_undefined_and_count_every_detection_false():
-    score = score_detections([], [detection(0, 10, 13), detection(1, 12, 40)], WINDOW)
+    score = score_detections(
+        [], [detection(0, 10, 13), detection(1, 12, 40)], WINDOW, NO_EXCLUSIONS
+    )
 
     assert [v.verdict for v in score.verdicts] == [Verdict.FALSE_POSITIVE] * 2
     assert score.metrics["detection.incidents"] == 0
@@ -257,7 +274,7 @@ def test_zero_incidents_leave_the_rate_undefined_and_count_every_detection_false
 def test_a_window_holding_one_detection_window_by_a_millisecond_has_a_normal_period():
     window = ReplayWindow(A.window_start, A.window_end + MS)
 
-    score = score_detections([A], [detection(0, 10, 13)], window)
+    score = score_detections([A], [detection(0, 10, 13)], window, NO_EXCLUSIONS)
 
     assert score.metrics["detection.normal_period_hours"] == pytest.approx(0.001 / 3600)
     assert score.metrics["detection.false_positives_per_hour"] == 0.0
@@ -282,7 +299,7 @@ def test_a_window_cutting_a_detection_window_is_refused_naming_the_incident_and_
     window, bound, at_bound
 ):
     with pytest.raises(CutWindowError) as raised:
-        score_detections([A], [], window)
+        score_detections([A], [], window, NO_EXCLUSIONS)
 
     message = str(raised.value)
     assert f"its {bound} {at_bound} falls inside" in message
@@ -312,7 +329,7 @@ def test_incidents_outside_the_window_are_ignored():
     window = ReplayWindow(at(12, 11), at(12, 12))
     inside = Incident(at(12, 11, 30), "Redis01", "high CPU usage")
 
-    score = score_detections([A, B, inside], [], window)
+    score = score_detections([A, B, inside], [], window, NO_EXCLUSIONS)
 
     assert [o.incident for o in score.outcomes] == [inside]
     assert score.metrics["detection.incidents"] == 1
@@ -324,7 +341,9 @@ def test_a_detection_outside_the_replayed_window_raises_naming_it(moment):
     first_instant = Detection(0, at(12, 10), "skeleton", None)
 
     with pytest.raises(DetectionOutsideReplayError, match="1 detection.*sequence 7"):
-        score_detections([A], [first_instant, Detection(7, moment, "skeleton", None)], WINDOW)
+        score_detections(
+            [A], [first_instant, Detection(7, moment, "skeleton", None)], WINDOW, NO_EXCLUSIONS
+        )
 
 
 def test_delay_quantiles_interpolate_linearly_over_detected_incidents_only():
@@ -332,7 +351,7 @@ def test_delay_quantiles_interpolate_linearly_over_detected_incidents_only():
     missed = Incident(at(12, 12), "Tomcat02", "high CPU usage")
     detections = [detection(0, 10, 12), detection(1, 10, 25), detection(2, 11, 10)]
 
-    metrics = score_detections([A, B, c, missed], detections, WINDOW).metrics
+    metrics = score_detections([A, B, c, missed], detections, WINDOW, NO_EXCLUSIONS).metrics
 
     # Delays 0, 60 and 600 s: the median is 60, the 90th percentile 60 + 0.8 * 540.
     assert metrics["detection.delay_median_s"] == 60.0
@@ -349,7 +368,9 @@ def test_detection_rate_interval_resamples_incidents_with_the_scoring_seed():
     ]
     detections = [Detection(i, incidents[i].t0, "skeleton", None) for i in range(252)]
 
-    metrics = score_detections(incidents, detections, ReplayWindow(at(12, 0), at(18, 0))).metrics
+    metrics = score_detections(
+        incidents, detections, ReplayWindow(at(12, 0), at(18, 0)), NO_EXCLUSIONS
+    ).metrics
 
     def interval(seed: int) -> tuple[float, float]:
         return bootstrap_ci(
@@ -372,7 +393,7 @@ def test_detection_rate_interval_resamples_incidents_with_the_scoring_seed():
 
 
 def test_match_detections_takes_unsorted_incidents_in_t0_order():
-    verdicts = match_detections([B, A], [detection(0, 10, 25)])
+    verdicts = match_detections([B, A], [detection(0, 10, 25)], NO_EXCLUSIONS)
 
     assert verdicts[0].incident == A
 
@@ -395,7 +416,7 @@ def test_normal_period_of_no_incident_is_the_whole_window():
 
 
 def test_scoring_params_name_the_detection_window_in_seconds():
-    params = scoring_params()
+    params = scoring_params("a-version")
 
     assert params["scoring.window_before_t0_s"] == 60.0
     assert params["scoring.window_after_t0_s"] == 900.0
@@ -405,11 +426,12 @@ def test_scoring_params_name_the_detection_window_in_seconds():
     assert params["scoring.delay_quantile_method"] == "linear"
     assert (params["scoring.nab_a_tp"], params["scoring.nab_a_fn"]) == (NAB_A_TP, NAB_A_FN)
     assert params.get("scoring.nab_a_fp") == NAB_A_FP
+    assert params["scoring.exclusions_sha256"] == "a-version"
 
 
 def test_matching_record_lists_each_detection_with_its_verdict_and_each_incident_outcome():
     detections = [detection(0, 10, 13), detection(1, 10, 26, component=None)]
-    score = score_detections([A, B], detections, WINDOW)
+    score = score_detections([A, B], detections, WINDOW, NO_EXCLUSIONS)
 
     record = matching_record(score)
 
@@ -426,6 +448,7 @@ def test_matching_record_lists_each_detection_with_its_verdict_and_each_incident
                 "verdict": "match",
                 "incident": a,
                 "within": [a],
+                "exclusion": None,
             },
             {
                 "sequence": 1,
@@ -435,6 +458,7 @@ def test_matching_record_lists_each_detection_with_its_verdict_and_each_incident
                 "verdict": "match",
                 "incident": b,
                 "within": [a, b],
+                "exclusion": None,
             },
         ],
         "incidents": [
@@ -451,11 +475,13 @@ def test_matching_record_lists_each_detection_with_its_verdict_and_each_incident
                 "delay_s": 120.0,
             },
         ],
+        "exclusions_sha256": exclusions_version(()),
+        "exclusions": [],
     }
 
 
 def test_matching_record_of_a_miss_has_no_match_and_no_delay():
-    record = matching_record(score_detections([A], [], WINDOW))
+    record = matching_record(score_detections([A], [], WINDOW, NO_EXCLUSIONS))
 
     assert record["incidents"][0] | {"t0": None} == {
         "t0": None,
@@ -478,9 +504,12 @@ D = Incident(at(12, 12), "Redis01", "high memory usage")
 def unbalanced() -> tuple:
     """The quiet run (C found 2 min late, one false positive) and the busy run (A found
     1 min late, B and D missed, two false positives)."""
-    quiet = score_detections([C], [detection(0, 1, 2), detection(1, 0, 10)], QUIET)
+    quiet = score_detections([C], [detection(0, 1, 2), detection(1, 0, 10)], QUIET, NO_EXCLUSIONS)
     busy = score_detections(
-        [A, B, D], [detection(0, 10, 13), detection(1, 11, 30), detection(2, 13, 30)], BUSY
+        [A, B, D],
+        [detection(0, 10, 13), detection(1, 11, 30), detection(2, 13, 30)],
+        BUSY,
+        NO_EXCLUSIONS,
     )
     return quiet, busy
 
@@ -489,8 +518,12 @@ def test_pool_nab_score_sums_the_runs_parts_each_false_positive_placed_in_its_ow
     # The second run opens with a false positive 24 minutes after A's window, which is in
     # the first run: in its own run no window came before it, so it costs the whole weight
     # (1), not s(24/16) as a flat pool of the incidents would make it.
-    first = score_detections([A], [detection(0, 10, 11)], ReplayWindow(at(12, 10), at(12, 10, 50)))
-    second = score_detections([], [detection(0, 10, 51)], ReplayWindow(at(12, 10, 50), at(12, 11)))
+    first = score_detections(
+        [A], [detection(0, 10, 11)], ReplayWindow(at(12, 10), at(12, 10, 50)), NO_EXCLUSIONS
+    )
+    second = score_detections(
+        [], [detection(0, 10, 51)], ReplayWindow(at(12, 10, 50), at(12, 11)), NO_EXCLUSIONS
+    )
 
     pooled = pool_scores([first, second])
 
@@ -542,9 +575,9 @@ def test_pool_false_positives_per_hour_are_over_the_summed_normal_period():
 
 
 def test_pool_delay_quantiles_are_over_every_detected_incident():
-    quiet = score_detections([C], [detection(0, 1, 10)], QUIET)  # 10 minutes late
+    quiet = score_detections([C], [detection(0, 1, 10)], QUIET, NO_EXCLUSIONS)  # 10 minutes late
     busy = score_detections(
-        [A, D], [detection(0, 10, 13), detection(1, 12, 1)], BUSY
+        [A, D], [detection(0, 10, 13), detection(1, 12, 1)], BUSY, NO_EXCLUSIONS
     )  # 1 minute late each
 
     pooled = pool_scores([quiet, busy]).metrics
@@ -566,7 +599,9 @@ def twenty_incidents(day: int, found: int):
         Detection(i, incident.t0 + timedelta(minutes=1), "skeleton", None)
         for i, incident in enumerate(incidents[:found])
     ]
-    return score_detections(incidents, detections, ReplayWindow(at(day, 0), at(day, 12)))
+    return score_detections(
+        incidents, detections, ReplayWindow(at(day, 0), at(day, 12)), NO_EXCLUSIONS
+    )
 
 
 def test_nab_interval_resamples_each_incident_points_holding_the_false_positive_cost():
@@ -585,7 +620,9 @@ def test_nab_interval_resamples_each_incident_points_holding_the_false_positive_
     points = [math.tanh(5 * (16 - i) / 32) / math.tanh(2.5) for i in range(17)] + [-1.0] * 3
     window = ReplayWindow(at(12, 9), at(12, 17))
 
-    metrics = score_detections(incidents, [detection(17, 9, 30), *found], window).metrics
+    metrics = score_detections(
+        incidents, [detection(17, 9, 30), *found], window, NO_EXCLUSIONS
+    ).metrics
 
     low, high = bootstrap_ci(
         lambda _labels, sample: 100 * (float(np.sum(sample)) - NAB_A_FP + 20) / 40,
@@ -640,7 +677,7 @@ def test_pool_does_not_depend_on_the_order_of_the_runs():
 
 
 def test_pool_of_runs_without_incident_leaves_the_rate_undefined():
-    empty = score_detections([], [detection(0, 0, 10)], QUIET)
+    empty = score_detections([], [detection(0, 0, 10)], QUIET, NO_EXCLUSIONS)
 
     pooled = pool_scores([empty])
 
@@ -655,7 +692,7 @@ def test_pool_of_no_run_raises():
 
 def test_pool_of_overlapping_runs_raises_naming_both_windows():
     quiet, _ = unbalanced()
-    overlapping = score_detections([], [], ReplayWindow(at(12, 1, 30), at(12, 3)))
+    overlapping = score_detections([], [], ReplayWindow(at(12, 1, 30), at(12, 3)), NO_EXCLUSIONS)
 
     with pytest.raises(OverlappingWindowsError, match=r"a run on \[2021-03-11T16:00:00\+00:00"):
         pool_scores([overlapping, quiet])

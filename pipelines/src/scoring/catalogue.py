@@ -62,14 +62,19 @@ class CatalogueError(ValueError):
     """The catalogue file is missing, malformed, or has no such scenario."""
 
 
-def catalogue_path() -> Path:
-    """The catalogue in the repository holding this module: the first parent with a
-    justfile (the module may run from a copy of `src/`, as the mutation tool makes)."""
+def repository_root() -> Path:
+    """The repository holding this module: the first parent with a justfile (the module may
+    run from a copy of `src/`, as the mutation tool makes)."""
     here = Path(__file__).resolve()
     root = next((parent for parent in here.parents if (parent / "justfile").is_file()), None)
     if root is None:
         raise CatalogueError(f"No repository root (a justfile) above {here}")
-    return root / CATALOGUE_FILE
+    return root
+
+
+def catalogue_path() -> Path:
+    """The catalogue in the repository holding this module."""
+    return repository_root() / CATALOGUE_FILE
 
 
 def render(scenarios: list[Scenario]) -> str:

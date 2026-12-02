@@ -49,7 +49,7 @@ from datetime import UTC, date, datetime, timedelta
 
 import polars as pl
 
-from scoring.day_roles import DAY_ROLES
+from scoring.day_roles import DAY_ROLES, owner_day
 from scoring.detection import WINDOW_AFTER_T0, WINDOW_BEFORE_T0, Incident
 from scoring.user_episodes import (
     EVENT,
@@ -215,16 +215,6 @@ class Case:
 def case_name(start: datetime) -> str:
     """`2021-03-04-1010`: the UTC+8 day and minute of the case's first episode."""
     return start.astimezone(partition_timezone()).strftime("%Y-%m-%d-%H%M")
-
-
-def owner_day(moment: datetime) -> date | None:
-    """The dataset day that reports an episode starting at `moment`: its own day, or the next
-    one when its own is not a dataset day (03-09's rows begin at 23:59 on 03-08)."""
-    day = partition_date(moment)
-    if day in DAY_ROLES:
-        return day
-    following = day + timedelta(days=1)
-    return following if following in DAY_ROLES else None
 
 
 def read_rows(s3: S3Client, rows: Rows, window: Interval) -> pl.DataFrame:

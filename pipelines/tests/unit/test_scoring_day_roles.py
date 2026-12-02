@@ -15,6 +15,7 @@ from scoring.day_roles import (
     EvalDaysNotGrantedError,
     _require_time_order,
     day_role,
+    owner_day,
     require_eval_days_granted,
     roles_in_order,
     window_role,
@@ -134,3 +135,11 @@ def test_require_eval_days_granted_without_an_eval_scenario_needs_no_grant():
     listed = [scenario("2021-03-09-10", 9, 10, ScenarioKind.INCIDENT)]
 
     assert require_eval_days_granted(listed, granted=False) == []
+
+
+def test_owner_day_gives_a_dataset_day_itself_and_a_day_just_before_one_to_it():
+    assert owner_day(at(9, 10)) == D09
+    # 03-09's rows begin at 23:59 on 03-08, a day outside the dataset.
+    assert owner_day(at(8, 23, 59)) == D09
+    assert owner_day(at(3, 23, 59)) == date(2021, 3, 4)
+    assert owner_day(at(14, 12)) is None

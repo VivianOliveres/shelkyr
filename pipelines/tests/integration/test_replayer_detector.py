@@ -72,8 +72,10 @@ from scoring.detection import (
     CutWindowError,
     Detection,
     Incident,
+    exclusions_version,
     score_detections,
 )
+from scoring.exclusions import exclusions_path, read_exclusions
 from scoring.experiment_result import (
     BREAKDOWN_ARTIFACT,
     RESULT_MLFLOW_EXPERIMENT,
@@ -592,6 +594,13 @@ def test_fixed_rate_replay_logs_the_detection_metrics_to_its_mlflow_run(config, 
         "detection.false_positives": verdicts.count(FALSE_POSITIVE),
         "detection.replayed_hours": pytest.approx(replayed / HOUR),
         "detection.normal_period_hours": pytest.approx(normal / HOUR),
+        # The scenario reaches no committed exclusion: nothing is excluded.
+        "detection.excluded": 0,
+        "detection.excluded_hours": 0.0,
+        "detection.exclusions_strict": 0,
+        "detection.exclusions_strict_detected": 0,
+        "detection.exclusions_loose": 0,
+        "detection.exclusions_loose_detected": 0,
         "detection.rate": 1.0,
         "detection.rate_ci_low": 1.0,
         "detection.rate_ci_high": 1.0,
@@ -606,11 +615,15 @@ def test_fixed_rate_replay_logs_the_detection_metrics_to_its_mlflow_run(config, 
     nab = {k: v for k, v in logged.metrics.items() if k.startswith("detection.nab_")}
     incident = Incident(fixed_rate.t0, "the incident", "its reason")  # NAB reads neither
     detections = [Detection(r.sequence, r.detected_at, r.stage, r.component) for r in rows]
-    rescored = score_detections([incident], detections, fixed_rate.scenario.window).metrics
+    committed = read_exclusions(exclusions_path())
+    rescored = score_detections(
+        [incident], detections, fixed_rate.scenario.window, committed
+    ).metrics
     expected = {k: v for k, v in rescored.items() if k.startswith("detection.nab_")}
     assert len(expected) == 7
     assert nab == pytest.approx(expected)
     assert logged.params["scoring.nab_a_fp"] == str(NAB_A_FP)
+    assert logged.params["scoring.exclusions_sha256"] == exclusions_version(committed)
     assert logged.params["scoring.window_before_t0_s"] == str(WINDOW_BEFORE_T0.total_seconds())
     assert logged.params["scoring.window_after_t0_s"] == str(WINDOW_AFTER_T0.total_seconds())
     assert logged.params["replayed_days"] == str(fixed_rate.scenario.day)

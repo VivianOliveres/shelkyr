@@ -46,6 +46,8 @@ from storage.frames import ControlTotalError
 from storage.locks import LockHeldError, step_lock
 from storage.s3_client import MissingPartitionError, S3Client
 
+NO_EXCLUSIONS = ()  # no unlabelled failure is excluded in these tests
+
 RUN_ID = "f" * 32
 SCHEMA_ID = 9
 # The topic as earlier replays left it: offsets never restart at 0.
@@ -210,7 +212,7 @@ class FakeScorer:
         self.on_score()
         if self.fail is not None:
             raise self.fail
-        return score_detections([], [], window)
+        return score_detections([], [], window, NO_EXCLUSIONS)
 
 
 @dataclass
@@ -613,7 +615,7 @@ def test_run_replay_with_a_detector_scores_the_run_at_scoring_after_the_wait_the
     statements = [sql for sql, _ in stack.db.executed]
     assert "service_versions" in statements[-3]
     assert stack.db.executed[-1][1] == ("done", True, RUN_ID)
-    assert result.score == score_detections([], [], fixture_window())
+    assert result.score == score_detections([], [], fixture_window(), NO_EXCLUSIONS)
 
 
 def test_run_replay_scores_against_the_detections_the_service_reported_and_logs_them(stack, mlflow):

@@ -20,16 +20,18 @@ from scoring.calibrate_nab import (
     render,
     ticks,
 )
-from scoring.detection import NAB_A_FP, Incident
+from scoring.detection import NAB_A_FP, Exclusion, ExclusionCategory, Incident
+from scoring.exclusions import exclusions_path, read_exclusions
 from scoring.scenarios import Scenario, ScenarioKind
 from storage.paths import RAW_BANK_TELEMETRY
 from storage.s3_client import S3Client
 
 MINUTE = timedelta(minutes=1)
+NO_EXCLUSIONS = ()  # no unlabelled failure is excluded in these tests
 A = Incident(at(12, 10, 12), "Tomcat01", "high CPU usage")  # window 10:11 to 10:27
 # One hour, 60 ticks of a minute: 11 before A's window (no window before them: cost 1 each),
 # 17 inside it, 32 after it at y = k/16 for k = 1..32 (all below 3).
-RUN = CalibrationRun("2021-03-12-day", ReplayWindow(at(12, 10), at(12, 11)), (A,))
+RUN = CalibrationRun("2021-03-12-day", ReplayWindow(at(12, 10), at(12, 11)), (A,), NO_EXCLUSIONS)
 FALSE_POSITIVE_COST = 11 + sum(math.tanh(5 * k / 32) for k in range(1, 33))
 S_START = math.tanh(2.5)
 
@@ -91,11 +93,27 @@ def test_calibrate_twice_gives_the_same_weight():
     assert first == second
 
 
+def test_calibrate_drops_the_ticks_inside_an_exclusion_from_the_false_positives():
+    # Window 10:44 to 11:01: the 16 ticks 10:44 to 10:59, after A's window at k = 17..32,
+    # are excluded; 11 before A's window and k = 1..16 after it stay false positives.
+    outage = Exclusion(at(12, 10, 45), at(12, 10, 46), "2021-03-12-1045", ExclusionCategory.LOOSE)
+    run = CalibrationRun(RUN.name, RUN.window, RUN.incidents, (outage,))
+
+    calibration = calibrate([run], RandomDetector(MINUTE, 1.0), trials=2)
+
+    assert calibration.expected_false_positives == 27
+    assert calibration.expected.false_positive_cost == pytest.approx(
+        11 + sum(math.tanh(5 * k / 32) for k in range(1, 17)), rel=1e-12
+    )
+    assert calibration.expected.credit == pytest.approx(1.0)  # A found at its window's start
+
+
 def test_calibrate_pools_the_runs():
     later = CalibrationRun(
         "2021-03-13-day",
         ReplayWindow(at(13, 10), at(13, 11)),
         (Incident(at(13, 10, 12), "Mysql02", "network latency"),),
+        NO_EXCLUSIONS,
     )
 
     calibration = calibrate([RUN, later], RandomDetector(MINUTE, 1.0), trials=2)
@@ -116,7 +134,8 @@ def test_read_runs_reads_the_incidents_of_the_day_scenarios_only(tmp_path):
 
     runs = read_runs(s3, {day.name: day, incident.name: incident})
 
-    assert runs == [CalibrationRun(day.name, day.window, (A, later))]
+    committed = read_exclusions(exclusions_path())
+    assert runs == [CalibrationRun(day.name, day.window, (A, later), committed)]
 
 
 def test_render_prints_one_line_per_step_with_its_weight():
@@ -141,7 +160,7 @@ def test_render_prints_the_expected_counts_and_score_of_a_step():
     # after D's (k = 1..4), each tanh(5 k / 32). w = (2 + 2) / cost; the score at the stored
     # weight, 1: 100 * (2 + 2 - cost) / 4.
     later = Incident(at(12, 10, 40), "Mysql02", "network latency")  # window 10:39 to 10:55
-    run = CalibrationRun("2021-03-12-day", RUN.window, (A, later))
+    run = CalibrationRun("2021-03-12-day", RUN.window, (A, later), NO_EXCLUSIONS)
     calibration = calibrate([run], RandomDetector(MINUTE, 1.0), trials=2)
 
     row = render([run], [calibration]).splitlines()[4].split()

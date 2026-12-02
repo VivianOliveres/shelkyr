@@ -13,8 +13,9 @@ from scoring.calibrate_nab import main
 pytestmark = pytest.mark.integration
 
 # The weight at which the random detector scores 0 at a one-minute step, measured on
-# 2026-12-02 (standard error 7e-5).
-MEASURED_WEIGHT = 0.1795
+# 2026-12-02 (standard error 7e-5) with the exclusions of `scenarios/bank-exclusions.toml`:
+# 0.1795 before them, when a tick inside an unlabelled failure was a false positive.
+MEASURED_WEIGHT = 0.1948
 # The seed fixes the draws, so unchanged labels and code print the same value. The tolerance,
 # about seven standard errors, lets a new random stream of numpy pass and fails on a change of
 # the labels, the matching or the score that moves the weight more than its noise could.

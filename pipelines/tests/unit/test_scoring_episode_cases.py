@@ -2,7 +2,7 @@
 production shape (one row per service per minute with traffic, invented values) and real
 Parquet under `tmp_path`."""
 
-from datetime import UTC, date, timedelta
+from datetime import UTC, timedelta
 
 import polars as pl
 import pytest
@@ -28,7 +28,6 @@ from scoring.episode_cases import (
     minute_grid,
     neighbours,
     off_level,
-    owner_day,
     proposal_of,
     read_rows,
     reference_level,
@@ -40,14 +39,6 @@ from storage.s3_client import MissingPartitionError, S3Client
 
 def episode(rule: str, start, end) -> Episode:
     return Episode(rule, start, end, 5, 11, 11, 0.0, 60_000.0, 0, None)
-
-
-def test_owner_day_gives_a_dataset_day_itself_and_a_day_just_before_one_to_it():
-    assert owner_day(at(9, 10)) == D09
-    # 03-09's rows begin at 23:59 on 03-08, a day outside the dataset.
-    assert owner_day(at(8, 23, 59)) == D09
-    assert owner_day(at(3, 23, 59)) == date(2021, 3, 4)
-    assert owner_day(at(14, 12)) is None
 
 
 def test_group_overlapping_puts_a_strict_episode_with_its_loose_one_and_keeps_touching_apart():

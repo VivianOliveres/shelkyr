@@ -1,0 +1,131 @@
+# Exclusion windows of the unlabelled user-facing failures of the Bank dataset. Written by
+# hand from `just episode-evidence`, episode by episode, and approved by the owner: see
+# .claude/decisions/evaluation.md, 2026-12-02, "A detection during an unlabelled user-facing
+# failure is left out of the score" and "The exclusion windows of the unlabelled failures, as
+# approved". Times are UTC+8. Read by the scoring only (scoring.exclusions).
+#
+# Each entry holds the two facts set by hand: `first_wrong`, the first minute something is
+# visibly wrong, and `back_at_level`, the first minute the system is back at its level. The
+# window is derived by the scoring with the detection window's margins: from
+# first_wrong - WINDOW_BEFORE_T0 to back_at_level + WINDOW_AFTER_T0, both bounds included.
+# Where it meets an incident's detection window, the incident's window wins. `category`: the
+# rule of scoring.user_episodes that finds the episode (strict or loose).
+
+[[exclusion]]
+name = "2021-03-04-1010"
+category = "strict"
+first_wrong = 2021-03-04T09:56:00+08:00
+back_at_level = 2021-03-04T10:28:00+08:00
+why = "Tomcat busy threads 0 and spans -33% at 09:56, mrt /10 at 10:02, pools fill from 10:05, KPIs fail 10:10-10:27, back after a Tomcat restart"
+
+[[exclusion]]
+name = "2021-03-05-1047"
+category = "loose"
+first_wrong = 2021-03-05T10:45:00+08:00
+back_at_level = 2021-03-05T10:51:00+08:00
+why = "mrt x20 and sr 83-89 on 2 services from 10:45, rule 10:47-10:49, mrt x8 at 10:50"
+
+[[exclusion]]
+name = "2021-03-05-2102"
+category = "strict"
+first_wrong = 2021-03-05T21:02:00+08:00
+back_at_level = 2021-03-05T21:08:00+08:00
+why = "every service at the 60 s timeout 21:02-21:06, recovering 21:07; no precursor"
+
+[[exclusion]]
+name = "2021-03-05-2314"
+category = "loose"
+first_wrong = 2021-03-05T23:14:00+08:00
+back_at_level = 2021-03-05T23:19:00+08:00
+why = "sr 82-89 and mrt x37 on all 11 services 23:14-23:18; no precursor"
+
+[[exclusion]]
+name = "2021-03-06-1829"
+category = "loose"
+first_wrong = 2021-03-06T18:28:00+08:00
+back_at_level = 2021-03-06T18:36:00+08:00
+why = "mrt x12 at 18:28, sr 62-93 and mrt x26-54 18:29-18:34, mrt x3.6 at 18:35"
+
+[[exclusion]]
+name = "2021-03-07-0101"
+category = "strict"
+first_wrong = 2021-03-07T01:01:00+08:00
+back_at_level = 2021-03-07T01:07:00+08:00
+why = "timeouts 01:01-01:05, mrt x29 at 01:06; no precursor"
+
+[[exclusion]]
+name = "2021-03-07-1129"
+category = "strict"
+first_wrong = 2021-03-07T11:29:00+08:00
+back_at_level = 2021-03-07T11:35:00+08:00
+why = "timeouts 11:29-11:33, mrt x12 at 11:34; no precursor"
+
+[[exclusion]]
+name = "2021-03-09-morning"
+category = "loose"
+first_wrong = 2021-03-08T23:59:00+08:00
+back_at_level = 2021-03-09T10:30:00+08:00
+why = "sr ~75% and mrt ~4 s on every service from the first row of the day; relapses 10:22-10:28 during a rolling Tomcat restart; 100% from 10:30. 7 cases of the evidence"
+
+[[exclusion]]
+name = "2021-03-09-1347"
+category = "strict"
+first_wrong = 2021-03-09T13:47:00+08:00
+back_at_level = 2021-03-09T13:53:00+08:00
+why = "timeouts 13:47-13:51, mrt x12 at 13:52; no precursor"
+
+[[exclusion]]
+name = "2021-03-09-2330"
+category = "strict"
+first_wrong = 2021-03-09T23:30:00+08:00
+back_at_level = 2021-03-09T23:36:00+08:00
+why = "timeouts 23:30-23:34, mrt x10 at 23:35; no precursor"
+
+[[exclusion]]
+name = "2021-03-10-2312"
+category = "strict"
+first_wrong = 2021-03-10T23:12:00+08:00
+back_at_level = 2021-03-10T23:19:00+08:00
+why = "timeouts 23:12-23:17, mrt ~10 s at 23:18 (no usable reference: labelled windows before)"
+
+[[exclusion]]
+name = "2021-03-12-1137"
+category = "loose"
+first_wrong = 2021-03-12T11:37:00+08:00
+back_at_level = 2021-03-12T11:42:00+08:00
+why = "mrt x40-60 on all 11 services 11:37-11:41, sr 73-96; no precursor"
+
+[[exclusion]]
+name = "2021-03-24-0207"
+category = "loose"
+first_wrong = 2021-03-24T02:07:00+08:00
+back_at_level = 2021-03-24T02:12:00+08:00
+why = "night, 5-9 services with a row, ~8 requests per service-minute: sr 0-89 on 4-6 services, mrt x55-240; real but thin"
+
+[[exclusion]]
+name = "2021-03-24-0703"
+category = "strict"
+first_wrong = 2021-03-24T07:03:00+08:00
+back_at_level = 2021-03-24T07:10:00+08:00
+why = "timeouts 07:03-07:07, sr 40-80 at 07:08, mrt x60 at 07:09; no precursor"
+
+[[exclusion]]
+name = "2021-03-24-1420"
+category = "strict"
+first_wrong = 2021-03-24T14:20:00+08:00
+back_at_level = 2021-03-24T14:27:00+08:00
+why = "sr 81-87 on 8 services at 14:20, timeouts 14:21-14:25, mrt x25 at 14:26; no precursor"
+
+[[exclusion]]
+name = "2021-03-24-1532"
+category = "loose"
+first_wrong = 2021-03-24T15:32:00+08:00
+back_at_level = 2021-03-24T15:37:00+08:00
+why = "mrt x80-110 and sr 33-98 on all 11 services 15:32-15:36; no precursor"
+
+[[exclusion]]
+name = "2021-03-24-1608"
+category = "strict"
+first_wrong = 2021-03-24T16:08:00+08:00
+back_at_level = 2021-03-24T16:14:00+08:00
+why = "timeouts 16:08-16:12, mrt x27 at 16:13; no precursor"

@@ -12,8 +12,9 @@ re-scored from its stored `detection` rows and pooled into one score
   result. Picking the best run would select on the score: never done.
 - **Re-scored, not read back.** Each run is scored again by `scoring.detection` from its
   `detection` rows (a `done` run's rows no longer change: a service writes a run only while
-  it is `started` or `published`) against the labels as they are now, with the scenario's
-  expected count checked again. The per-run metrics in MLflow are summaries, scored by the
+  it is `started` or `published`) against the labels and the exclusions as they are now
+  (`scoring.exclusions`, read once per result), with the scenario's expected count checked
+  again. The per-run metrics in MLflow are summaries, scored by the
   definition of their day; pooling needs the outcomes and the verdicts themselves.
 - **Pooled.** `scoring.detection.pool_scores`: every metric computed once on the pooled
   incidents, detections and normal periods, never a mean of per-run metrics. Scenarios of
@@ -32,14 +33,16 @@ re-scored from its stored `detection` rows and pooled into one score
   the first line of its table, so a tuning-day number is never read as an eval number.
 
 The table opens with NAB's score (`.claude/decisions/evaluation.md`, 2026-12-02;
-`docs/scoring.md`): its value, its raw parts and its interval over the incidents only.
+`docs/scoring.md`): its value, its raw parts and its interval over the incidents only. Then
+the excluded detections and, per category, the unlabelled failures with an excluded
+detection, out of those the scenarios reach.
 
 Logged: one MLflow run per result, in the MLflow experiment `RESULT_MLFLOW_EXPERIMENT`, with
 the experiment's id and name, the scenarios and the replay runs pooled, the scoring
-parameters, the code provenance, the pooled metrics (`detection.*`, the same names as a
-run's), one tag `undefined.<metric>` per metric without a value, the breakdown per reason and
-per component, the runs with their own counts, build versions and matching, and the printed
-table.
+parameters (the exclusions' version included), the code provenance, the pooled metrics
+(`detection.*`, the same names as a run's), one tag `undefined.<metric>` per metric without a
+value, the breakdown per reason, per component and per exclusion category, the runs with
+their own counts, build versions and matching, and the printed table.
 """
 
 from collections import defaultdict
@@ -61,13 +64,17 @@ from scoring.detection import (
     NAB_A_FN,
     NAB_A_FP,
     DetectionScore,
+    Exclusion,
+    ExclusionCategory,
     PooledScore,
+    exclusion_breakdown,
     matching_record,
     outcome_breakdown,
     pool_scores,
     score_detections,
     scoring_params,
 )
+from scoring.exclusions import exclusions_path, read_exclusions
 from scoring.labels import read_incidents, require_labelled_dataset_days
 from scoring.replay_run import (
     MISSING_LABEL_DAYS_TAG,
@@ -237,15 +244,20 @@ def versions_text(versions: dict[str, str]) -> str:
 
 
 def rescore(
-    db: Any, s3: S3Client, scenario: Scenario, replay_run_id: str
+    db: Any,
+    s3: S3Client,
+    run: tuple[Scenario, str],
+    exclusions: Sequence[Exclusion],
 ) -> tuple[DetectionScore, list[date]]:
-    """One run scored again from its stored rows against the labels: (score, the margin days
-    without labels). Raises like the check before a replay when the labels no longer give the
-    scenario (a cut window, another count, a dataset day without labels)."""
+    """One run, (its scenario, its replay run id), scored again from its stored rows against
+    the labels and `exclusions`: (score, the margin days without labels). Raises like the check
+    before a replay when the labels no longer give the scenario (a cut window, another count, a
+    dataset day without labels)."""
+    scenario, replay_run_id = run
     window = scenario.window
     incidents, missing = read_incidents(s3, window)
     require_labelled_dataset_days(s3, missing)
-    score = score_detections(incidents, read_detections(db, replay_run_id), window)
+    score = score_detections(incidents, read_detections(db, replay_run_id), window, exclusions)
     found = int(score.metrics["detection.incidents"])
     require_expected_incidents(found, scenario.expected_incidents, window)
     return score, missing
@@ -266,9 +278,10 @@ def compute_result(db: Any, s3: S3Client, request: ResultRequest) -> ExperimentR
         for scenario, run_id in zip(request.scenarios, run_ids, strict=True)
     ]
     mixed = require_one_build(experiment, chosen, request.allow_mixed_builds)
+    exclusions = read_exclusions(exclusions_path())
     runs, missing_days = [], set()
     for scenario, run in chosen:
-        score, missing = rescore(db, s3, scenario, run.replay_run_id)
+        score, missing = rescore(db, s3, (scenario, run.replay_run_id), exclusions)
         runs.append(ScenarioRun(scenario, run.replay_run_id, score, run.service_versions))
         missing_days |= set(missing)
     pooled = pool_scores([run.score for run in runs])
@@ -291,7 +304,7 @@ def log_result(result: ExperimentResult) -> str:
             days = ",".join(str(day) for day in result.missing_label_days)
             mlflow.set_tags({MISSING_LABEL_DAYS_TAG: days})
         mlflow.log_text(experiment.config_json, "experiment.json")
-        mlflow.log_dict(outcome_breakdown(result.pooled.outcomes), BREAKDOWN_ARTIFACT)
+        mlflow.log_dict(breakdown_record(result.pooled), BREAKDOWN_ARTIFACT)
         mlflow.log_dict({"runs": runs_record(result)}, RUNS_ARTIFACT)
         mlflow.log_text(render_table(result), TABLE_ARTIFACT)
     return run.info.run_id
@@ -314,7 +327,7 @@ def _tags(result: ExperimentResult) -> dict[str, str]:
 def _params(result: ExperimentResult) -> dict[str, Any]:
     days = sorted({day for run in result.runs for day in run.scenario.window.days()})
     return {
-        **scoring_params(),
+        **scoring_params(result.pooled.exclusions_version),
         "experiment_id": result.experiment.experiment_id,
         "experiment_name": result.experiment.name,
         "scenarios": ",".join(run.scenario.name for run in result.runs),
@@ -342,7 +355,23 @@ def runs_record(result: ExperimentResult) -> list[dict[str, Any]]:
     ]
 
 
-_RUN_COUNTS = ("incidents", "incidents_detected", "detections", "duplicates", "false_positives")
+_RUN_COUNTS = (
+    "incidents",
+    "incidents_detected",
+    "detections",
+    "duplicates",
+    "false_positives",
+    "excluded",
+)
+
+
+def breakdown_record(pooled: PooledScore) -> dict[str, dict]:
+    """Per reason and per component (`outcome_breakdown`), and per exclusion category
+    (`exclusion_breakdown`)."""
+    return {
+        **outcome_breakdown(pooled.outcomes),
+        "exclusion_category": exclusion_breakdown(pooled.exclusions),
+    }
 
 
 def render_table(result: ExperimentResult) -> str:
@@ -360,17 +389,23 @@ def render_table(result: ExperimentResult) -> str:
         "",
         *_metric_lines(result.pooled),
     ]
-    breakdown = outcome_breakdown(result.pooled.outcomes)
+    breakdown = breakdown_record(result.pooled)
     for key in ("reason", "component"):
         lines += ["", f"{key:<24} {'incidents':>9} {'detected':>9} {'missed':>9}"]
         lines += [
             f"{value:<24} {c['incidents']:>9} {c['detected']:>9} {c['missed']:>9}"
             for value, c in breakdown[key].items()
         ]
+    lines += ["", f"{'unlabelled failure':<24} {'episodes':>9} {'detected':>9} {'excluded':>9}"]
+    lines += [
+        f"{category:<24} {c['episodes']:>9} {c['detected']:>9} {c['detections']:>9}"
+        for category, c in breakdown["exclusion_category"].items()
+    ]
     lines += [
         "",
         f"{'scenario':<16} {'replay run id':<33} {'NAB score':>9} {'incidents':>9} "
-        f"{'detected':>9} {'detections':>10} {'false pos.':>10}  service versions",
+        f"{'detected':>9} {'detections':>10} {'false pos.':>10} {'excluded':>8}  "
+        "service versions",
     ]
     for run in result.runs:
         m = run.score.metrics
@@ -379,7 +414,8 @@ def render_table(result: ExperimentResult) -> str:
             f"{run.scenario.name:<16} {run.replay_run_id:<33} "
             f"{'undefined' if nab is None else f'{nab:.2f}':>9} {m['detection.incidents']:>9.0f} "
             f"{m['detection.incidents_detected']:>9.0f} {m['detection.detections']:>10.0f} "
-            f"{m['detection.false_positives']:>10.0f}  {versions_text(run.service_versions)}"
+            f"{m['detection.false_positives']:>10.0f} {m['detection.excluded']:>8.0f}  "
+            f"{versions_text(run.service_versions)}"
         )
     return "\n".join(lines)
 
@@ -448,7 +484,23 @@ def _metric_lines(pooled: PooledScore) -> list[str]:
             "false positives / hour",
             value("detection.false_positives_per_hour", 3),
             f"{m['detection.false_positives']:.0f} over {m['detection.normal_period_hours']:.2f} "
-            f"h of normal period, {m['detection.replayed_hours']:.2f} h replayed",
+            f"h of normal period, {m['detection.replayed_hours']:.2f} h replayed, "
+            f"{m['detection.excluded_hours']:.2f} h excluded",
+        ),
+        (
+            "excluded detections",
+            f"{m['detection.excluded']:.0f}",
+            "inside an unlabelled failure, outside every detection window: neither match "
+            "nor false positive",
+        ),
+        *(
+            (
+                f"unlabelled {category}",
+                f"{m[f'detection.exclusions_{category}_detected']:.0f}"
+                f"/{m[f'detection.exclusions_{category}']:.0f}",
+                "episodes with an excluded detection, out of those the scenarios reach",
+            )
+            for category in ExclusionCategory
         ),
     ]
     return [f"{'metric':<24} {'value':>9}  counts"] + [

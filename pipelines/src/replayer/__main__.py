@@ -72,6 +72,7 @@ from replayer.window import ReplayWindow, parse_instant
 from scoring.catalogue import catalogue_path, find_scenario
 from scoring.day_roles import EVAL_DAYS_FLAG, EvalDaysNotGrantedError, require_eval_days_granted
 from scoring.detection import CutWindowError, DetectionOutsideReplayError
+from scoring.exclusions import ExclusionFileError
 from scoring.replay_run import (
     DetectionCountError,
     ExpectedIncidentsError,
@@ -109,6 +110,7 @@ EXPECTED_ERRORS: tuple[type[Exception], ...] = (
     ServiceRunError,  # a service reported the run done with a problem
     DetectionOutsideReplayError,  # a service stored a detection the replay clock never reached
     DetectionCountError,  # the rows read are not the ones the services reported committed
+    ExclusionFileError,  # the exclusion file is invalid: checked before the reset
 )
 
 

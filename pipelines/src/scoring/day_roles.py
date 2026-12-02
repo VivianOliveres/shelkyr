@@ -15,9 +15,11 @@ no label is read (the replayer's entry point imports it).
 """
 
 from collections.abc import Sequence
-from datetime import date
+from datetime import date, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING
+
+from storage.paths import partition_date
 
 if TYPE_CHECKING:  # scoring.scenarios imports this module for `Scenario.role`
     from scoring.scenarios import Scenario
@@ -65,6 +67,17 @@ def day_role(day: date) -> DayRole:
             f"{', '.join(str(known) for known in DAY_ROLES)}"
         )
     return DAY_ROLES[day]
+
+
+def owner_day(moment: datetime) -> date | None:
+    """The dataset day that reports something starting at `moment`: its own day, or the next
+    one when its own is not a dataset day (03-09's rows begin at 23:59 on 03-08); None when
+    neither is."""
+    day = partition_date(moment)
+    if day in DAY_ROLES:
+        return day
+    following = day + timedelta(days=1)
+    return following if following in DAY_ROLES else None
 
 
 def window_role(name: str, days: Sequence[date]) -> DayRole:

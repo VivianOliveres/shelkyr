@@ -15,7 +15,16 @@ incident and the metrics out. It reads no label itself: the incidents arrive as 
   is refused (`CutWindowError`), since the score would then depend on where it was cut. The
   incidents scored are those whose t0 is inside `[start, end)`; any other is ignored.
   Scenarios (`scoring.scenarios`) are windows valid by construction.
-- The normal period is the replayed window minus the union of the detection windows.
+- An exclusion (`Exclusion`) is an unlabelled user-facing failure found in the business KPIs,
+  with its window set by hand (`.claude/decisions/evaluation.md`, 2026-12-02, the last two
+  entries; their file is read by `scoring.exclusions`, never by this module). A
+  detection outside every detection window but inside an exclusion's window is `excluded`:
+  neither a match, a duplicate nor a false positive; it earns and costs nothing. A labelled
+  detection window wins where the two overlap. An exclusion is one episode however many
+  labelled windows cut it, and its window may cross the replayed window's bounds: only the
+  part inside counts.
+- The normal period is the replayed window minus the union of the detection windows and the
+  exclusion windows.
 - An experiment's result pools the runs of several disjoint windows (`pool_scores`): their
   incidents, detections and normal periods, each metric then computed once on the pool by
   the same function as one run's (`.claude/decisions/evaluation.md`, 2026-12-01).
@@ -30,6 +39,8 @@ period is never empty, since a valid window holds each closed detection window w
 end excluded.
 """
 
+import hashlib
+import json
 import math
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -76,6 +87,14 @@ class Verdict(StrEnum):
     MATCH = "match"
     DUPLICATE = "duplicate"
     FALSE_POSITIVE = "false_positive"
+    EXCLUDED = "excluded"
+
+
+class ExclusionCategory(StrEnum):
+    """The rule that finds the episode (`scoring.user_episodes`: `STRICT`, `LOOSE`)."""
+
+    STRICT = "strict"
+    LOOSE = "loose"
 
 
 class DetectionOutsideReplayError(ValueError):
@@ -88,6 +107,14 @@ class CutWindowError(ValueError):
 
 class OverlappingWindowsError(ValueError):
     """Windows to pool that share an instant: an incident of both would count twice."""
+
+
+class OverlappingExclusionsError(ValueError):
+    """Two exclusions whose windows share an instant: their time would count twice."""
+
+
+class MixedExclusionsError(ValueError):
+    """Scores to pool that were scored with different lists of exclusions."""
 
 
 @dataclass(frozen=True, order=True)
@@ -112,6 +139,40 @@ class Incident:
         return self.window_start <= moment <= self.window_end
 
 
+@dataclass(frozen=True, order=True)
+class Exclusion:
+    """An unlabelled user-facing failure. Its window is `[first_wrong - WINDOW_BEFORE_T0,
+    back_at_level + WINDOW_AFTER_T0]`, both bounds included: the margins of a detection window
+    around the failure, so a late reaction to the recovery is treated as one after a t0."""
+
+    first_wrong: datetime  # the first minute visibly wrong, an aware instant
+    back_at_level: datetime  # the first minute back at level
+    name: str
+    category: ExclusionCategory
+
+    @property
+    def window_start(self) -> datetime:
+        return self.first_wrong - WINDOW_BEFORE_T0
+
+    @property
+    def window_end(self) -> datetime:
+        """Included."""
+        return self.back_at_level + WINDOW_AFTER_T0
+
+    def window_contains(self, moment: datetime) -> bool:
+        return self.window_start <= moment <= self.window_end
+
+
+def exclusions_version(exclusions: Sequence[Exclusion]) -> str:
+    """The SHA-256 of the exclusions as scored (name, category, first minute wrong, first
+    minute back at level, in UTC), whatever the order or the comments of their file: two
+    scores with the same version used the same list."""
+    canonical = sorted(
+        (e.name, e.category.value, _iso(e.first_wrong), _iso(e.back_at_level)) for e in exclusions
+    )
+    return hashlib.sha256(json.dumps(canonical).encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class Detection:
     """One `detection` row. `stage` and `component` are carried to the audit only."""
@@ -128,6 +189,21 @@ class DetectionVerdict:
     verdict: Verdict
     incident: Incident | None  # the incident matched; None for a duplicate or a false positive
     within: tuple[Incident, ...]  # every incident whose window contains it, earliest first
+    exclusion: Exclusion | None = None  # the exclusion of an excluded detection
+
+
+@dataclass(frozen=True)
+class ExclusionOutcome:
+    """An exclusion as one run (or a pool) scored it: the part of its window inside the
+    replayed window(s) and outside every detection window, and its excluded detections."""
+
+    exclusion: Exclusion
+    excluded_time: timedelta
+    detections: int
+
+    @property
+    def detected(self) -> bool:
+        return self.detections > 0
 
 
 @dataclass(frozen=True)
@@ -149,29 +225,77 @@ class DetectionScore:
     metrics: dict[str, float]  # numbers only: goes to `mlflow.log_metrics` as it is
     undefined: dict[str, str]  # metric name -> why it has no value
     nab: "NabParts"  # NAB's raw parts, the run's own: pooled by summing them
+    exclusions: tuple[ExclusionOutcome, ...]  # those with excluded time in the window
+    exclusions_version: str  # `exclusions_version` of the whole list it was scored with
 
 
 def score_detections(
-    incidents: Sequence[Incident], detections: Sequence[Detection], window: ReplayWindow
+    incidents: Sequence[Incident],
+    detections: Sequence[Detection],
+    window: ReplayWindow,
+    exclusions: Sequence[Exclusion],
 ) -> DetectionScore:
-    """Score the detections of one replay run against the incidents of its window.
+    """Score the detections of one replay run against the incidents of its window and the
+    exclusions (the whole list: those that reach the window are applied).
 
     `incidents` may hold incidents far from the window: only those with t0 inside it are
     scored. Raises `CutWindowError` for a window that cuts a detection window, and
     `DetectionOutsideReplayError` for a detection outside `[start, end)`.
     """
     require_whole_detection_windows(incidents, window)
+    require_disjoint_exclusions(exclusions)
     _require_inside(detections, window)
     inside = incidents_inside(incidents, window)
-    verdicts, matched = _match(inside, detections)
+    verdicts, matched = _match(inside, detections, exclusions)
     outcomes = tuple(
         IncidentOutcome(incident, matched.get(position)) for position, incident in enumerate(inside)
     )
     replayed = window.end - window.start
     nab = nab_parts(inside, verdicts)
-    normal = _normal_period(inside, window)
-    metrics, undefined = _metrics(verdicts, outcomes, nab, replayed, normal)
-    return DetectionScore(window, verdicts, outcomes, metrics, undefined, nab)
+    scored = _exclusion_outcomes(inside, exclusions, verdicts, window)
+    normal = _normal_period(inside, window) - sum(
+        (outcome.excluded_time for outcome in scored), timedelta(0)
+    )
+    metrics, undefined = _metrics(verdicts, outcomes, nab, replayed, normal, scored)
+    version = exclusions_version(exclusions)
+    return DetectionScore(window, verdicts, outcomes, metrics, undefined, nab, scored, version)
+
+
+def require_disjoint_exclusions(exclusions: Sequence[Exclusion]) -> None:
+    """Raise `OverlappingExclusionsError`, naming the first two, when two exclusion windows
+    share an instant (both bounds are included)."""
+    ordered = sorted(exclusions)
+    for earlier, later in zip(ordered, ordered[1:], strict=False):
+        if later.window_start <= earlier.window_end:
+            raise OverlappingExclusionsError(
+                f"Exclusions {earlier.name} [{_iso(earlier.window_start)}, "
+                f"{_iso(earlier.window_end)}] and {later.name} [{_iso(later.window_start)}, "
+                f"{_iso(later.window_end)}] overlap. Expected disjoint "  # pragma: no mutate
+                "windows: merge them into one episode"  # pragma: no mutate - error wording
+            )
+
+
+def _exclusion_outcomes(
+    incidents: Sequence[Incident],
+    exclusions: Sequence[Exclusion],
+    verdicts: Sequence[DetectionVerdict],
+    window: ReplayWindow,
+) -> tuple[ExclusionOutcome, ...]:
+    """The exclusions with some of their window inside `window` and outside every detection
+    window of `incidents` (the incidents of `window`), or with an excluded detection (its last
+    instant may be the window's first), earliest first."""
+    labelled = [(incident.window_start, incident.window_end) for incident in incidents]
+    found = Counter(v.exclusion for v in verdicts if v.exclusion is not None)
+    scored = []
+    for exclusion in sorted(exclusions):
+        start = max(exclusion.window_start, window.start)
+        end = min(exclusion.window_end, window.end)
+        excluded = timedelta(0)
+        if end > start:
+            excluded = (end - start) - _covered((start, end), labelled)
+        if excluded > timedelta(0) or found[exclusion]:
+            scored.append(ExclusionOutcome(exclusion, excluded, found[exclusion]))
+    return tuple(scored)
 
 
 @dataclass(frozen=True)
@@ -185,6 +309,8 @@ class PooledScore:
     metrics: dict[str, float]
     undefined: dict[str, str]
     nab: "NabParts"  # the runs' parts, summed
+    exclusions: tuple[ExclusionOutcome, ...]  # one per exclusion, its runs' parts summed
+    exclusions_version: str  # the one list every run was scored with
 
 
 def pool_scores(scores: Sequence[DetectionScore]) -> PooledScore:
@@ -193,22 +319,55 @@ def pool_scores(scores: Sequence[DetectionScore]) -> PooledScore:
     over every incident, the interval resampled over every incident, the delay quantiles over
     every detected incident, the false positives over the summed hours of normal period, NAB's
     score over the runs' parts summed (each run's false positives placed after its own
-    windows). Never a mean of per-run metrics. Raises `OverlappingWindowsError` for runs
-    whose windows share an instant: their common incidents would count twice."""
+    windows). Never a mean of per-run metrics. An exclusion reached by several runs is one
+    episode: detected when any run has an excluded detection in it. Raises
+    `OverlappingWindowsError` for runs whose windows share an instant (their common incidents
+    would count twice), and `MixedExclusionsError` for runs scored with different lists of
+    exclusions."""
     if not scores:
         raise ValueError("No replay run to pool. Expected at least one score")
     ordered = sorted(scores, key=lambda score: score.window.start)
     require_disjoint_windows([("a run on", score.window) for score in ordered])
+    versions = sorted({score.exclusions_version for score in ordered})
+    if len(versions) > 1:
+        raise MixedExclusionsError(
+            f"{len(versions)} lists of exclusions among the runs to pool: "
+            f"{', '.join(versions)}. Expected every run "  # pragma: no mutate - error wording
+            "scored with the same list: score them again"  # pragma: no mutate - error wording
+        )
     verdicts = tuple(verdict for score in ordered for verdict in score.verdicts)
     outcomes = tuple(outcome for score in ordered for outcome in score.outcomes)
     replayed = sum((score.window.end - score.window.start for score in ordered), timedelta(0))
     normal = sum(
-        (_normal_period([o.incident for o in score.outcomes], score.window) for score in ordered),
+        (_run_normal_period(score) for score in ordered),
         timedelta(0),
     )
+    exclusions = _pool_exclusions([outcome for score in ordered for outcome in score.exclusions])
     nab = pool_nab_parts([score.nab for score in ordered])
-    metrics, undefined = _metrics(verdicts, outcomes, nab, replayed, normal)
-    return PooledScore(tuple(ordered), verdicts, outcomes, metrics, undefined, nab)
+    metrics, undefined = _metrics(verdicts, outcomes, nab, replayed, normal, exclusions)
+    return PooledScore(
+        tuple(ordered), verdicts, outcomes, metrics, undefined, nab, exclusions, versions[0]
+    )
+
+
+def _run_normal_period(score: DetectionScore) -> timedelta:
+    labelled = _normal_period([outcome.incident for outcome in score.outcomes], score.window)
+    return labelled - sum((outcome.excluded_time for outcome in score.exclusions), timedelta(0))
+
+
+def _pool_exclusions(outcomes: Sequence[ExclusionOutcome]) -> tuple[ExclusionOutcome, ...]:
+    """One outcome per exclusion, earliest first: its excluded time and detections summed."""
+    merged: dict[Exclusion, ExclusionOutcome] = {}
+    for outcome in outcomes:
+        known = merged.get(outcome.exclusion)
+        if known is not None:
+            outcome = ExclusionOutcome(
+                outcome.exclusion,
+                known.excluded_time + outcome.excluded_time,
+                known.detections + outcome.detections,
+            )
+        merged[outcome.exclusion] = outcome
+    return tuple(merged[exclusion] for exclusion in sorted(merged))
 
 
 def require_disjoint_windows(named: Sequence[tuple[str, ReplayWindow]]) -> None:
@@ -222,6 +381,19 @@ def require_disjoint_windows(named: Sequence[tuple[str, ReplayWindow]]) -> None:
                 "the incidents of both would count twice. "  # pragma: no mutate - wording
                 "Expected disjoint windows"  # pragma: no mutate - error wording
             )
+
+
+def exclusion_breakdown(outcomes: Sequence[ExclusionOutcome]) -> dict[str, dict[str, int]]:
+    """Per category, in the order of `ExclusionCategory`: the exclusions scored, how many have
+    an excluded detection, and their excluded detections, as counts."""
+    return {
+        category.value: {
+            "episodes": len(mine := [o for o in outcomes if o.exclusion.category is category]),
+            "detected": sum(1 for outcome in mine if outcome.detected),
+            "detections": sum(outcome.detections for outcome in mine),
+        }
+        for category in ExclusionCategory
+    }
 
 
 def outcome_breakdown(outcomes: Sequence[IncidentOutcome]) -> dict[str, dict[str, dict]]:
@@ -282,10 +454,11 @@ def nab_parts(incidents: Sequence[Incident], verdicts: Sequence[DetectionVerdict
 
     - a match at time t on incident i earns `NAB_A_TP * s(y) / s(-1)`, `y = (t - end_i) / L`
       in [-1, 0]: exactly NAB_A_TP at the window's start, 0 at its end;
-    - a duplicate earns and costs nothing;
+    - a duplicate earns and costs nothing, and so does an excluded detection;
     - a false positive at time t costs `w * s(y)` (unweighted here: `-s(y)`), with
       `y = (t - e) / L` and `e` the end of the latest detection window of `incidents` that
-      ended before t; the whole weight when no window did;
+      ended before t; the whole weight when no window did. An exclusion's window is not one
+      of them: the 15 minutes after its recovery are already excluded;
     - a missed incident costs NAB_A_FN.
 
     Where this departs from NAB's reference code (`nab/sweeper.py`, `nab/runner.py`), which
@@ -413,17 +586,19 @@ def _false_positive_sigmoid(moment: datetime, incidents: Sequence[Incident]) -> 
 
 
 def match_detections(
-    incidents: Sequence[Incident], detections: Sequence[Detection]
+    incidents: Sequence[Incident], detections: Sequence[Detection], exclusions: Sequence[Exclusion]
 ) -> tuple[DetectionVerdict, ...]:
     """One verdict per detection, in the order of `detected_at`, then `sequence`."""
-    return _match(sorted(incidents), detections)[0]
+    return _match(sorted(incidents), detections, exclusions)[0]
 
 
 def _match(
-    ordered: list[Incident], detections: Sequence[Detection]
+    ordered: list[Incident], detections: Sequence[Detection], exclusions: Sequence[Exclusion]
 ) -> tuple[tuple[DetectionVerdict, ...], dict[int, Detection]]:
     """The verdicts, and the matched detection of each incident by its position in `ordered`
-    (sorted): two equal labels stay two incidents."""
+    (sorted): two equal labels stay two incidents. A detection outside every detection window
+    is excluded when an exclusion's window contains it (the first one, by time)."""
+    by_time = sorted(exclusions)
     matched: dict[int, Detection] = {}
     verdicts = []
     for detection in sorted(detections, key=lambda d: (d.detected_at, d.sequence)):
@@ -435,6 +610,10 @@ def _match(
             verdict = DetectionVerdict(detection, Verdict.MATCH, ordered[free[0]], incidents_within)
         elif within:
             verdict = DetectionVerdict(detection, Verdict.DUPLICATE, None, incidents_within)
+        elif exclusion := next(
+            (e for e in by_time if e.window_contains(detection.detected_at)), None
+        ):
+            verdict = DetectionVerdict(detection, Verdict.EXCLUDED, None, (), exclusion)
         else:
             verdict = DetectionVerdict(detection, Verdict.FALSE_POSITIVE, None, ())
         verdicts.append(verdict)
@@ -478,20 +657,29 @@ def require_whole_detection_windows(incidents: Sequence[Incident], window: Repla
 
 def _normal_period(incidents: Sequence[Incident], window: ReplayWindow) -> timedelta:
     """The replayed window minus the union of the detection windows of `incidents`, which
-    lie inside it."""
-    spans = sorted((incident.window_start, incident.window_end) for incident in incidents)
+    lie inside it (the exclusions are taken out by the caller: `ExclusionOutcome`)."""
+    spans = [(incident.window_start, incident.window_end) for incident in incidents]
+    return window.end - window.start - _covered((window.start, window.end), spans)
+
+
+def _covered(
+    interval: tuple[datetime, datetime], spans: Sequence[tuple[datetime, datetime]]
+) -> timedelta:
+    """How much of `interval` the union of `spans` covers."""
     covered = timedelta(0)
-    cursor = window.start
-    for low, high in spans:
+    cursor = interval[0]
+    for low, high in sorted(spans):
         low = max(low, cursor)
+        high = min(high, interval[1])
         if high > low:
             covered += high - low
             cursor = high
-    return window.end - window.start - covered
+    return covered
 
 
-def scoring_params() -> dict[str, Any]:
-    """The scoring parameters, as MLflow params: the same for every experiment compared."""
+def scoring_params(exclusions_version: str) -> dict[str, Any]:
+    """The scoring parameters, as MLflow params: the same for every experiment compared.
+    `exclusions_version`: that of the list of exclusions scored with (`exclusions_version`)."""
     return {
         "scoring.window_before_t0_s": WINDOW_BEFORE_T0.total_seconds(),
         "scoring.window_after_t0_s": WINDOW_AFTER_T0.total_seconds(),
@@ -502,6 +690,7 @@ def scoring_params() -> dict[str, Any]:
         "scoring.nab_a_tp": NAB_A_TP,
         "scoring.nab_a_fn": NAB_A_FN,
         "scoring.nab_a_fp": NAB_A_FP,
+        "scoring.exclusions_sha256": exclusions_version,
     }
 
 
@@ -512,6 +701,8 @@ def matching_record(score: DetectionScore) -> dict[str, Any]:
         "window": {"start": _iso(score.window.start), "end": _iso(score.window.end)},
         "detections": [_verdict_record(verdict) for verdict in score.verdicts],
         "incidents": [_outcome_record(outcome) for outcome in score.outcomes],
+        "exclusions_sha256": score.exclusions_version,
+        "exclusions": [_exclusion_record(outcome) for outcome in score.exclusions],
     }
 
 
@@ -526,15 +717,17 @@ def _require_inside(detections: Sequence[Detection], window: ReplayWindow) -> No
         )
 
 
-def _metrics(  # noqa: PLR0913 - a run and a pool give the same five inputs, computed apart
+def _metrics(  # noqa: PLR0913 - a run and a pool give the same six inputs, computed apart
     verdicts: tuple[DetectionVerdict, ...],
     outcomes: tuple[IncidentOutcome, ...],
     nab: NabParts,
     replayed: timedelta,
     normal: timedelta,
+    exclusions: Sequence[ExclusionOutcome],
 ) -> tuple[dict[str, float], dict[str, str]]:
-    """Every metric, from verdicts, outcomes, NAB's parts and durations: one run's, or a
-    pool's (`pool_scores`). `normal`: the normal period of the replayed time."""
+    """Every metric, from verdicts, outcomes, NAB's parts, durations and the exclusions scored:
+    one run's, or a pool's (`pool_scores`). `normal`: the normal period of the replayed time,
+    the exclusions taken out."""
     detected = [outcome for outcome in outcomes if outcome.match is not None]
     counts = Counter(verdict.verdict for verdict in verdicts)
     metrics: dict[str, float] = {
@@ -545,9 +738,17 @@ def _metrics(  # noqa: PLR0913 - a run and a pool give the same five inputs, com
         "detection.matches": counts[Verdict.MATCH],
         "detection.duplicates": counts[Verdict.DUPLICATE],
         "detection.false_positives": counts[Verdict.FALSE_POSITIVE],
+        "detection.excluded": counts[Verdict.EXCLUDED],
         "detection.replayed_hours": replayed / _HOUR,
         "detection.normal_period_hours": normal / _HOUR,
+        "detection.excluded_hours": sum(
+            (outcome.excluded_time for outcome in exclusions), timedelta(0)
+        )
+        / _HOUR,
     }
+    for category, counts_of in exclusion_breakdown(exclusions).items():
+        metrics[f"detection.exclusions_{category}"] = counts_of["episodes"]
+        metrics[f"detection.exclusions_{category}_detected"] = counts_of["detected"]
     undefined: dict[str, str] = {}
     if outcomes:
         flags = [outcome.match is not None for outcome in outcomes]
@@ -642,6 +843,19 @@ def _verdict_record(verdict: DetectionVerdict) -> dict[str, Any]:
         "verdict": verdict.verdict.value,
         "incident": None if verdict.incident is None else _incident_record(verdict.incident),
         "within": [_incident_record(incident) for incident in verdict.within],
+        "exclusion": None if verdict.exclusion is None else verdict.exclusion.name,
+    }
+
+
+def _exclusion_record(outcome: ExclusionOutcome) -> dict[str, Any]:
+    exclusion = outcome.exclusion
+    return {
+        "name": exclusion.name,
+        "category": exclusion.category.value,
+        "window_start": _iso(exclusion.window_start),
+        "window_end": _iso(exclusion.window_end),
+        "excluded_s": outcome.excluded_time.total_seconds(),
+        "detections": outcome.detections,
     }
 
 

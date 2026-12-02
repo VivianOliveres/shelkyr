@@ -1,18 +1,20 @@
 """Step 6 of a replay, the score: the detections a replay run wrote, scored against the labels
-with `scoring.detection`, and logged to the run's own MLflow run (`rca-evaluation` rule 14;
-the replay run id is the MLflow run id). The rows read must be exactly the ones the services
+and the exclusions of the unlabelled failures (`scoring.exclusions`) with `scoring.detection`,
+and logged to the run's own MLflow run (`rca-evaluation` rule 14; the replay run id is the
+MLflow run id). The rows read must be exactly the ones the services
 under test reported committed (`detections` of their status, `replayer.wait`): another
 count means a second writer on the run or rows not yet committed, and the run fails before
 anything is scored. Also the check the replayer runs before anything is
-touched (`check_replay_window`): a scored window must not cut a detection window, and a
+touched (`check_replay_window`): a scored window must not cut a detection window, a
 scenario's window must hold the scenario's expected incident count, or the catalogue and the
-labels disagree (regenerate it with `just scenarios`).
+labels disagree (regenerate it with `just scenarios`), and the exclusion file must be valid.
 
-Logged: the scoring parameters (`scoring.*`), the UTC+8 days the window overlaps
-(`replayed_days`), the metrics (`detection.*`), one tag `undefined.<metric>` per metric
-without a value, with the reason, the tag `MISSING_LABEL_DAYS_TAG` when a day only the
-detection windows reach has no labels partition (its incidents would be read as none), and
-the matching as the artifact `MATCHING_ARTIFACT`.
+Logged: the scoring parameters (`scoring.*`, the exclusions' version included), the UTC+8
+days the window overlaps (`replayed_days`), the metrics (`detection.*`), one tag
+`undefined.<metric>` per metric without a value, with the reason, the tag
+`MISSING_LABEL_DAYS_TAG` when a day only the detection windows reach has no labels
+partition (its incidents would be read as none), and the matching as the artifact
+`MATCHING_ARTIFACT`.
 The role of a day (train, tuning, eval) is not logged: no assignment exists yet. It will be
 looked up here from the replayed days, or from the scenario's day.
 """
@@ -33,6 +35,7 @@ from scoring.detection import (
     score_detections,
     scoring_params,
 )
+from scoring.exclusions import exclusions_path, read_exclusions
 from scoring.labels import read_incidents, require_labelled_dataset_days
 from storage.s3_client import S3Client
 from utils.logging import get_logger
@@ -62,9 +65,10 @@ class DetectionCountError(RuntimeError):
 
 def check_replay_window(s3: S3Client, window: ReplayWindow, expected_incidents: int) -> None:
     """Read only, run before the reset of a scored run, on its scenario's window and expected
-    incident count. Raises as `read_scenario_incidents`; returns nothing, so no label value
-    reaches the replayer."""
+    incident count. Raises as `read_scenario_incidents`, and `ExclusionFileError` for an
+    invalid exclusion file; returns nothing, so no label value reaches the replayer."""
     read_scenario_incidents(s3, window, expected_incidents)
+    read_exclusions(exclusions_path())
 
 
 def read_scenario_incidents(
@@ -120,7 +124,7 @@ def score_replay_run(  # noqa: PLR0913 - the clients are bound once by the repla
             "writer on this run, or rows not committed "  # pragma: no mutate - error wording
             "when the run was reported done"  # pragma: no mutate - error wording
         )
-    score = score_detections(incidents, detections, window)
+    score = score_detections(incidents, detections, window, read_exclusions(exclusions_path()))
     # Checked before the reset too: here it catches labels rewritten during the replay.
     require_expected_incidents(
         int(score.metrics["detection.incidents"]), expected_incidents, window
@@ -129,7 +133,7 @@ def score_replay_run(  # noqa: PLR0913 - the clients are bound once by the repla
     metrics = score.metrics
     logger.info(
         "Replay run %s scored: %d/%d incident(s) detected, %d detection(s): %d match(es), "
-        "%d duplicate(s), %d false positive(s)",
+        "%d duplicate(s), %d false positive(s), %d excluded",
         replay_run_id,
         metrics["detection.incidents_detected"],
         metrics["detection.incidents"],
@@ -137,6 +141,7 @@ def score_replay_run(  # noqa: PLR0913 - the clients are bound once by the repla
         metrics["detection.matches"],
         metrics["detection.duplicates"],
         metrics["detection.false_positives"],
+        metrics["detection.excluded"],
     )
     return score
 
@@ -156,7 +161,7 @@ def log_score(score: DetectionScore, missing_label_days: list[date]) -> None:
     """To the active MLflow run: parameters, days, metrics, undefined metrics, the label days
     missing, the matching."""
     days = ",".join(str(day) for day in score.window.days())
-    mlflow.log_params({**scoring_params(), "replayed_days": days})
+    mlflow.log_params({**scoring_params(score.exclusions_version), "replayed_days": days})
     mlflow.log_metrics(score.metrics)
     if score.undefined:
         mlflow.set_tags({f"undefined.{name}": why for name, why in score.undefined.items()})

@@ -17,7 +17,14 @@ from replayer.run_registry import ExperimentConflictError
 from replayer.window import ReplayWindow
 from scoring import experiment_result
 from scoring.day_roles import EVAL_DAYS_FLAG, EvalDaysNotGrantedError
-from scoring.detection import CutWindowError, Detection, pool_scores, score_detections
+from scoring.detection import (
+    CutWindowError,
+    Detection,
+    exclusions_version,
+    pool_scores,
+    score_detections,
+)
+from scoring.exclusions import exclusions_path, read_exclusions
 from scoring.experiment_result import (
     BREAKDOWN_ARTIFACT,
     EXCLUDED_EXPERIMENTS,
@@ -40,6 +47,8 @@ from scoring.replay_run import ExpectedIncidentsError
 from scoring.scenarios import Scenario, ScenarioKind
 from storage.paths import RAW_BANK_TELEMETRY
 from storage.s3_client import MissingPartitionError, S3Client
+
+NO_EXCLUSIONS = ()  # no unlabelled failure is excluded in these tests
 
 # Two scenarios of unequal size on 2021-03-12 (UTC+8): a quiet one with one incident, a busy
 # one with three.
@@ -244,6 +253,7 @@ def test_compute_result_rescores_each_chosen_run_from_its_detection_rows(experim
         [o.incident for o in busy.outcomes],
         [Detection(*row) for row in db.detections["busy"]],
         BUSY.window,
+        read_exclusions(exclusions_path()),
     )
     assert busy == expected
     assert result.pooled == pool_scores([run.score for run in result.runs])
@@ -512,6 +522,8 @@ def test_log_result_logs_one_run_naming_the_experiment_scenarios_and_runs(experi
     assert mlflow.params["replay_run_ids"] == "busy,quiet"
     assert mlflow.params["replayed_days"] == "2021-03-12"
     assert mlflow.params["scoring.bootstrap_seed"] == 42
+    committed = exclusions_version(read_exclusions(exclusions_path()))
+    assert mlflow.params["scoring.exclusions_sha256"] == committed
     assert mlflow.params["dataset_version"] == "bronze/Bank"
     assert mlflow.metrics == result.pooled.metrics
     assert mlflow.metrics["detection.rate"] == 0.5
@@ -523,7 +535,12 @@ def test_log_result_logs_the_breakdown_the_runs_and_the_table(experiment, s3, ml
     log_result(result)
 
     breakdown = mlflow.artifacts.get(BREAKDOWN_ARTIFACT, {})
-    assert set(breakdown) == {"reason", "component"}
+    assert set(breakdown) == {"reason", "component", "exclusion_category"}
+    # BUSY reaches the committed 2021-03-12-1137 (loose); no detection lies in it.
+    assert breakdown["exclusion_category"] == {
+        "strict": {"episodes": 0, "detected": 0, "detections": 0},
+        "loose": {"episodes": 1, "detected": 0, "detections": 0},
+    }
     assert breakdown["reason"]["high CPU usage"] == {"incidents": 2, "detected": 2, "missed": 0}
     assert breakdown["component"]["Redis01"] == {"incidents": 1, "detected": 0, "missed": 1}
     runs = mlflow.artifacts[RUNS_ARTIFACT]["runs"]
@@ -539,6 +556,7 @@ def test_log_result_logs_the_breakdown_the_runs_and_the_table(experiment, s3, ml
         "detections": 3,
         "duplicates": 0,
         "false_positives": 2,
+        "excluded": 0,
     }
     assert [d["verdict"] for d in runs[1]["matching"]["detections"]] == [
         "match",
@@ -605,7 +623,7 @@ def test_render_table_shows_each_metric_with_its_counts_and_interval(experiment,
     )
     assert "network latency                  1         0         1" in table
     assert (
-        f"2021-03-12-02    {'busy':<33}      0.37 {3:>9} {1:>9} {3:>10} {2:>10}  "
+        f"2021-03-12-02    {'busy':<33}      0.37 {3:>9} {1:>9} {3:>10} {2:>10} {0:>8}  "
         "service-anomaly-detector=0.1.0+95db749353dc"
     ) in table
 
@@ -682,7 +700,13 @@ def test_render_table_prints_the_whole_result_as_a_reader_sees_it(experiment, s3
         "delay p90 (s)                114.0  over 2 detected incident(s)",  # 60 s and 120 s
         "detections                       4  2 match(es), 0 duplicate(s), 2 false positive(s)",
         f"false positives / hour       {fph:.3f}  2 over {normal:.2f} h of normal period, "
-        f"{m['detection.replayed_hours']:.2f} h replayed",
+        f"{m['detection.replayed_hours']:.2f} h replayed, 0.35 h excluded",
+        "excluded detections              0  inside an unlabelled failure, outside every "
+        "detection window: neither match nor false positive",
+        "unlabelled strict              0/0  episodes with an excluded detection, out of those "
+        "the scenarios reach",
+        "unlabelled loose               0/1  episodes with an excluded detection, out of those "
+        "the scenarios reach",
         "",
         "reason                   incidents  detected    missed",
         "high CPU usage                   2         2         0",
@@ -695,12 +719,16 @@ def test_render_table_prints_the_whole_result_as_a_reader_sees_it(experiment, s3
         "Redis01                          1         0         1",
         "Tomcat01                         1         1         0",
         "",
+        "unlabelled failure        episodes  detected  excluded",
+        "strict                           0         0         0",
+        "loose                            1         0         0",
+        "",
         "scenario         replay run id                     NAB score "
-        "incidents  detected detections false pos.  service versions",
-        f"2021-03-12-01    {'quiet':<33}     98.96         1         1          1          0  "
-        "service-anomaly-detector=0.1.0+95db749353dc",
-        f"2021-03-12-02    {'busy':<33}      0.37         3         1          3          2  "
-        "service-anomaly-detector=0.1.0+95db749353dc",
+        "incidents  detected detections false pos. excluded  service versions",
+        f"2021-03-12-01    {'quiet':<33}     98.96         1         1          1          0"
+        "        0  service-anomaly-detector=0.1.0+95db749353dc",
+        f"2021-03-12-02    {'busy':<33}      0.37         3         1          3          2"
+        "        0  service-anomaly-detector=0.1.0+95db749353dc",
     ]
 
 

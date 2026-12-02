@@ -12,7 +12,8 @@ The random detector: over each day scenario of the catalogue, every tick of the 
 window (an instant that is a whole multiple of the step since the UTC epoch) fires
 independently with probability `RANDOM_PROBABILITY`, one detection at that tick. Each scenario
 is scored as one run by `scoring.detection` (its matching and `nab_parts`), and the runs are
-pooled.
+pooled. A tick inside an exclusion (`scoring.exclusions`), outside every detection window, is
+excluded as any detection is: neither a match nor a false positive, so it costs nothing.
 
 The raw score is linear in `w`, so the expected pooled score is 0 at
 `w = E[credit + NAB_A_FN * detected] / E[unweighted false positive cost]`
@@ -26,9 +27,10 @@ The raw score is linear in `w`, so the expected pooled score is 0 at
   positive matches no incident, so leaving it out changes no match. Its standard error is
   reported with `w`'s.
 
-Read only: it reads the catalogue and the labels of the day scenarios (scoring code, which may
-read every day's labels), writes nothing and replays nothing. It prints one line per step:
-`RANDOM_STEP` (NAB's one draw per data point, here per minute), then `STEPS_SHOWN`.
+Read only: it reads the catalogue, the exclusions and the labels of the day scenarios
+(scoring code, which may read every day's labels), writes nothing and replays nothing. It
+prints one line per step: `RANDOM_STEP` (NAB's one draw per data point, here per minute),
+then `STEPS_SHOWN`.
 
 Exit codes: 0, the report is printed; 1, a refusal this command raises on purpose
 (`EXPECTED_ERRORS`), logged without a traceback. Any other exception is a bug.
@@ -55,6 +57,7 @@ from scoring.detection import (
     NAB_A_FP,
     CutWindowError,
     Detection,
+    Exclusion,
     Incident,
     NabParts,
     Verdict,
@@ -64,6 +67,7 @@ from scoring.detection import (
     nab_parts,
     pool_nab_parts,
 )
+from scoring.exclusions import ExclusionFileError, exclusions_path, read_exclusions
 from scoring.replay_run import ExpectedIncidentsError, read_scenario_incidents
 from scoring.scenarios import Scenario
 from storage.s3_client import MissingPartitionError, S3Client
@@ -88,18 +92,23 @@ EXPECTED_ERRORS: tuple[type[Exception], ...] = (
     MissingPartitionError,  # a labels day is absent
     CutWindowError,  # the labels changed since: a scenario now cuts a detection window
     ExpectedIncidentsError,  # the labels changed since: another count than the scenario's
+    ExclusionFileError,  # the exclusion file is invalid
 )
 _RANDOM_STAGE = "random"
+# The ticks a draw covers: an excluded tick earns nothing, like a false positive.
+_IN_A_WINDOW = (Verdict.MATCH, Verdict.DUPLICATE)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 @dataclass(frozen=True)
 class CalibrationRun:
-    """A day scenario as the calibration scores it: its window and its incidents."""
+    """A day scenario as the calibration scores it: its window, its incidents and the
+    exclusions (the whole list, as a run is scored)."""
 
     name: str
     window: ReplayWindow
     incidents: tuple[Incident, ...]
+    exclusions: tuple[Exclusion, ...]
 
 
 @dataclass(frozen=True)
@@ -173,11 +182,13 @@ def read_runs(s3: S3Client, scenarios: dict[str, Scenario]) -> list[CalibrationR
     """The day scenarios of the catalogue `scenarios`, with their incidents read from the
     labels and checked as before a replay."""
     days = select_scenarios([DAY_SCENARIOS], scenarios)
+    exclusions = read_exclusions(exclusions_path())
     return [
         CalibrationRun(
             scenario.name,
             scenario.window,
             tuple(read_scenario_incidents(s3, scenario.window, scenario.expected_incidents)),
+            exclusions,
         )
         for scenario in days
     ]
@@ -239,9 +250,9 @@ def _score_every_tick(run: CalibrationRun, step: timedelta) -> _Ticks:
         Detection(sequence, moment, _RANDOM_STAGE, None)
         for sequence, moment in enumerate(ticks(run.window, step))
     ]
-    verdicts = match_detections(run.incidents, detections)
+    verdicts = match_detections(run.incidents, detections, run.exclusions)
     false = [verdict for verdict in verdicts if verdict.verdict is Verdict.FALSE_POSITIVE]
-    inside = tuple(v.detection for v in verdicts if v.verdict is not Verdict.FALSE_POSITIVE)
+    inside = tuple(v.detection for v in verdicts if v.verdict in _IN_A_WINDOW)
     return _Ticks(run, len(false), nab_parts(run.incidents, false).false_positive_cost, inside)
 
 
@@ -253,7 +264,8 @@ def _draw(every: Sequence[_Ticks], probability: float, rng: np.random.Generator)
         fired = rng.random(len(run_ticks.inside)) < probability
         detections = [d for d, fires in zip(run_ticks.inside, fired, strict=True) if fires]
         incidents = run_ticks.run.incidents
-        parts.append(nab_parts(incidents, match_detections(incidents, detections)))
+        verdicts = match_detections(incidents, detections, run_ticks.run.exclusions)
+        parts.append(nab_parts(incidents, verdicts))
     return pool_nab_parts(parts)
 
 
