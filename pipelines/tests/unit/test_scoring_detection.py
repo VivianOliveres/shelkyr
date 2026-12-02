@@ -5,6 +5,7 @@ the closed lists of the dataset.
 Production t0 is always on the minute (`docs/bank-dataset.md`); an incident whose t0 is off
 the minute here (seconds, `- MS`) is a boundary test."""
 
+import math
 from datetime import timedelta
 
 import numpy as np
@@ -17,10 +18,14 @@ from scoring.detection import (
     BOOTSTRAP_CONFIDENCE,
     BOOTSTRAP_RESAMPLES,
     BOOTSTRAP_SEED,
+    NAB_A_FN,
+    NAB_A_FP,
+    NAB_A_TP,
     CutWindowError,
     Detection,
     DetectionOutsideReplayError,
     Incident,
+    NabParts,
     OverlappingWindowsError,
     Verdict,
     _normal_period,
@@ -115,6 +120,18 @@ def test_score_detections_reports_every_metric_with_its_count():
         "detection.delay_median_s": 60.0,
         "detection.delay_p90_s": 60.0,
         "detection.false_positives_per_hour": pytest.approx(60 / 152),
+        # NAB, by hand: A matched at 10:13, y = -14/16, credit tanh(2.1875) / tanh(2.5); the
+        # duplicate earns 0; the false positive at 12:40 is 121 minutes after B's window
+        # (y > 3), cost 1; B missed. S = credit - 0.18 - 1 over N = 2.
+        "detection.nab_credit": pytest.approx(0.9883666799890221),
+        "detection.nab_false_positive_cost_unweighted": 1.0,
+        "detection.nab_missed_cost": 1.0,
+        "detection.nab_raw": pytest.approx(-0.19163332001097788),
+        "detection.nab_score": pytest.approx(45.209166999725554),
+        # Two incidents resampled, the false positive cost fixed: from both missed,
+        # 100 * (-2 - 0.18 + 2) / 4, to both found as A was, 100 * (2 credit - 0.18 + 2) / 4.
+        "detection.nab_score_incident_ci_low": pytest.approx(-4.5),
+        "detection.nab_score_incident_ci_high": pytest.approx(94.91833399945111),
     }
 
 
@@ -228,8 +245,13 @@ def test_zero_incidents_leave_the_rate_undefined_and_count_every_detection_false
         "detection.rate_ci_high": no_incident,
         "detection.delay_median_s": "no incident is detected",
         "detection.delay_p90_s": "no incident is detected",
+        "detection.nab_score": no_incident,
+        "detection.nab_score_incident_ci_low": no_incident,
+        "detection.nab_score_incident_ci_high": no_incident,
     }
     assert set(score.undefined).isdisjoint(score.metrics)
+    # The parts stay defined: two false positives with no window before them.
+    assert score.metrics["detection.nab_false_positive_cost_unweighted"] == 2.0
 
 
 def test_a_window_holding_one_detection_window_by_a_millisecond_has_a_normal_period():
@@ -381,6 +403,8 @@ def test_scoring_params_name_the_detection_window_in_seconds():
     assert params["scoring.bootstrap_resamples"] == BOOTSTRAP_RESAMPLES
     assert params["scoring.bootstrap_confidence"] == BOOTSTRAP_CONFIDENCE
     assert params["scoring.delay_quantile_method"] == "linear"
+    assert (params["scoring.nab_a_tp"], params["scoring.nab_a_fn"]) == (NAB_A_TP, NAB_A_FN)
+    assert params.get("scoring.nab_a_fp") == NAB_A_FP
 
 
 def test_matching_record_lists_each_detection_with_its_verdict_and_each_incident_outcome():
@@ -461,6 +485,19 @@ def unbalanced() -> tuple:
     return quiet, busy
 
 
+def test_pool_nab_score_sums_the_runs_parts_each_false_positive_placed_in_its_own_run():
+    # The second run opens with a false positive 24 minutes after A's window, which is in
+    # the first run: in its own run no window came before it, so it costs the whole weight
+    # (1), not s(24/16) as a flat pool of the incidents would make it.
+    first = score_detections([A], [detection(0, 10, 11)], ReplayWindow(at(12, 10), at(12, 10, 50)))
+    second = score_detections([], [detection(0, 10, 51)], ReplayWindow(at(12, 10, 50), at(12, 11)))
+
+    pooled = pool_scores([first, second])
+
+    assert pooled.nab == NabParts(1, 1.0, 1.0, 0)
+    assert pooled.metrics["detection.nab_score"] == pytest.approx(100 * (2 - NAB_A_FP) / 2)
+
+
 def test_pool_of_one_run_has_the_run_metrics():
     quiet, _ = unbalanced()
 
@@ -530,6 +567,36 @@ def twenty_incidents(day: int, found: int):
         for i, incident in enumerate(incidents[:found])
     ]
     return score_detections(incidents, detections, ReplayWindow(at(day, 0), at(day, 12)))
+
+
+def test_nab_interval_resamples_each_incident_points_holding_the_false_positive_cost():
+    # Twenty incidents 20 minutes apart; the i-th of the first 17 found i minutes after its
+    # window's start, y = (i - 16) / 16, credit tanh(5 (16 - i) / 32) / tanh(2.5); the last
+    # three missed (-1 each); one false positive before every window (cost 1). Each
+    # resample: 100 * (sum of its points - 0.18 * 1 + 20) / 40.
+    incidents = [
+        Incident(at(12, 10) + i * timedelta(minutes=20), "Tomcat01", "high CPU usage")
+        for i in range(20)
+    ]
+    found = [
+        Detection(i, incidents[i].window_start + timedelta(minutes=i), "skeleton", None)
+        for i in range(17)
+    ]
+    points = [math.tanh(5 * (16 - i) / 32) / math.tanh(2.5) for i in range(17)] + [-1.0] * 3
+    window = ReplayWindow(at(12, 9), at(12, 17))
+
+    metrics = score_detections(incidents, [detection(17, 9, 30), *found], window).metrics
+
+    low, high = bootstrap_ci(
+        lambda _labels, sample: 100 * (float(np.sum(sample)) - NAB_A_FP + 20) / 40,
+        np.ones(20),
+        np.array(points),
+        n_resamples=BOOTSTRAP_RESAMPLES,
+        seed=BOOTSTRAP_SEED,
+        confidence=BOOTSTRAP_CONFIDENCE,
+    )
+    assert metrics["detection.nab_score_incident_ci_low"] == pytest.approx(low)
+    assert metrics["detection.nab_score_incident_ci_high"] == pytest.approx(high)
 
 
 def test_pool_interval_is_resampled_over_the_pooled_incidents():

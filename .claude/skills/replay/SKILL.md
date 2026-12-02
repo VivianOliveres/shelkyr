@@ -63,7 +63,8 @@ number is produced. The replayer defines two ids and sends both to the services:
 A result is compared across experiments and aggregated over the replay runs of one: the
 latest `done` run on each scenario of a list, pooled (`just aggregate`; the rule is in
 `rca-evaluation`, rule 12). A run is recognised as a scenario's by its exact window, since
-`replay_run` stores the window and not the scenario's name.
+`replay_run` stores the window and not the scenario's name. Runs made by different builds of
+a service (`service_versions`) are refused unless `--allow-mixed-builds` is given.
 
 - An experiment is a configuration file in git, `experiments/<name>.toml`; its name is the
   file name, and its id a prefix of the SHA-256 of its canonical JSON (the parsed file plus

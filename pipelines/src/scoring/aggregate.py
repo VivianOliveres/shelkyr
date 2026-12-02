@@ -12,7 +12,8 @@ of the list, never averaged over runs. The result is one MLflow run (experiment
 `experiment-result`) and the same table, printed.
 
 An experiment kept out of report tables (one exploiting a known leak on purpose) is refused
-unless `--allow-excluded` is given; its result then says so.
+unless `--allow-excluded` is given; runs made by different builds of a service under test are
+refused unless `--allow-mixed-builds` is given. Either result then says so.
 
 Exit codes: 0, the result is logged; 2, the arguments are refused (usage: an experiment file
 or a scenario list that cannot be read, scenarios that overlap); 1, a refusal this command
@@ -42,6 +43,7 @@ from scoring.detection import (
 from scoring.experiment_result import (
     ExcludedExperimentError,
     MissingRunsError,
+    MixedBuildsError,
     ResultRequest,
     compute_result,
     excluded_reason,
@@ -61,6 +63,7 @@ EXPECTED_ERRORS: tuple[type[Exception], ...] = (
     ExcludedExperimentError,  # kept out of report tables, and not asked for
     ExperimentConflictError,  # the experiment id is stored with another configuration
     MissingRunsError,  # a scenario of the list has no done run
+    MixedBuildsError,  # the runs were made by different builds, and not asked for
     MissingPartitionError,  # a labels day is absent
     CutWindowError,  # the labels changed since: a scenario now cuts a detection window
     ExpectedIncidentsError,  # the labels changed since: another count than the scenario's
@@ -88,6 +91,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Aggregate an experiment kept out of report tables",  # pragma: no mutate - help
     )
+    parser.add_argument(
+        "--allow-mixed-builds",
+        action="store_true",
+        help="Pool runs made by different builds of a service",  # pragma: no mutate - help
+    )
     return parser
 
 
@@ -100,7 +108,7 @@ def parse_request(argv: list[str] | None = None) -> ResultRequest:
         require_disjoint_windows([(scenario.name, scenario.window) for scenario in scenarios])
     except ValueError as error:  # ExperimentFileError, CatalogueError, OverlappingWindowsError
         parser.error(str(error))
-    return ResultRequest(experiment, tuple(scenarios), args.allow_excluded)
+    return ResultRequest(experiment, tuple(scenarios), args.allow_excluded, args.allow_mixed_builds)
 
 
 @contextmanager

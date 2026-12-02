@@ -55,6 +55,12 @@ make it negative. With no incident (`N = 0`) it is undefined. Over several runs 
 and the incidents are summed first and the score computed once; it is never a mean of
 scores.
 
+The score is printed with a 95% interval **over the incidents only**: the incidents are
+resampled with their points, and the cost of the false positives is held fixed. It says how
+much the score depends on which incidents were found and how early; it says nothing of the
+uncertainty on the false positives. A detector that finds every incident has a narrow
+interval for that reason alone.
+
 Two rules that are NAB's and that the owner accepted on 2026-12-02:
 
 - **A duplicate costs nothing.** NAB credits one detection per window and ignores the

@@ -146,6 +146,7 @@ class DetectionScore:
     outcomes: tuple[IncidentOutcome, ...]  # the incidents of the window, earliest first
     metrics: dict[str, float]  # numbers only: goes to `mlflow.log_metrics` as it is
     undefined: dict[str, str]  # metric name -> why it has no value
+    nab: "NabParts"  # NAB's raw parts, the run's own: pooled by summing them
 
 
 def score_detections(
@@ -165,8 +166,10 @@ def score_detections(
         IncidentOutcome(incident, matched.get(position)) for position, incident in enumerate(inside)
     )
     replayed = window.end - window.start
-    metrics, undefined = _metrics(verdicts, outcomes, replayed, _normal_period(inside, window))
-    return DetectionScore(window, verdicts, outcomes, metrics, undefined)
+    nab = nab_parts(inside, verdicts)
+    normal = _normal_period(inside, window)
+    metrics, undefined = _metrics(verdicts, outcomes, nab, replayed, normal)
+    return DetectionScore(window, verdicts, outcomes, metrics, undefined, nab)
 
 
 @dataclass(frozen=True)
@@ -179,15 +182,17 @@ class PooledScore:
     outcomes: tuple[IncidentOutcome, ...]  # every run's incidents, earliest first
     metrics: dict[str, float]
     undefined: dict[str, str]
+    nab: "NabParts"  # the runs' parts, summed
 
 
 def pool_scores(scores: Sequence[DetectionScore]) -> PooledScore:
     """Pool the incidents, the detections and the normal periods of several runs, then
     compute each metric ONCE on the pool, by the function that computes one run's: a rate
     over every incident, the interval resampled over every incident, the delay quantiles over
-    every detected incident, the false positives over the summed hours of normal period.
-    Never a mean of per-run metrics. Raises `OverlappingWindowsError` for runs whose windows
-    share an instant: their common incidents would count twice."""
+    every detected incident, the false positives over the summed hours of normal period, NAB's
+    score over the runs' parts summed (each run's false positives placed after its own
+    windows). Never a mean of per-run metrics. Raises `OverlappingWindowsError` for runs
+    whose windows share an instant: their common incidents would count twice."""
     if not scores:
         raise ValueError("No replay run to pool. Expected at least one score")
     ordered = sorted(scores, key=lambda score: score.window.start)
@@ -199,8 +204,9 @@ def pool_scores(scores: Sequence[DetectionScore]) -> PooledScore:
         (_normal_period([o.incident for o in score.outcomes], score.window) for score in ordered),
         timedelta(0),
     )
-    metrics, undefined = _metrics(verdicts, outcomes, replayed, normal)
-    return PooledScore(tuple(ordered), verdicts, outcomes, metrics, undefined)
+    nab = pool_nab_parts([score.nab for score in ordered])
+    metrics, undefined = _metrics(verdicts, outcomes, nab, replayed, normal)
+    return PooledScore(tuple(ordered), verdicts, outcomes, metrics, undefined, nab)
 
 
 def require_disjoint_windows(named: Sequence[tuple[str, ReplayWindow]]) -> None:
@@ -295,12 +301,11 @@ def nab_parts(incidents: Sequence[Incident], verdicts: Sequence[DetectionVerdict
     ordered = sorted(incidents)
     credit = cost = 0.0
     matches = 0
-    start_value = nab_sigmoid(-1.0)
     for verdict in verdicts:
         moment = verdict.detection.detected_at
         if verdict.incident is not None:  # only a match carries its incident
             matches += 1
-            credit += NAB_A_TP * nab_sigmoid(_nab_position(moment, verdict.incident)) / start_value
+            credit += _nab_credit(moment, verdict.incident)
         elif verdict.verdict is Verdict.FALSE_POSITIVE:
             cost -= _false_positive_sigmoid(moment, ordered)
     return NabParts(len(ordered), credit, cost, len(ordered) - matches)
@@ -333,10 +338,45 @@ def nab_metrics(parts: NabParts) -> tuple[dict[str, float], dict[str, str]]:
     }
     if not parts.incidents:
         return metrics, {"detection.nab_score": _NO_INCIDENT}
-    null = -NAB_A_FN * parts.incidents
-    perfect = NAB_A_TP * parts.incidents
-    metrics["detection.nab_score"] = _NAB_SCALE * (parts.raw(NAB_A_FP) - null) / (perfect - null)
+    metrics["detection.nab_score"] = _nab_normalised(parts.raw(NAB_A_FP), parts.incidents)
     return metrics, {}
+
+
+def _nab_normalised(raw: float, incidents: int) -> float:
+    """`100 * (S - S_null) / (S_perfect - S_null)` for N = `incidents` > 0."""
+    null = -NAB_A_FN * incidents
+    perfect = NAB_A_TP * incidents
+    return _NAB_SCALE * (raw - null) / (perfect - null)
+
+
+def _nab_interval(parts: NabParts, outcomes: Sequence[IncidentOutcome]) -> tuple[float, float]:
+    """The interval of NAB's score over the incidents only: a percentile bootstrap that
+    resamples the incidents, each with its points (its credit, or -NAB_A_FN when missed),
+    with the seed, resamples and confidence of the rate's interval, and holds the false
+    positive cost and N fixed. It says how much the score depends on which incidents happened
+    to be found, and how early; it assumes the false positive cost is known exactly, so it
+    is NOT an interval over the false positives, which it leaves out (NAB defines none).
+    `outcomes`: the incidents whose parts are `parts`, at least one."""
+    fixed = -NAB_A_FP * parts.false_positive_cost
+
+    def score(_labels: Any, points: Any) -> float:
+        return _nab_normalised(float(np.sum(points)) + fixed, len(points))
+
+    return bootstrap_ci(
+        score,
+        np.ones(len(outcomes)),
+        np.asarray([_nab_points(outcome) for outcome in outcomes]),
+        n_resamples=BOOTSTRAP_RESAMPLES,
+        seed=BOOTSTRAP_SEED,
+        confidence=BOOTSTRAP_CONFIDENCE,
+    )
+
+
+def _nab_points(outcome: IncidentOutcome) -> float:
+    """An incident's share of S: its matched detection's credit, or -NAB_A_FN."""
+    if outcome.match is None:
+        return -NAB_A_FN
+    return _nab_credit(outcome.match.detected_at, outcome.incident)
 
 
 def nab_neutral_fp_weight(parts: NabParts) -> float:
@@ -348,6 +388,11 @@ def nab_neutral_fp_weight(parts: NabParts) -> float:
             "score 0. Expected parts with false positives"  # pragma: no mutate - error wording
         )
     return (parts.credit + NAB_A_FN * parts.detected) / parts.false_positive_cost
+
+
+def _nab_credit(moment: datetime, incident: Incident) -> float:
+    """What a detection at `moment` matched to `incident` earns: `NAB_A_TP * s(y) / s(-1)`."""
+    return NAB_A_TP * nab_sigmoid(_nab_position(moment, incident)) / nab_sigmoid(-1.0)
 
 
 def _nab_position(moment: datetime, incident: Incident) -> float:
@@ -452,6 +497,9 @@ def scoring_params() -> dict[str, Any]:
         "scoring.bootstrap_resamples": BOOTSTRAP_RESAMPLES,
         "scoring.bootstrap_confidence": BOOTSTRAP_CONFIDENCE,
         "scoring.delay_quantile_method": DELAY_QUANTILE_METHOD,
+        "scoring.nab_a_tp": NAB_A_TP,
+        "scoring.nab_a_fn": NAB_A_FN,
+        "scoring.nab_a_fp": NAB_A_FP,
     }
 
 
@@ -476,14 +524,15 @@ def _require_inside(detections: Sequence[Detection], window: ReplayWindow) -> No
         )
 
 
-def _metrics(
+def _metrics(  # noqa: PLR0913 - a run and a pool give the same five inputs, computed apart
     verdicts: tuple[DetectionVerdict, ...],
     outcomes: tuple[IncidentOutcome, ...],
+    nab: NabParts,
     replayed: timedelta,
     normal: timedelta,
 ) -> tuple[dict[str, float], dict[str, str]]:
-    """Every metric, from verdicts, outcomes and durations: one run's, or a pool's
-    (`pool_scores`). `normal`: the normal period of the replayed time."""
+    """Every metric, from verdicts, outcomes, NAB's parts and durations: one run's, or a
+    pool's (`pool_scores`). `normal`: the normal period of the replayed time."""
     detected = [outcome for outcome in outcomes if outcome.match is not None]
     counts = Counter(verdict.verdict for verdict in verdicts)
     metrics: dict[str, float] = {
@@ -515,7 +564,21 @@ def _metrics(
     metrics["detection.false_positives_per_hour"] = counts[Verdict.FALSE_POSITIVE] / (
         normal / _HOUR
     )
+    metrics |= _nab(nab, outcomes, undefined)
     return metrics, undefined
+
+
+def _nab(
+    nab: NabParts, outcomes: tuple[IncidentOutcome, ...], undefined: dict[str, str]
+) -> dict[str, float]:
+    """NAB's score, its parts and its interval over the incidents (`_nab_interval`)."""
+    metrics, nab_undefined = nab_metrics(nab)
+    undefined |= nab_undefined
+    names = ("detection.nab_score_incident_ci_low", "detection.nab_score_incident_ci_high")
+    if not outcomes:
+        undefined |= dict.fromkeys(names, _NO_INCIDENT)
+        return metrics
+    return metrics | dict(zip(names, _nab_interval(nab, outcomes), strict=True))
 
 
 def _delays(detected: list[IncidentOutcome], undefined: dict[str, str]) -> dict[str, float]:

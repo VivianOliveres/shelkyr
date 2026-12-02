@@ -65,7 +65,15 @@ from replayer.wait import (
 from replayer.window import ReplayWindow
 from scoring import replay_run as scoring_replay_run
 from scoring.catalogue import catalogue_path, read_catalogue
-from scoring.detection import WINDOW_AFTER_T0, WINDOW_BEFORE_T0, CutWindowError, Detection
+from scoring.detection import (
+    NAB_A_FP,
+    WINDOW_AFTER_T0,
+    WINDOW_BEFORE_T0,
+    CutWindowError,
+    Detection,
+    Incident,
+    score_detections,
+)
 from scoring.experiment_result import (
     BREAKDOWN_ARTIFACT,
     RESULT_MLFLOW_EXPERIMENT,
@@ -567,7 +575,11 @@ def test_fixed_rate_replay_logs_the_detection_metrics_to_its_mlflow_run(config, 
     (matched,) = [row for row, v in zip(rows, verdicts, strict=True) if v == MATCH]
     delay_s = (matched.detected_at - fixed_rate.t0).total_seconds()
 
-    metrics = {k: v for k, v in logged.metrics.items() if k.startswith("detection.")}
+    metrics = {
+        k: v
+        for k, v in logged.metrics.items()
+        if k.startswith("detection.") and not k.startswith("detection.nab_")
+    }
     replayed = fixed_rate.scenario.end - fixed_rate.scenario.start
     normal = replayed - (WINDOW_BEFORE_T0 + WINDOW_AFTER_T0)
     assert metrics == {
@@ -589,6 +601,16 @@ def test_fixed_rate_replay_logs_the_detection_metrics_to_its_mlflow_run(config, 
             verdicts.count(FALSE_POSITIVE) / (normal / HOUR)
         ),
     }
+    # NAB's score: its formula is held by hand in the unit tests; here, that the run logs
+    # the module's score of its own stored rows, with the weights that produced it.
+    nab = {k: v for k, v in logged.metrics.items() if k.startswith("detection.nab_")}
+    incident = Incident(fixed_rate.t0, "the incident", "its reason")  # NAB reads neither
+    detections = [Detection(r.sequence, r.detected_at, r.stage, r.component) for r in rows]
+    rescored = score_detections([incident], detections, fixed_rate.scenario.window).metrics
+    expected = {k: v for k, v in rescored.items() if k.startswith("detection.nab_")}
+    assert len(expected) == 7
+    assert nab == pytest.approx(expected)
+    assert logged.params["scoring.nab_a_fp"] == str(NAB_A_FP)
     assert logged.params["scoring.window_before_t0_s"] == str(WINDOW_BEFORE_T0.total_seconds())
     assert logged.params["scoring.window_after_t0_s"] == str(WINDOW_AFTER_T0.total_seconds())
     assert logged.params["replayed_days"] == str(fixed_rate.scenario.day)

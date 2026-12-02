@@ -18,17 +18,27 @@ re-scored from its stored `detection` rows and pooled into one score
 - **Pooled.** `scoring.detection.pool_scores`: every metric computed once on the pooled
   incidents, detections and normal periods, never a mean of per-run metrics. Scenarios of
   one list must not overlap (a day scenario holds the incident scenarios of its day).
+- **One build.** The runs pooled must have been made by the same build of every service under
+  test (`replay_run.service_versions`): a result over two builds measures neither. A list
+  whose runs differ is refused (`MixedBuildsError`, naming each build and its scenarios)
+  unless the caller asks for it; the result then says so, in its tags and on the first line
+  of its table. Checked before any row or label is read.
 - **Kept out of report tables.** An experiment of `EXCLUDED_EXPERIMENTS` is refused unless
   the caller asks for it (`ExcludedExperimentError`); its result then says so, in its tags
   and on the first line of its table.
+
+The table opens with NAB's score (`.claude/decisions/evaluation.md`, 2026-12-02;
+`docs/scoring.md`): its value, its raw parts and its interval over the incidents only.
 
 Logged: one MLflow run per result, in the MLflow experiment `RESULT_MLFLOW_EXPERIMENT`, with
 the experiment's id and name, the scenarios and the replay runs pooled, the scoring
 parameters, the code provenance, the pooled metrics (`detection.*`, the same names as a
 run's), one tag `undefined.<metric>` per metric without a value, the breakdown per reason and
-per component, the runs with their own counts and matching, and the printed table.
+per component, the runs with their own counts, build versions and matching, and the printed
+table.
 """
 
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -43,6 +53,8 @@ from replayer.run_registry import RunStatus, check_experiment
 from replayer.window import ReplayWindow
 from scoring.detection import (
     BOOTSTRAP_CONFIDENCE,
+    NAB_A_FN,
+    NAB_A_FP,
     DetectionScore,
     PooledScore,
     matching_record,
@@ -77,8 +89,8 @@ RUNS_ARTIFACT = "result/runs.json"
 TABLE_ARTIFACT = "result/table.txt"
 # Every run of one experiment (the index on experiment_id serves it); selected in Python.
 _SELECT_RUNS = """
-    SELECT replay_run_id, window_start, window_end, status, started_at FROM replay_run
-    WHERE experiment_id = %s
+    SELECT replay_run_id, window_start, window_end, status, started_at, service_versions
+    FROM replay_run WHERE experiment_id = %s
 """
 
 
@@ -90,6 +102,10 @@ class ExcludedExperimentError(RuntimeError):
     """An experiment kept out of report tables, aggregated without asking for it."""
 
 
+class MixedBuildsError(RuntimeError):
+    """The runs to pool were made by different builds of a service under test."""
+
+
 @dataclass(frozen=True)
 class StoredRun:
     """A `replay_run` row, as the selection reads it."""
@@ -98,6 +114,7 @@ class StoredRun:
     window: ReplayWindow
     status: str
     started_at: datetime
+    service_versions: dict[str, str]  # {"<service>": "<build version>"}, as the run stored it
 
 
 @dataclass(frozen=True)
@@ -105,6 +122,7 @@ class ResultRequest:
     experiment: Experiment
     scenarios: tuple[Scenario, ...]  # in the order given
     allow_excluded: bool = False
+    allow_mixed_builds: bool = False
 
 
 @dataclass(frozen=True)
@@ -112,6 +130,7 @@ class ScenarioRun:
     scenario: Scenario
     replay_run_id: str
     score: DetectionScore  # re-scored from the run's stored rows
+    service_versions: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -121,6 +140,7 @@ class ExperimentResult:
     runs: tuple[ScenarioRun, ...]  # in the order of the request
     pooled: PooledScore
     missing_label_days: tuple[date, ...]  # margin days without labels, read as no incident
+    mixed_builds: bool  # the runs were made by several builds, pooled on request
 
 
 def excluded_reason(experiment: Experiment, allow_excluded: bool) -> str | None:
@@ -140,8 +160,8 @@ def read_runs(db: Any, experiment_id: str) -> list[StoredRun]:
     """Every `replay_run` row of the experiment. `db`: a psycopg connection."""
     rows = db.execute(_SELECT_RUNS, (experiment_id,)).fetchall()
     return [
-        StoredRun(run_id, ReplayWindow(start, end), status, started_at)
-        for run_id, start, end, status, started_at in rows
+        StoredRun(run_id, ReplayWindow(start, end), status, started_at, versions)
+        for run_id, start, end, status, started_at, versions in rows
     ]
 
 
@@ -172,6 +192,35 @@ def select_runs(
     return chosen
 
 
+def require_one_build(
+    experiment: Experiment, runs: Sequence[tuple[Scenario, StoredRun]], allow_mixed: bool
+) -> bool:
+    """Whether the runs were made by several builds. Raises `MixedBuildsError`, naming each
+    build with its scenarios, when they were and `allow_mixed` is false."""
+    scenarios_by_build: dict[str, list[str]] = defaultdict(list)
+    for scenario, run in runs:
+        scenarios_by_build[versions_text(run.service_versions)].append(scenario.name)
+    mixed = len(scenarios_by_build) > 1
+    if mixed and not allow_mixed:
+        builds = "; ".join(
+            f"{build} on {', '.join(names)}" for build, names in sorted(scenarios_by_build.items())
+        )
+        raise MixedBuildsError(
+            f"Experiment {experiment.name} ({experiment.experiment_id}): its runs were made by "
+            f"{len(scenarios_by_build)} builds: {builds}. Expected one build for every run "
+            "pooled: replay the scenarios with one build, "  # pragma: no mutate - error wording
+            "or --allow-mixed-builds to pool them anyway, marked as such"  # pragma: no mutate
+        )
+    return mixed
+
+
+def versions_text(versions: dict[str, str]) -> str:
+    """`service=version` pairs by service, or `no service version` for an empty mapping."""
+    return ",".join(f"{name}={versions[name]}" for name in sorted(versions)) or (
+        "no service version"
+    )
+
+
 def rescore(
     db: Any, s3: S3Client, scenario: Scenario, replay_run_id: str
 ) -> tuple[DetectionScore, list[date]]:
@@ -193,14 +242,22 @@ def compute_result(db: Any, s3: S3Client, request: ResultRequest) -> ExperimentR
     experiment = request.experiment
     excluded = excluded_reason(experiment, request.allow_excluded)
     check_experiment(db, experiment)
-    run_ids = select_runs(experiment, read_runs(db, experiment.experiment_id), request.scenarios)
+    stored = read_runs(db, experiment.experiment_id)
+    run_ids = select_runs(experiment, stored, request.scenarios)
+    by_id = {run.replay_run_id: run for run in stored}
+    chosen = [
+        (scenario, by_id[run_id])
+        for scenario, run_id in zip(request.scenarios, run_ids, strict=True)
+    ]
+    mixed = require_one_build(experiment, chosen, request.allow_mixed_builds)
     runs, missing_days = [], set()
-    for scenario, run_id in zip(request.scenarios, run_ids, strict=True):
-        score, missing = rescore(db, s3, scenario, run_id)
-        runs.append(ScenarioRun(scenario, run_id, score))
+    for scenario, run in chosen:
+        score, missing = rescore(db, s3, scenario, run.replay_run_id)
+        runs.append(ScenarioRun(scenario, run.replay_run_id, score, run.service_versions))
         missing_days |= set(missing)
     pooled = pool_scores([run.score for run in runs])
-    return ExperimentResult(experiment, excluded, tuple(runs), pooled, tuple(sorted(missing_days)))
+    days = tuple(sorted(missing_days))
+    return ExperimentResult(experiment, excluded, tuple(runs), pooled, days, mixed)
 
 
 def log_result(result: ExperimentResult) -> str:
@@ -229,6 +286,7 @@ def _tags(result: ExperimentResult) -> dict[str, str]:
         "experiment_id": result.experiment.experiment_id,
         "experiment_name": result.experiment.name,
         "report_excluded": str(result.excluded is not None).lower(),
+        "mixed_builds": str(result.mixed_builds).lower(),
     }
     if result.excluded is not None:
         tags["report_excluded_reason"] = result.excluded
@@ -257,6 +315,7 @@ def runs_record(result: ExperimentResult) -> list[dict[str, Any]]:
             "scenario_kind": run.scenario.kind.value,
             "scenario_day": str(run.scenario.day),
             "replay_run_id": run.replay_run_id,
+            "service_versions": run.service_versions,
             "counts": {name: run.score.metrics[f"detection.{name}"] for name in _RUN_COUNTS},
             "matching": matching_record(run.score),
         }
@@ -274,6 +333,8 @@ def render_table(result: ExperimentResult) -> str:
     lines = []
     if result.excluded is not None:
         lines.append(f"KEPT OUT OF REPORT TABLES, aggregated on request: it {result.excluded}")
+    if result.mixed_builds:
+        lines.append("MIXED BUILDS, pooled on request: the runs were made by several builds")
     lines += [
         f"Experiment {experiment.name} ({experiment.experiment_id}), "
         f"{len(result.runs)} scenario(s): {', '.join(r.scenario.name for r in result.runs)}",
@@ -289,17 +350,42 @@ def render_table(result: ExperimentResult) -> str:
         ]
     lines += [
         "",
-        f"{'scenario':<16} {'replay run id':<33} {'incidents':>9} {'detected':>9} "
-        f"{'detections':>10} {'false pos.':>10}",
+        f"{'scenario':<16} {'replay run id':<33} {'NAB score':>9} {'incidents':>9} "
+        f"{'detected':>9} {'detections':>10} {'false pos.':>10}  service versions",
     ]
     for run in result.runs:
         m = run.score.metrics
+        nab = m.get("detection.nab_score")
         lines.append(
-            f"{run.scenario.name:<16} {run.replay_run_id:<33} {m['detection.incidents']:>9.0f} "
+            f"{run.scenario.name:<16} {run.replay_run_id:<33} "
+            f"{'undefined' if nab is None else f'{nab:.2f}':>9} {m['detection.incidents']:>9.0f} "
             f"{m['detection.incidents_detected']:>9.0f} {m['detection.detections']:>10.0f} "
-            f"{m['detection.false_positives']:>10.0f}"
+            f"{m['detection.false_positives']:>10.0f}  {versions_text(run.service_versions)}"
         )
     return "\n".join(lines)
+
+
+def _nab_rows(pooled: PooledScore) -> list[tuple[str, str, str]]:
+    """NAB's score with its raw parts, then its interval, named as covering the incidents
+    only."""
+    m, nab = pooled.metrics, pooled.nab
+    parts = (
+        f"S {m['detection.nab_raw']:.2f} = credit {nab.credit:.2f} - {NAB_A_FP} x false "
+        f"positive cost {nab.false_positive_cost:.2f} - {NAB_A_FN} x missed {nab.missed:.0f}"
+    )
+    if "detection.nab_score" not in m:
+        why = pooled.undefined["detection.nab_score"]
+        return [("NAB score", "undefined", f"{parts} ({why})")]
+    low, high = m["detection.nab_score_incident_ci_low"], m["detection.nab_score_incident_ci_high"]
+    return [
+        ("NAB score", f"{m['detection.nab_score']:.2f}", parts),
+        (
+            "NAB score interval",
+            "",
+            f"{BOOTSTRAP_CONFIDENCE:.0%} CI [{low:.2f}, {high:.2f}] over the incidents only: "
+            "the false positive cost is held fixed",
+        ),
+    ]
 
 
 def _metric_lines(pooled: PooledScore) -> list[str]:
@@ -317,6 +403,7 @@ def _metric_lines(pooled: PooledScore) -> list[str]:
     )
     over = f"over {detected:.0f} detected incident(s)"
     rows = [
+        *_nab_rows(pooled),
         ("detection rate", value("detection.rate", 3), f"{detected:.0f}/{incidents:.0f}{interval}"),
         ("delay median (s)", value("detection.delay_median_s", 1), over),
         ("delay p90 (s)", value("detection.delay_p90_s", 1), over),

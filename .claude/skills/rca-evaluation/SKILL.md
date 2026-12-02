@@ -99,6 +99,21 @@ Duplicates are reported as their own count, never folded into the false positive
 measure bad grouping. The component of a detection is not read here (that is rule 9). The
 matching is logged so a reader can audit it.
 
+**The score.** One number per run and per result: NAB's score
+(`.claude/decisions/evaluation.md`, 2026-12-02), computed by the scoring module from the
+verdicts above (`nab_parts`, `nab_metrics`). The formula, its sources and what it does not
+say are in `docs/scoring.md`; the module is the definition. It is logged beside the metrics
+of rule 6, which stay: the score does not say which of them moved.
+
+- Its false positive weight (`NAB_A_FP`) is calibrated by `just calibrate-nab`, which fails
+  when the constant and the calibration disagree. It is never changed once a method that
+  reads telemetry has been scored: every earlier result would stop being comparable.
+- A result is read against the scores of the fixed-rate experiments on the same scenarios,
+  never against zero: zero is what a random detector scores, and a clock whose period fits
+  inside the detection window scores well above it.
+- Its interval resamples the incidents only and holds the false positive cost fixed (its
+  metric names say `incident`): it is not an interval over the false positives.
+
 **9. Root cause.** A candidate is scored on three elements, each against `record.csv`:
 component (exact), reason (exact, from the closed list), time (within one minute of t0, as
 OpenRCA does). Report each element alone and all three together, at top-1 and top-k for
@@ -133,14 +148,17 @@ runs (`.claude/decisions/evaluation.md`, 2026-12-01): `just aggregate <experimen
 refuses a list with a scenario lacking one, re-scores each run from its `detection` rows and
 computes every metric once on the pool (`pool_scores` in the scoring module). An experiment
 kept out of report tables (`EXCLUDED_EXPERIMENTS`, `pipelines/src/scoring/experiment_result.py`)
-is refused unless `--allow-excluded` is given, and its result then says so.
+is refused unless `--allow-excluded` is given, and runs made by different builds of a
+service under test (`replay_run.service_versions`) unless `--allow-mixed-builds` is given;
+either result then says so.
 
 **13. Read the misses.** For missed incidents, false positives and wrong root causes, look
 at the telemetry around the time and say what they share (a reason, a component without
 logs or traces, an overlap with the previous incident).
 
 **14. Every backtest is an MLflow run** with: the days replayed and their role, the
-detector and explainer versions and parameters, the scoring parameters (the detection window),
+detector and explainer versions and parameters, the scoring parameters (the detection
+window, NAB's weights),
 the code provenance, the metrics above, and the list of detections with their matching as
 an artifact.
 

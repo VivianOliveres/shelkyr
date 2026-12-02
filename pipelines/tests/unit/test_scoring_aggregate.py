@@ -17,7 +17,12 @@ from config import load_config
 from replayer.isolation import ForeignEndpointError
 from scoring.aggregate import EXIT_FAILED, EXPECTED_ERRORS, parse_request
 from scoring.catalogue import render
-from scoring.experiment_result import ExcludedExperimentError, MissingRunsError, ResultRequest
+from scoring.experiment_result import (
+    ExcludedExperimentError,
+    MissingRunsError,
+    MixedBuildsError,
+    ResultRequest,
+)
 from scoring.scenarios import Scenario, ScenarioKind
 
 FIXED_RATE = str(REPO / "experiments" / "fixed-rate-15min.toml")
@@ -72,6 +77,7 @@ def test_parse_request_reads_the_experiment_and_the_scenarios_in_order():
     assert request.experiment.name == "fixed-rate-15min"
     assert request.scenarios == (SECOND, FIRST)
     assert request.allow_excluded is False
+    assert request.allow_mixed_builds is False
 
 
 def test_parse_request_days_gives_the_day_scenarios():
@@ -80,6 +86,12 @@ def test_parse_request_days_gives_the_day_scenarios():
 
 def test_parse_request_with_allow_excluded_asks_for_it():
     assert parse_request([LEAKY, "2021-03-12-01", "--allow-excluded"]).allow_excluded is True
+
+
+def test_parse_request_with_allow_mixed_builds_asks_for_it():
+    request = parse_request([FIXED_RATE, "2021-03-12-01", "--allow-mixed-builds"])
+
+    assert (request.allow_mixed_builds, request.allow_excluded) == (True, False)
 
 
 @pytest.mark.parametrize(
@@ -127,7 +139,8 @@ def records(monkeypatch) -> list[logging.LogRecord]:
 
 
 def test_the_refusals_of_the_result_are_expected_errors():
-    assert {MissingRunsError, ExcludedExperimentError, ForeignEndpointError} <= set(EXPECTED_ERRORS)
+    refusals = {MissingRunsError, ExcludedExperimentError, MixedBuildsError, ForeignEndpointError}
+    assert refusals <= set(EXPECTED_ERRORS)
 
 
 @pytest.mark.parametrize("error_class", EXPECTED_ERRORS)

@@ -28,7 +28,7 @@ from replayer.run_registry import RunStatus
 from replayer.wait import DETECTOR, WAIT_TIMEOUT_S, FetchError, Service
 from scoring.catalogue import CatalogueError, render
 from scoring.detection import OverlappingWindowsError
-from scoring.experiment_result import ExcludedExperimentError, MissingRunsError
+from scoring.experiment_result import ExcludedExperimentError, MissingRunsError, MixedBuildsError
 from scoring.replay_run import ScoringRunMismatchError, check_replay_window, score_replay_run
 from scoring.scenarios import Scenario, ScenarioError, ScenarioKind
 from storage.datasets import DatasetContractError
@@ -409,6 +409,7 @@ NOT_EXPECTED: dict[type[BaseException], str] = {
     OverlappingWindowsError: "raised by the aggregation of runs (scoring.aggregate), not a replay",
     MissingRunsError: "raised by the aggregation (scoring.aggregate.EXPECTED_ERRORS)",
     ExcludedExperimentError: "raised by the aggregation (scoring.aggregate.EXPECTED_ERRORS)",
+    MixedBuildsError: "raised by the aggregation (scoring.aggregate.EXPECTED_ERRORS)",
 }
 
 

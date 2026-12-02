@@ -25,6 +25,7 @@ from scoring.experiment_result import (
     TABLE_ARTIFACT,
     ExcludedExperimentError,
     MissingRunsError,
+    MixedBuildsError,
     ResultRequest,
     StoredRun,
     compute_result,
@@ -32,6 +33,7 @@ from scoring.experiment_result import (
     read_runs,
     render_table,
     select_runs,
+    versions_text,
 )
 from scoring.replay_run import ExpectedIncidentsError
 from scoring.scenarios import Scenario, ScenarioKind
@@ -51,11 +53,26 @@ INCIDENTS = [
     label(at(12, 12, 12), "Redis01", "high memory usage"),
 ]
 STARTED = datetime(2026, 12, 1, 9, tzinfo=UTC)
+BUILD = {"service-anomaly-detector": "0.1.0+95db749353dc"}
 
 
-def run_row(run_id: str, scenario: Scenario, status: str = "done", minutes: int = 0) -> tuple:
-    """A `replay_run` row as the selection's query returns it."""
-    return (run_id, scenario.start, scenario.end, status, STARTED + timedelta(minutes=minutes))
+def run_row(  # noqa: PLR0913 - a row's columns, each with the default of a usual run
+    run_id: str,
+    scenario: Scenario,
+    status: str = "done",
+    minutes: int = 0,
+    versions: dict[str, str] | None = None,
+) -> tuple:
+    """A `replay_run` row as the selection's query returns it; made by BUILD by default."""
+    started = STARTED + timedelta(minutes=minutes)
+    return (
+        run_id,
+        scenario.start,
+        scenario.end,
+        status,
+        started,
+        BUILD if versions is None else versions,
+    )
 
 
 def detection_row(sequence: int, detected_at: datetime) -> tuple:
@@ -156,7 +173,7 @@ def test_select_runs_ignores_a_newer_run_that_is_not_done(experiment, status):
 
 def test_select_runs_ignores_a_done_run_on_another_window(experiment):
     # A run scored on a window given by hand before scenarios existed, starting with QUIET.
-    other = StoredRun("by-hand", ReplayWindow(QUIET.start, at(12, 2)), "done", STARTED)
+    other = StoredRun("by-hand", ReplayWindow(QUIET.start, at(12, 2)), "done", STARTED, BUILD)
 
     with pytest.raises(MissingRunsError, match="2021-03-12-01"):
         select_runs(experiment, [other], [QUIET])
@@ -184,12 +201,12 @@ def test_read_runs_selects_the_experiment_runs_by_a_bound_parameter(experiment):
 
     assert db.executed == [
         (
-            "SELECT replay_run_id, window_start, window_end, status, started_at FROM replay_run "
-            "WHERE experiment_id = %s",
+            "SELECT replay_run_id, window_start, window_end, status, started_at, "
+            "service_versions FROM replay_run WHERE experiment_id = %s",
             (experiment.experiment_id,),
         )
     ]
-    assert runs == [StoredRun("quiet", QUIET.window, "failed", STARTED)]
+    assert runs == [StoredRun("quiet", QUIET.window, "failed", STARTED, BUILD)]
 
 
 # The result.
@@ -337,6 +354,75 @@ def test_compute_result_of_an_experiment_not_excluded_says_nothing(experiment, s
     assert render_table(result).startswith("Experiment fixed-rate-test (")
 
 
+# One build.
+
+OTHER_BUILD = {"service-anomaly-detector": "0.1.0+3860998724e0"}
+
+
+def mixed_db(experiment: Experiment) -> FakeConnection:
+    """The unbalanced runs, the busy one made by another build."""
+    db = unbalanced_db(experiment)
+    db.runs = [run_row("quiet", QUIET), run_row("busy", BUSY, versions=OTHER_BUILD)]
+    return db
+
+
+def test_compute_result_of_runs_of_two_builds_refuses_naming_each_before_any_read(
+    experiment, tmp_path
+):
+    db = mixed_db(experiment)
+    no_labels = S3Client.for_directory(tmp_path / "empty")  # a read would raise another error
+
+    with pytest.raises(MixedBuildsError) as refused:
+        compute_result(db, no_labels, ResultRequest(experiment, (QUIET, BUSY)))
+
+    assert str(refused.value).startswith(
+        f"Experiment fixed-rate-test ({experiment.experiment_id}): its runs were made by 2 "
+        "builds: service-anomaly-detector=0.1.0+3860998724e0 on 2021-03-12-02; "
+        "service-anomaly-detector=0.1.0+95db749353dc on 2021-03-12-01. Expected one build"
+    )
+    assert "FROM detection" not in " ".join(text for text, _ in db.executed)
+
+
+def test_compute_result_of_a_run_without_versions_beside_one_with_refuses(experiment, s3):
+    db = unbalanced_db(experiment)
+    db.runs = [run_row("quiet", QUIET, versions={}), run_row("busy", BUSY)]
+
+    with pytest.raises(MixedBuildsError, match="no service version on 2021-03-12-01"):
+        compute_result(db, s3, ResultRequest(experiment, (QUIET, BUSY)))
+
+
+def test_compute_result_of_runs_of_two_builds_asked_for_pools_them_and_says_so(
+    experiment, s3, mlflow
+):
+    request = ResultRequest(experiment, (QUIET, BUSY), allow_mixed_builds=True)
+
+    result = compute_result(mixed_db(experiment), s3, request)
+    log_result(result)
+
+    assert result.mixed_builds is True
+    assert [run.service_versions for run in result.runs] == [BUILD, OTHER_BUILD]
+    assert render_table(result).split("\n")[0] == (
+        "MIXED BUILDS, pooled on request: the runs were made by several builds"
+    )
+    assert mlflow.tags["mixed_builds"] == "true"
+    runs = mlflow.artifacts[RUNS_ARTIFACT]["runs"]
+    assert [run.get("service_versions") for run in runs] == [BUILD, OTHER_BUILD]
+
+
+def test_compute_result_of_one_build_says_nothing_of_builds(experiment, s3):
+    result = compute_result(unbalanced_db(experiment), s3, ResultRequest(experiment, (QUIET, BUSY)))
+
+    assert result.mixed_builds is False
+    assert "MIXED BUILDS" not in render_table(result)
+
+
+def test_versions_text_lists_each_service_by_name():
+    versions = {"service-explainer": "0.2.0+b", "service-anomaly-detector": "0.1.0+a"}
+
+    assert versions_text(versions) == ("service-anomaly-detector=0.1.0+a,service-explainer=0.2.0+b")
+    assert versions_text({}) == "no service version"
+
+
 # What is logged.
 
 
@@ -411,6 +497,7 @@ def test_log_result_logs_one_run_naming_the_experiment_scenarios_and_runs(experi
         "experiment_id": experiment.experiment_id,
         "experiment_name": "fixed-rate-test",
         "report_excluded": "false",
+        "mixed_builds": "false",
     }
     assert mlflow.params["experiment_id"] == experiment.experiment_id
     assert mlflow.params["experiment_name"] == "fixed-rate-test"
@@ -511,7 +598,10 @@ def test_render_table_shows_each_metric_with_its_counts_and_interval(experiment,
         f"false positives / hour       {fph:.3f}  2 over {normal:.2f} h of normal period" in table
     )
     assert "network latency                  1         0         1" in table
-    assert f"2021-03-12-02    {'busy':<33} {3:>9} {1:>9} {3:>10} {2:>10}" in table
+    assert (
+        f"2021-03-12-02    {'busy':<33}     27.24 {3:>9} {1:>9} {3:>10} {2:>10}  "
+        "service-anomaly-detector=0.1.0+95db749353dc"
+    ) in table
 
 
 def test_render_table_of_no_incident_says_why_the_rate_is_undefined(experiment, s3):
@@ -524,6 +614,12 @@ def test_render_table_of_no_incident_says_why_the_rate_is_undefined(experiment, 
         "detection rate           undefined  0/0 (no incident has its t0 in the replayed window)"
         in table
     )
+    assert (
+        "NAB score                undefined  S 0.00 = credit 0.00 - 0.18 x false positive cost "
+        "0.00 - 1.0 x missed 0 (no incident has its t0 in the replayed window)"
+    ) in table
+    assert "NAB score interval" not in table
+    assert f"2021-03-12-05    {'e':<33} undefined" in table
     assert "delay p90 (s)            undefined  over 0 detected incident(s)" in table
 
 
@@ -556,12 +652,22 @@ def test_render_table_prints_the_whole_result_as_a_reader_sees_it(experiment, s3
     m = result.pooled.metrics
     low, high = m["detection.rate_ci_low"], m["detection.rate_ci_high"]
     fph, normal = m["detection.false_positives_per_hour"], m["detection.normal_period_hours"]
+    nab_low = m["detection.nab_score_incident_ci_low"]
+    nab_high = m["detection.nab_score_incident_ci_high"]
 
+    # NAB by hand: IG01 found at y = -13/16 and A at y = -14/16, credit tanh(65/32) / tanh(2.5)
+    # + tanh(2.1875) / tanh(2.5); false positives 51 minutes after B's window (y > 3: 1) and
+    # 13 minutes after Redis01's (tanh(65/32)); B and Redis01 missed. Per run: QUIET
+    # 100 * (c1 + 1) / 2, BUSY 100 * (c2 - 0.18 F - 2 + 3) / 6.
     assert render_table(result).split("\n") == [
         f"Experiment fixed-rate-test ({experiment.experiment_id}), 2 scenario(s): "
         "2021-03-12-01, 2021-03-12-02",
         "",
         "metric                       value  counts",
+        "NAB score                    45.17  S -0.39 = credit 1.97 - 0.18 x false positive cost "
+        "1.97 - 1.0 x missed 2",
+        f"NAB score interval                  95% CI [{nab_low:.2f}, {nab_high:.2f}] over the "
+        "incidents only: the false positive cost is held fixed",
         f"detection rate               0.500  2/4, 95% CI [{low:.3f}, {high:.3f}]",
         "delay median (s)              90.0  over 2 detected incident(s)",
         "delay p90 (s)                114.0  over 2 detected incident(s)",  # 60 s and 120 s
@@ -580,8 +686,10 @@ def test_render_table_prints_the_whole_result_as_a_reader_sees_it(experiment, s3
         "Redis01                          1         0         1",
         "Tomcat01                         1         1         0",
         "",
-        "scenario         replay run id                     "
-        "incidents  detected detections false pos.",
-        f"2021-03-12-01    {'quiet':<33}         1         1          1          0",
-        f"2021-03-12-02    {'busy':<33}         3         1          3          2",
+        "scenario         replay run id                     NAB score "
+        "incidents  detected detections false pos.  service versions",
+        f"2021-03-12-01    {'quiet':<33}     98.96         1         1          1          0  "
+        "service-anomaly-detector=0.1.0+95db749353dc",
+        f"2021-03-12-02    {'busy':<33}     27.24         3         1          3          2  "
+        "service-anomaly-detector=0.1.0+95db749353dc",
     ]

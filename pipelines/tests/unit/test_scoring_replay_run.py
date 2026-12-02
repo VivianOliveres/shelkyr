@@ -166,6 +166,20 @@ def test_score_replay_run_with_no_detection_tags_the_undefined_metrics(s3, mlflo
     }
 
 
+def test_score_replay_run_without_incident_logs_the_nab_parts_and_tags_the_score(s3, mlflow):
+    # After both windows (10:11 to 10:39): no incident of the run, so its one false positive
+    # has no window before it and costs the whole weight.
+    window = ReplayWindow(at(12, 10, 40), at(12, 11))
+
+    score_replay_run(FakeConnection(rows=[row(0, at(12, 10, 59))]), s3, RUN_ID, window, 0, 1)
+
+    no_incident = "no incident has its t0 in the replayed window"
+    assert mlflow.tags.get("undefined.detection.nab_score") == no_incident
+    assert mlflow.tags.get("undefined.detection.nab_score_incident_ci_low") == no_incident
+    assert "detection.nab_score" not in mlflow.metrics
+    assert mlflow.metrics["detection.nab_false_positive_cost_unweighted"] == 1.0
+
+
 @pytest.mark.parametrize("active", [None, "b" * 32])
 def test_score_replay_run_outside_the_run_own_mlflow_run_raises_before_reading(s3, mlflow, active):
     mlflow.active = active
