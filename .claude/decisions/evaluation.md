@@ -329,3 +329,37 @@ days.
   several docker hosts missing, `docs/bank-dataset.md`): a method leaning on those signals
   is tested harder there than on the tuning days.
 - `IG01`, `Mysql01` and `Redis01` have no incident on an eval day.
+
+## 2026-12-02: A detection during an unlabelled user-facing failure is left out of the score
+
+**Problem**: the telemetry holds failures seen by every user that `record.csv` does not
+list (`docs/train-days-profile.md`: four on the train days with all 11 services failing,
+none labelled). A detector that fires on one, as it should, was scored a false positive,
+which at a weight of 1 cancels a perfect detection. The owner keeps the Bank dataset
+(2026-12-02) and asked for the score to be corrected.
+**Decided** (by the owner on 2026-12-02):
+- Each unlabelled user-facing episode gets an exclusion window. A detection inside one is
+  neither a match nor a false positive: it earns nothing, costs nothing, and takes no part
+  in the score's formula. The excluded time leaves the normal period.
+- Two categories, by the two rules of `pipelines/src/scoring/user_episodes.py`: strict and
+  loose. Both are excluded. A result table says, per category, how many episodes the
+  experiment detected, out of how many.
+- The window of each episode is set by examining that episode by hand (its first and last
+  failing minute, what precedes and follows it), not by one margin applied to all. A
+  labelled incident's detection window wins where the two overlap.
+- The episodes are searched on all ten days, the tuning and eval days included, and all of
+  them are recorded in one committed file. Reading the business KPIs of the eval days for
+  this is granted by the owner; no score is computed from it.
+**Rejected**:
+- Reporting those detections apart while still counting them as false positives (Claude's
+  first proposal): the score would stay wrong.
+- The strict rule only (Claude's proposal): the owner wants the loose episodes kept, in
+  their own category.
+- One window shape for every episode, the detection window's (Claude's proposal): the
+  owner wants each episode examined.
+**Open**:
+- The owner raised deleting the telemetry inside the exclusion windows from a copy of the
+  dataset. Claude recommends against; not decided.
+- The rules only find a failure visible on the business KPIs: another unlabelled failure
+  stays a false positive.
+- The list of the eval days' episodes is known before the final evaluation.
