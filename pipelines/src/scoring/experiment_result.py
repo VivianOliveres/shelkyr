@@ -478,7 +478,8 @@ def _metric_lines(pooled: PooledScore) -> list[str]:
             "detections",
             f"{m['detection.detections']:.0f}",
             f"{m['detection.matches']:.0f} match(es), {m['detection.duplicates']:.0f} "
-            f"duplicate(s), {m['detection.false_positives']:.0f} false positive(s)",
+            f"duplicate(s), {m['detection.false_positives']:.0f} false positive(s), "
+            f"{m['detection.excluded']:.0f} excluded",
         ),
         (
             "false positives / hour",

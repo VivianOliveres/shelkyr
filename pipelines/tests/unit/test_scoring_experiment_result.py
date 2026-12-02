@@ -40,6 +40,7 @@ from scoring.experiment_result import (
     log_result,
     read_runs,
     render_table,
+    runs_record,
     select_runs,
     versions_text,
 )
@@ -613,8 +614,8 @@ def test_render_table_shows_each_metric_with_its_counts_and_interval(experiment,
     assert f"detection rate               0.500  2/4, 95% CI [{low:.3f}, {high:.3f}]" in table
     assert "delay median (s)              90.0  over 2 detected incident(s)" in table
     assert (
-        "detections                       4  2 match(es), 0 duplicate(s), 2 false positive(s)"
-        in (table)
+        "detections                       4  2 match(es), 0 duplicate(s), 2 false positive(s), "
+        "0 excluded" in (table)
     )
     fph = metrics["detection.false_positives_per_hour"]
     normal = metrics["detection.normal_period_hours"]
@@ -698,7 +699,8 @@ def test_render_table_prints_the_whole_result_as_a_reader_sees_it(experiment, s3
         f"detection rate               0.500  2/4, 95% CI [{low:.3f}, {high:.3f}]",
         "delay median (s)              90.0  over 2 detected incident(s)",
         "delay p90 (s)                114.0  over 2 detected incident(s)",  # 60 s and 120 s
-        "detections                       4  2 match(es), 0 duplicate(s), 2 false positive(s)",
+        "detections                       4  2 match(es), 0 duplicate(s), 2 false positive(s), "
+        "0 excluded",
         f"false positives / hour       {fph:.3f}  2 over {normal:.2f} h of normal period, "
         f"{m['detection.replayed_hours']:.2f} h replayed, 0.35 h excluded",
         "excluded detections              0  inside an unlabelled failure, outside every "
@@ -789,3 +791,31 @@ def test_compute_result_pooling_two_roles_names_them_first(experiment, s3, mlflo
         "DAY ROLES POOLED: train, tuning: not the number of one role"
     )
     assert (mlflow.tags["eval_days_scored"], mlflow.tags["day_roles"]) == ("false", "train,tuning")
+
+
+def test_render_table_of_a_window_without_normal_period_says_the_rate_is_undefined(experiment, s3):
+    # 02:00 to 02:30 on 03-09 lies inside the committed exclusion of the 03-09 morning.
+    write_labels(s3, date(2021, 3, 9), [])
+    inside = Scenario(
+        "2021-03-09-01", ScenarioKind.INCIDENT, date(2021, 3, 9), at(9, 2), at(9, 2, 30), 0, False
+    )
+    db = FakeConnection(
+        experiment=(experiment.name, experiment.config),
+        runs=[run_row("inside", inside)],
+        detections={"inside": [detection_row(0, at(9, 2, 10))]},
+    )
+
+    result = compute_result(db, s3, ResultRequest(experiment, (inside,)))
+    table = render_table(result)
+
+    assert "detection.false_positives_per_hour" in result.pooled.undefined
+    assert (
+        "false positives / hour   undefined  0 over 0.00 h of normal period, 0.50 h replayed, "
+        "0.50 h excluded"
+    ) in table
+    assert "unlabelled loose               1/1" in table
+    assert (
+        "detections                       1  0 match(es), 0 duplicate(s), 0 false positive(s), "
+        "1 excluded"
+    ) in table
+    assert runs_record(result)[0]["counts"]["excluded"] == 1

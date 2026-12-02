@@ -88,6 +88,9 @@ scored at all.
   scenarios).
 - Every table says, per category, how many episodes hold an excluded detection, out of
   those the scored windows reach. It is information, not part of the score.
+- Four incident scenarios (`2021-03-09-01` to `-04`) lie wholly inside one episode: they
+  have no normal period, so no false positive is possible there and their rate per hour is
+  undefined. They only say whether the incidents are found.
 - A result records the version of the list it was scored with (`scoring.exclusions_sha256`);
   results scored with two lists are not pooled.
 

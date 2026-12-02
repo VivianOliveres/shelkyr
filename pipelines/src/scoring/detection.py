@@ -33,10 +33,12 @@ incident and the metrics out. It reads no label itself: the incidents arrive as 
   second matching. Its false positive weight `NAB_A_FP` is the owner's decision; the weight
   at which a random detector would score 0 is reported by `scoring.calibrate_nab`.
 
-A metric with no defined value (a rate over zero incidents, a delay with no detection) is
-absent from `metrics` and named in `undefined` with the reason: never a silent 0. The normal
-period is never empty, since a valid window holds each closed detection window with its own
-end excluded.
+A metric with no defined value (a rate over zero incidents, a delay with no detection, a
+false positive rate over no normal period) is absent from `metrics` and named in `undefined`
+with the reason: never a silent 0. The normal period is empty when the window lies inside
+detection and exclusion windows (an incident scenario inside the 03-09 morning): a window
+holds each closed detection window with its own end excluded, but an exclusion may cover the
+rest. No detection can be a false positive there.
 """
 
 import hashlib
@@ -81,6 +83,7 @@ _NAB_SLOPE = 5.0
 _NAB_FAR_AFTER = 3.0
 _NAB_SCALE = 100.0  # the score of a perfect detector
 _NO_INCIDENT = "no incident has its t0 in the replayed window"
+_NO_NORMAL_PERIOD = "no normal period: the window lies inside detection and exclusion windows"
 
 
 class Verdict(StrEnum):
@@ -164,9 +167,11 @@ class Exclusion:
 
 
 def exclusions_version(exclusions: Sequence[Exclusion]) -> str:
-    """The SHA-256 of the exclusions as scored (name, category, first minute wrong, first
+    """The SHA-256 of the entries of the exclusions (name, category, first minute wrong, first
     minute back at level, in UTC), whatever the order or the comments of their file: two
-    scores with the same version used the same list."""
+    scores with the same version used the same entries. It does not cover the margins that
+    turn an entry into a window (`WINDOW_BEFORE_T0`, `WINDOW_AFTER_T0`), logged beside it as
+    `scoring.window_*` by `scoring_params`."""
     canonical = sorted(
         (e.name, e.category.value, _iso(e.first_wrong), _iso(e.back_at_level)) for e in exclusions
     )
@@ -763,10 +768,12 @@ def _metrics(  # noqa: PLR0913 - a run and a pool give the same six inputs, comp
             ("detection.rate", "detection.rate_ci_low", "detection.rate_ci_high"), _NO_INCIDENT
         )
     metrics |= _delays(detected, undefined)
-    # Never empty: a window holds each closed detection window with its own end excluded.
-    metrics["detection.false_positives_per_hour"] = counts[Verdict.FALSE_POSITIVE] / (
-        normal / _HOUR
-    )
+    if normal > timedelta(0):
+        metrics["detection.false_positives_per_hour"] = counts[Verdict.FALSE_POSITIVE] / (
+            normal / _HOUR
+        )
+    else:
+        undefined["detection.false_positives_per_hour"] = _NO_NORMAL_PERIOD
     metrics |= _nab(nab, outcomes, undefined)
     return metrics, undefined
 

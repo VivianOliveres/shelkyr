@@ -46,24 +46,34 @@ def entry(**changes: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+STRICT, LOOSE = ExclusionCategory.STRICT, ExclusionCategory.LOOSE
+# The 17 windows approved on 2026-12-02 (.claude/decisions/evaluation.md), UTC+8, both bounds
+# included: an edit of the file must be made here too, on purpose.
+APPROVED = [
+    ("2021-03-04-1010", STRICT, at(4, 9, 55), at(4, 10, 43)),
+    ("2021-03-05-1047", LOOSE, at(5, 10, 44), at(5, 11, 6)),
+    ("2021-03-05-2102", STRICT, at(5, 21, 1), at(5, 21, 23)),
+    ("2021-03-05-2314", LOOSE, at(5, 23, 13), at(5, 23, 34)),
+    ("2021-03-06-1829", LOOSE, at(6, 18, 27), at(6, 18, 51)),
+    ("2021-03-07-0101", STRICT, at(7, 1, 0), at(7, 1, 22)),
+    ("2021-03-07-1129", STRICT, at(7, 11, 28), at(7, 11, 50)),
+    ("2021-03-09-morning", LOOSE, at(8, 23, 58), at(9, 10, 45)),
+    ("2021-03-09-1347", STRICT, at(9, 13, 46), at(9, 14, 8)),
+    ("2021-03-09-2330", STRICT, at(9, 23, 29), at(9, 23, 51)),
+    ("2021-03-10-2312", STRICT, at(10, 23, 11), at(10, 23, 34)),
+    ("2021-03-12-1137", LOOSE, at(12, 11, 36), at(12, 11, 57)),
+    ("2021-03-24-0207", LOOSE, at(24, 2, 6), at(24, 2, 27)),
+    ("2021-03-24-0703", STRICT, at(24, 7, 2), at(24, 7, 25)),
+    ("2021-03-24-1420", STRICT, at(24, 14, 19), at(24, 14, 42)),
+    ("2021-03-24-1532", LOOSE, at(24, 15, 31), at(24, 15, 52)),
+    ("2021-03-24-1608", STRICT, at(24, 16, 7), at(24, 16, 29)),
+]
+
+
 def test_the_committed_file_holds_the_17_approved_windows():
     exclusions = read_exclusions(exclusions_path())
 
-    assert len(exclusions) == 17
-    categories = [exclusion.category for exclusion in exclusions]
-    assert (
-        categories.count(ExclusionCategory.STRICT),
-        categories.count(ExclusionCategory.LOOSE),
-    ) == (
-        10,
-        7,
-    )
-    by_name = {exclusion.name: exclusion for exclusion in exclusions}
-    # The two choices the owner made by name: 03-04 from the telemetry, the 03-09 morning whole.
-    assert by_name["2021-03-04-1010"].window_start == at(4, 9, 55)
-    morning = by_name["2021-03-09-morning"]
-    assert (morning.window_start, morning.window_end) == (at(8, 23, 58), at(9, 10, 45))
-    assert exclusions == tuple(sorted(exclusions))
+    assert [(e.name, e.category, e.window_start, e.window_end) for e in exclusions] == APPROVED
 
 
 def test_the_categories_are_the_names_of_the_episode_rules():
@@ -112,6 +122,10 @@ def test_read_exclusions_of_a_valid_entry_derives_nothing_but_the_values(tmp_pat
         (ENTRY + ENTRY.replace("21:02", "22:02").replace("21:08", "22:08"), r"given twice"),
         ("version = 1\n" + ENTRY, r"unknown key\(s\) \['version'\]"),
         ("[[exclusion]\n", r"Cannot read the exclusions"),
+        (ENTRY.replace("[[exclusion]]", "[exclusion]"), r"exclusion \{'name': '2021-03-05-2102'"),
+        ("exclusion = 3\n", r"exclusion 3\. Expected an array of \[\[exclusion\]\] tables"),
+        ('exclusion = "x"\n', r"exclusion 'x'\. Expected an array of \[\[exclusion\]\] tables"),
+        ("exclusion = [1]\n", r"exclusion \[1\]\. Expected an array of \[\[exclusion\]\] tables"),
     ],
 )
 def test_read_exclusions_refuses_an_invalid_file_naming_the_value(tmp_path, text, message):

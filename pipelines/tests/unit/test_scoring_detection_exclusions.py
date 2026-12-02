@@ -245,3 +245,38 @@ def test_matching_record_names_the_exclusion_of_each_excluded_detection():
             "detections": 1,
         }
     ]
+
+
+# A window inside detection and exclusion windows only, as the scenario 2021-03-09-01 inside
+# the 03-09 morning: A's window 10:11 to 10:27, the rest under COVERING (09:49 to 10:35).
+COVERING = Exclusion(at(12, 9, 50), at(12, 10, 20), "2021-03-12-0950", LOOSE)
+COVERED = ReplayWindow(at(12, 10), at(12, 10, 30))
+NO_NORMAL = "no normal period: the window lies inside detection and exclusion windows"
+
+
+@pytest.mark.parametrize("found", [[], [detection(0, 10, 5), detection(1, 10, 13)]])
+def test_a_window_without_normal_period_leaves_the_false_positive_rate_undefined(found):
+    score = score_detections([A], found, COVERED, [COVERING])
+
+    m = score.metrics
+    assert m["detection.normal_period_hours"] == 0.0
+    assert "detection.false_positives_per_hour" not in m
+    assert score.undefined["detection.false_positives_per_hour"] == NO_NORMAL
+    assert m["detection.false_positives"] == 0
+    assert m["detection.excluded"] == len(found) // 2
+
+
+def test_a_pool_without_normal_period_leaves_the_rate_undefined_and_with_one_defines_it():
+    covered = score_detections([A], [], COVERED, [COVERING])
+    later = score_detections(
+        [], [detection(0, 11)], ReplayWindow(at(12, 10, 30), at(12, 11, 30)), [COVERING]
+    )
+
+    alone = pool_scores([covered])
+    both = pool_scores([covered, later])
+
+    assert alone.undefined["detection.false_positives_per_hour"] == NO_NORMAL
+    assert "detection.false_positives_per_hour" not in alone.metrics
+    # 10:35 to 11:30 of normal period, one false positive.
+    assert both.metrics["detection.false_positives_per_hour"] == pytest.approx(60 / 55)
+    assert "detection.false_positives_per_hour" not in both.undefined

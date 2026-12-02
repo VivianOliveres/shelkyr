@@ -54,7 +54,7 @@ def read_exclusions(path: Path) -> tuple[Exclusion, ...]:
     extra = sorted(set(document) - {"exclusion"})
     if extra:
         raise ExclusionFileError(f"{path}: unknown key(s) {extra}. Expected [[exclusion]] only")
-    exclusions = [_exclusion(entry, path) for entry in document.get("exclusion", [])]
+    exclusions = [_exclusion(entry, path) for entry in _entries(document, path)]
     names = [exclusion.name for exclusion in exclusions]
     twice = sorted({name for name in names if names.count(name) > 1})
     if twice:
@@ -64,6 +64,16 @@ def read_exclusions(path: Path) -> tuple[Exclusion, ...]:
     except OverlappingExclusionsError as error:
         raise ExclusionFileError(f"{path}: {error}") from error
     return tuple(sorted(exclusions))
+
+
+def _entries(document: dict[str, Any], path: Path) -> list[dict[str, Any]]:
+    """The `[[exclusion]]` tables of `document`, none when the key is absent."""
+    entries = document.get("exclusion", [])
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        raise ExclusionFileError(
+            f"{path}: exclusion {entries!r}. Expected an array of [[exclusion]] tables"
+        )
+    return entries
 
 
 def _exclusion(entry: dict[str, Any], path: Path) -> Exclusion:
@@ -77,7 +87,10 @@ def _exclusion(entry: dict[str, Any], path: Path) -> Exclusion:
     for key in _TEXTS:
         if not isinstance(entry[key], str) or not entry[key].strip():
             raise ExclusionFileError(f"{where}: {key} {entry[key]!r}. Expected a non-empty text")
-    first_wrong, back_at_level = (_aware(entry[key], key, where) for key in _TIMES)
+    first_wrong, back_at_level = (
+        _aware(entry[key], key, where)  # pragma: no mutate - error wording
+        for key in _TIMES
+    )
     categories = [category.value for category in ExclusionCategory]
     if entry["category"] not in categories:
         raise ExclusionFileError(
@@ -88,7 +101,7 @@ def _exclusion(entry: dict[str, Any], path: Path) -> Exclusion:
             f"{where}: back_at_level {back_at_level.isoformat()} is not after first_wrong "
             f"{first_wrong.isoformat()}. Expected a failure that ends after it starts"
         )
-    _require_dataset_days(first_wrong, back_at_level, where)
+    _require_dataset_days(first_wrong, back_at_level, where)  # pragma: no mutate - wording
     return Exclusion(
         first_wrong, back_at_level, entry["name"], ExclusionCategory(entry["category"])
     )
@@ -108,7 +121,7 @@ def _require_dataset_days(first_wrong: datetime, back_at_level: datetime, where:
     level on a dataset day."""
     start_day, end_day = owner_day(first_wrong), partition_date(back_at_level)
     if start_day is None or end_day not in DAY_ROLES:
-        days = ", ".join(str(day) for day in DAY_ROLES)
+        days = ", ".join(str(day) for day in DAY_ROLES)  # pragma: no mutate - error wording
         raise ExclusionFileError(
             f"{where}: first_wrong {first_wrong.isoformat()} and back_at_level "
             f"{back_at_level.isoformat()} are not both on a dataset day ({days})"
