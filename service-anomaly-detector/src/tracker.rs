@@ -101,13 +101,15 @@ impl Run {
             self.latest_available_time_ms.max(message.available_time_ms);
     }
 
-    /// The detector's decision at the current clock; nothing once the run is in error, nor
-    /// for a run read without writing.
-    fn detect(&mut self) -> Option<Detection> {
+    /// The detector's decision on the telemetry row `message`, at the current clock; nothing
+    /// once the run is in error, nor for a run read without writing.
+    fn detect(&mut self, message: &ReplayMessage) -> Option<Detection> {
         if self.error.is_some() || self.read_only {
             return None;
         }
-        let fired = self.detector.observe(self.latest_available_time_ms)?;
+        let fired = self
+            .detector
+            .observe(self.latest_available_time_ms, message)?;
         let sequence = self.next_sequence;
         self.next_sequence += 1;
         Some(Detection {
@@ -185,7 +187,7 @@ impl Tracker {
                 Outcome::Counted {
                     signal: row.signal(),
                     total: run.counts.total(),
-                    detection: run.detect(),
+                    detection: run.detect(message),
                 }
             }),
             Payload::End(end) => self.on_current_run(message, |run| Outcome::Ended {
@@ -866,6 +868,58 @@ mod tests {
         tracker.record_failure("run-a", "refused".into());
         tracker.apply(1, &start_with("run-b", EVERY_MINUTE));
         assert_eq!(tracker.status("v").error, None);
+    }
+
+    const SR_UNDER_95_TWICE: &str = r#"{"detector":{"algorithm":"static_threshold","consecutive_minutes":2,"quiet_minutes":15,"sr_min":95},"name":"x"}"#;
+
+    /// The business KPI row of `service` for the minute starting `minute` minutes after the
+    /// window's start, available at its end.
+    fn app(run: &str, service: &str, minute: i64, sr: f64) -> ReplayMessage {
+        let event = WINDOW_START + minute * 60_000;
+        let row = crate::message::MetricApp {
+            timestamp: event / 1000,
+            rr: sr,
+            sr,
+            cnt: 40,
+            mrt: 120.0,
+            tc: service.into(),
+        };
+        let mut message = envelope(run, event + 60_000, Payload::Row(Row::MetricApp(row)));
+        message.event_time_ms = event;
+        message
+    }
+
+    #[test]
+    fn static_threshold_run_detects_system_level_with_no_score() {
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", SR_UNDER_95_TWICE));
+        let first = tracker.apply(1, &app("run-a", "ServiceTest3", 0, 50.0));
+        assert_eq!(detection_of(first), None);
+        let second = tracker.apply(2, &app("run-a", "ServiceTest3", 1, 50.0));
+        let detection = detection_of(second).unwrap();
+        assert_eq!(
+            (
+                detection.sequence,
+                detection.stage,
+                detection.detected_at_ms,
+                detection.component,
+                detection.score
+            ),
+            (0, "static_threshold", WINDOW_START + 120_000, None, None)
+        );
+        assert_eq!(detection.evidence["service"], "ServiceTest3");
+        assert_eq!(detection.replay_run_id, "run-a");
+    }
+
+    #[test]
+    fn static_threshold_with_an_invalid_parameter_puts_the_run_in_error() {
+        let mut tracker = Tracker::default();
+        let config = r#"{"detector":{"algorithm":"static_threshold","consecutive_minutes":2,"quiet_minutes":15,"sr_min":0},"name":"x"}"#;
+        tracker.apply(0, &start_with("run-a", config));
+        let error = tracker.status("v").error.unwrap();
+        assert!(error.contains("sr_min = 0"), "{error}");
+        let row = tracker.apply(1, &app("run-a", "ServiceTest3", 0, 0.0));
+        assert_eq!(detection_of(row), None);
     }
 
     #[test]

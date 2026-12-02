@@ -1,0 +1,25 @@
+# DEVELOPMENT RUN ONLY: these values are NOT TUNED, and its numbers are not a result.
+#
+# The static threshold on the business KPIs (docs/anomaly-detector.md, 5.1;
+# service-anomaly-detector/src/static_threshold.rs): a service breaches a minute when its
+# success rate `sr` is under `sr_min` (percent) or its mean response time `mrt` over
+# `mrt_max_ms`; the detector decides when one service breaches `consecutive_minutes`
+# consecutive minutes (a minute with no row, no traffic, breaks the run), and writes one
+# detection per episode: a decision less than `quiet_minutes` after the previous one, of any
+# service, extends the episode (src/grouping.rs). Leaving a limit out switches its KPI off.
+#
+# The values are generic, plausible defaults picked without looking at any incident: a 95%
+# success rate, a 5-second mean response time, two minutes of persistence, a quarter of an
+# hour of quiet. They exist so that the path runs end to end (replay, detection rows,
+# score). Choosing the limits is a later, separate step on train and tuning days.
+#
+# An experiment is this file: its name is the file name and its id a hash of its content
+# (pipelines/src/replayer/experiment.py). A changed value is a new experiment; add a new
+# file rather than editing one that has replay runs.
+
+[detector]
+algorithm = "static_threshold"
+sr_min = 95.0
+mrt_max_ms = 5000.0
+consecutive_minutes = 2
+quiet_minutes = 15

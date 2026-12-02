@@ -11,6 +11,15 @@
 //! anchor = "epoch"
 //! ```
 //!
+//! ```toml
+//! [detector]
+//! algorithm = "static_threshold"
+//! sr_min = 95.0
+//! mrt_max_ms = 5000.0
+//! consecutive_minutes = 2
+//! quiet_minutes = 15
+//! ```
+//!
 //! An unknown algorithm, a missing or invalid parameter and an unknown key are errors of the
 //! run, never a default: a typo must not become another experiment silently.
 //!
@@ -22,6 +31,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
 use crate::consumer::rfc3339;
+use crate::message::ReplayMessage;
+use crate::static_threshold::{StaticThreshold, StaticThresholdParams};
 
 /// The section of the experiment that configures this service.
 pub const SECTION: &str = "detector";
@@ -29,7 +40,7 @@ const MS_PER_S: i64 = 1000;
 
 /// The `detector` section, one variant per algorithm. The variant's name is the value of
 /// `algorithm` and the stage name of its detections.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "algorithm", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DetectorConfig {
     /// Follows the replay and detects nothing (delivery C of
@@ -38,6 +49,8 @@ pub enum DetectorConfig {
     /// The fixed-rate detector (`docs/scoring.md`): fires on a schedule, whatever the
     /// data.
     FixedRate(FixedRateParams),
+    /// A static threshold on the business KPIs (`static_threshold.rs`).
+    StaticThreshold(StaticThresholdParams),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -114,6 +127,7 @@ pub enum Detector {
     /// The skeleton, or no `detector` section: nothing is ever detected.
     Silent,
     FixedRate(FixedRate),
+    StaticThreshold(StaticThreshold),
 }
 
 impl Detector {
@@ -124,6 +138,9 @@ impl Detector {
             Some(DetectorConfig::FixedRate(params)) => {
                 Detector::FixedRate(FixedRate::new(*params, window_start_ms))
             }
+            Some(DetectorConfig::StaticThreshold(params)) => {
+                Detector::StaticThreshold(StaticThreshold::new(*params))
+            }
         }
     }
 
@@ -132,15 +149,17 @@ impl Detector {
         match self {
             Detector::Silent => "skeleton",
             Detector::FixedRate(_) => "fixed_rate",
+            Detector::StaticThreshold(_) => "static_threshold",
         }
     }
 
-    /// Called once per telemetry row of the run, with the replay clock after it; never on
-    /// the start message nor on the end marker.
-    pub fn observe(&mut self, clock_ms: i64) -> Option<Fired> {
+    /// Called once per telemetry row of the run, `message`, with the replay clock after it;
+    /// never on the start message nor on the end marker.
+    pub fn observe(&mut self, clock_ms: i64, message: &ReplayMessage) -> Option<Fired> {
         match self {
             Detector::Silent => None,
             Detector::FixedRate(fixed_rate) => fixed_rate.observe(clock_ms),
+            Detector::StaticThreshold(method) => method.observe(clock_ms, message),
         }
     }
 }
@@ -227,9 +246,26 @@ mod tests {
     fn fired_at(detector: &mut Detector, clocks: &[i64]) -> Vec<i64> {
         clocks
             .iter()
-            .filter_map(|clock| detector.observe(*clock))
+            .filter_map(|clock| detector.observe(*clock, &any_row()))
             .map(|fired| fired.detected_at_ms)
             .collect()
+    }
+
+    /// A telemetry row: the fixed rate reads none of it.
+    fn any_row() -> ReplayMessage {
+        let row = crate::message::MetricContainer {
+            timestamp: QUARTER / 1000,
+            cmdb_id: "Tomcat01".into(),
+            kpi_name: "OSLinux-CPU_CPU_CPUCpuUtil".into(),
+            value: 37.5,
+        };
+        ReplayMessage {
+            experiment_id: "8704edb991a5ef24".into(),
+            replay_run_id: "run-a".into(),
+            event_time_ms: QUARTER,
+            available_time_ms: QUARTER,
+            payload: crate::message::Payload::Row(crate::message::Row::MetricContainer(row)),
+        }
     }
 
     fn config_of(section: &str) -> Result<Option<DetectorConfig>, ConfigError> {
@@ -255,6 +291,49 @@ mod tests {
         assert_eq!(
             config,
             Ok(Some(DetectorConfig::FixedRate(params(1800, Anchor::Start))))
+        );
+    }
+
+    #[test]
+    fn static_threshold_is_selected_with_its_parameters_and_named_as_its_stage() {
+        let config = config_of(
+            r#"{"algorithm":"static_threshold","sr_min":95,"mrt_max_ms":5000,
+                "consecutive_minutes":2,"quiet_minutes":15}"#,
+        );
+        let Ok(Some(DetectorConfig::StaticThreshold(params))) = config else {
+            panic!("expected static_threshold, got {config:?}");
+        };
+        assert_eq!(params.limits.sr_min, Some(95.0));
+        assert_eq!(params.limits.mrt_max_ms, Some(5000.0));
+        assert_eq!(params.consecutive_minutes.get(), 2);
+        assert_eq!(params.quiet_minutes.get(), 15);
+        let detector = Detector::new(Some(&DetectorConfig::StaticThreshold(params)), QUARTER);
+        assert_eq!(detector.stage(), "static_threshold");
+    }
+
+    #[test]
+    fn unknown_key_of_static_threshold_is_refused_naming_it() {
+        let message = invalid(
+            r#"{"algorithm":"static_threshold","sr_min":95,"consecutive_minutes":2,
+                "quiet_minutes":15,"quiet_minute":3}"#,
+        );
+        assert!(
+            message.contains("unknown field `quiet_minute`"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn invalid_static_threshold_parameter_is_refused_naming_it() {
+        let message = invalid(
+            r#"{"algorithm":"static_threshold","mrt_max_ms":-1,"consecutive_minutes":2,
+                "quiet_minutes":15}"#,
+        );
+        assert!(message.starts_with("mrt_max_ms = -1"), "{message}");
+        let message = invalid(r#"{"algorithm":"static_threshold","sr_min":95,"quiet_minutes":15}"#);
+        assert!(
+            message.contains("missing field `consecutive_minutes`"),
+            "{message}"
         );
     }
 
@@ -400,25 +479,25 @@ mod tests {
     fn several_ticks_passed_between_two_messages_fire_once_for_the_latest() {
         let mut detector = fixed_rate(900, Anchor::Epoch, QUARTER - MINUTE);
         let late = QUARTER + 47 * MINUTE;
-        let fired = detector.observe(late).unwrap();
+        let fired = detector.observe(late, &any_row()).unwrap();
         assert_eq!(fired.detected_at_ms, late);
         assert_eq!(fired.evidence["tick"], "2021-03-04T02:45:00.000Z");
         // The next tick is the first one after the late message, not one of those skipped.
-        assert_eq!(detector.observe(QUARTER + 59 * MINUTE), None);
-        let next = detector.observe(QUARTER + 60 * MINUTE).unwrap();
+        assert_eq!(detector.observe(QUARTER + 59 * MINUTE, &any_row()), None);
+        let next = detector.observe(QUARTER + 60 * MINUTE, &any_row()).unwrap();
         assert_eq!(next.evidence["tick"], "2021-03-04T03:00:00.000Z");
     }
 
     #[test]
     fn evidence_names_the_tick_the_period_and_the_anchor() {
         let mut detector = fixed_rate(3600, Anchor::Epoch, QUARTER - MINUTE);
-        let fired = detector.observe(QUARTER + 250).unwrap();
+        let fired = detector.observe(QUARTER + 250, &any_row()).unwrap();
         assert_eq!(
             fired.evidence,
             json!({"tick": "2021-03-04T02:00:00.000Z", "period_s": 3600, "anchor": "epoch"})
         );
         let mut detector = fixed_rate(1800, Anchor::Start, QUARTER);
-        let fired = detector.observe(QUARTER + 30 * MINUTE).unwrap();
+        let fired = detector.observe(QUARTER + 30 * MINUTE, &any_row()).unwrap();
         assert_eq!(fired.evidence["anchor"], "start");
         assert_eq!(detector.stage(), "fixed_rate");
     }
