@@ -75,50 +75,55 @@ for the window before it inside its own run only.
 
 ## The weight of a false positive
 
-`w` is calibrated as NAB's standard profile is: it is the value at which a detector firing
-at random 10% of the time scores zero on average. Here the random detector draws once per
-minute, over the ten day scenarios. `just calibrate-nab` computes it and fails when the
-constant of the scoring module (`NAB_A_FP`) is not that value rounded to two decimals.
+**`w` = 1**: one false positive cancels one incident detected at once (`NAB_A_FP` in the
+scoring module). Decided by the owner on 2026-12-02, for this reason: a platform that pages
+an on-call engineer wrongly loses their trust, so a false alert must cost as much as a
+detection earns. A detector has to be right more often than wrong to score above zero.
 
-Measured on 2026-12-02 (10,000 draws, 136 incidents, 240 hours):
+It is the strictest weight NAB's formula allows: the paper bounds the false positive weight
+at 1 [1]. The owner's first position was 2 or more; 1 was kept because it stays inside the
+published method, and because some false positives of this dataset are not false (below).
 
-| step of the random detector | `w` | incidents it finds | its false positives |
+How the value was reached. NAB's own rule was tried first: the weight at which a detector
+firing at random 10% of the time scores zero on average. `just calibrate-nab` computes it.
+Measured on 2026-12-02 over the ten day scenarios (10,000 draws, 136 incidents, 240 hours):
+
+| step of the random detector | weight at which it scores zero | incidents it finds | its false positives |
 |---|---|---|---|
 | 30 seconds | 0.11 | 97% | 2,436 |
-| **1 minute (the one used)** | **0.18** | 83% | 1,212 |
+| 1 minute | 0.18 | 83% | 1,212 |
 | 5 minutes | 0.30 | 30% | 242 |
 
-So one false positive costs 0.18 of a perfect detection: between five and six false
-positives cancel one incident detected at once.
+That rule was dropped: at 0.18 a clock that fires every 15 minutes, reading no telemetry,
+scored 40, because it finds every incident with fewer detections than the random detector.
+Zero did not mean "knows nothing". The scores of the fixed-rate experiments on the ten day
+scenarios, computed from their measured parts:
 
-The owner's first position was a `w` of 2 or more, because a platform that pages an
-engineer wrongly loses their trust. The calibrated value was preferred because it has a
-rule behind it. The concern stands, and it is what NAB's stricter profile is for: a second
-profile can be added without changing this one.
+| `w` | every 15 min | every 30 min, from the replay's start | every 60 min |
+|---|---|---|---|
+| 0.18 | 40 | 16 | 9 |
+| 0.33 | −3 | −6 | −1 |
+| **1** | **−192** | **−101** | **−47** |
+| 2 | −474 | −243 | −116 |
+
+Every clock scores below zero from 0.33 on. At 1 they are far below: a result above zero
+is not explained by firing on a schedule, and no baseline row is needed to read it.
+
+What `w` = 1 means for a detector that finds all 136 incidents at once, by its false
+positives over the ten days: 10 (one a day) leave it at 96, 50 at 82, 204 (one an hour of
+normal period) at 25.
 
 ## What the score does not say
 
-- **The step sets `w`.** "10% of the time" needs a unit. One minute is the grain of the
-  labels and of the business KPIs; the table above shows how much another unit moves the
-  weight. NAB's unit is one data point.
-- **A clock does not score zero.** Measured on 2026-12-02, on the ten day scenarios:
-
-  | detector that reads no telemetry | score |
-  |---|---|
-  | fires at random 10% of the minutes | about 0 (by construction) |
-  | fires every 60 minutes | 9 |
-  | fires every 30 minutes, counted from the replay's start | 16 |
-  | fires every 15 minutes | 40 |
-
-  The calibration makes the *random* detector score zero. A clock whose period fits inside
-  the window finds every incident with fewer detections than the random one, and scores 40.
-  A method is worth something above 40, not above 0.
+- **Which part moved.** Two experiments with the same score can differ in everything: the
+  table keeps the detection rate, the delay and the false positives beside it.
 - **Some false positives are not false.** The telemetry holds failures that the labels do
-  not list (`docs/bank-dataset.md`): detecting one costs `w`. The score understates a good
-  detector by an amount nobody knows.
-- **`w` was computed on all ten days**, from the positions of the incidents only. It fits
-  no detector and reads no telemetry, but it is fixed before any method that reads
-  telemetry is scored, and is not changed after.
+  not list (`docs/bank-dataset.md`): detecting one costs a whole perfect detection. The
+  score understates a good detector by an amount nobody knows.
+- **The interval covers the incidents only** (above).
+- **`w` is frozen.** It was chosen on 2026-12-02 from the positions of the incidents of all
+  ten days and from the fixed-rate experiments, which read no telemetry. It is not changed
+  once a method that reads telemetry has been scored.
 
 ## Sources
 

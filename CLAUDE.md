@@ -57,7 +57,7 @@ Python trains and benchmarks; Rust serves. Why, and the build order:
 | replay scenarios (windows, expected incidents) | `scenarios/bank.toml`, written by `just scenarios`; the rules in `pipelines/src/scoring/scenarios.py` |
 | incidents and their labels | the dataset `bronze_labels_bank_incident` of the registry (from `record.csv`) |
 | metric definitions (window, delay, false positive, the score and its weights) | `pipelines/src/scoring/detection.py`, the ONE scoring module; the rules around it in the `rca-evaluation` skill |
-| the score of an experiment: formula, sources, calibration, limits | `docs/scoring.md` (a dated page; the code wins); `just calibrate-nab` recomputes the false positive weight |
+| the score of an experiment: formula, sources, calibration, limits | `docs/scoring.md` (a dated page; the code wins) |
 | experiments (the configurations under test) | `experiments/*.toml`; a file that has replay runs is not edited |
 | live models, thresholds, prompt versions | not created yet: the ONE config module the services and the backtest both import |
 | replay runs, their status and their detections | the Postgres tables `replay_run` and `detection` |

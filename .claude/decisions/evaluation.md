@@ -235,3 +235,34 @@ after a window costs less than a full one, both as NAB's code does.
   another is wanted.
 - The telemetry holds failures the labels do not list (`docs/bank-dataset.md`): a detection
   of one of them costs `w`. The score understates a good detector by an amount nobody knows.
+
+## 2026-12-02: The false positive weight of the score is 1, not the calibrated value
+
+**Problem**: the entry above calibrated `w` as NAB's standard profile does (a random
+detector scores zero) and got 0.18. Measured the same day, the fixed-rate experiment that
+fires every 15 minutes then scored 40 on the ten day scenarios: it finds every incident with
+fewer detections than the random detector. Zero did not mean "knows nothing", and a result
+still had to be read against a baseline, which is what the score was meant to end. Supersedes
+the calibration rule of the entry above; the formula and its other rules stand.
+**Decided** (the owner, 2026-12-02):
+- `w` = 1 (`NAB_A_FP`, `pipelines/src/scoring/detection.py`): one false positive cancels
+  one incident detected at once. The reason is operational: a platform that pages on-call
+  engineers wrongly loses their trust.
+- It is the strictest weight NAB's formula allows (the paper bounds it at 1), so the method
+  stays the published one.
+- `just calibrate-nab` stays as a report of the weight at which a random detector scores
+  zero; it no longer checks the constant.
+- Every fixed-rate experiment scores far below zero at this weight (`docs/scoring.md`):
+  a result above zero is not explained by firing on a schedule.
+- The weight is frozen from here: it is not changed once a method that reads telemetry has
+  been scored.
+**Rejected**:
+- 0.18, the calibrated value: a clock scores 40.
+- 0.33, the smallest weight at which every fixed-rate experiment scores below zero: it has a
+  rule behind it, but a detector with one false positive per hour of normal period would
+  still score 75 with every incident found at once, which does not answer the concern.
+- 2 or more (the owner's first position): outside the bound of NAB's formula, and each
+  failure the labels do not list would cost two perfect detections.
+**Open**: the failures the labels do not list now cost a full detection each. If an analysis
+of the false positives of a real method shows many of them are such failures, the answer is
+to report them apart, not to lower the weight after seeing results.
