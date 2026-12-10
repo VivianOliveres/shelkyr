@@ -108,7 +108,7 @@ traffic (about 1,230 of 1,440 minutes).
 |---|---|
 | 41 to 50 requests per minute per service on average, on a half-volume day. | `sr` moves in steps of about 2%: one failed request is a visible drop. `mrt` is a mean over a few dozen requests, so heavy-tailed and noisy. |
 | `sr` is below 100 on about 10 minutes of the day per service, `rr` on 9 to 14. | The success rate is almost always exactly 100: its spread is zero, a z-score is meaningless, and a **static threshold** is the natural test. This is the first method to try, and probably a strong one. |
-| Mean `mrt` differs by a factor 3 between services (about 750 to 2,200 ms). | Thresholds on response time are per service, never global. |
+| Mean `mrt` differs by a factor 3 between services (about 750 to 2,200 ms); the means are pulled up by the 60-second timeouts, and the medians differ by a factor 11 (82 to 904 ms over the four train days, measured on 2026-12-10). | One absolute limit on response time fits every service only where they all time out together (from about 10 s); under that it follows the slowest service. |
 | No row when there is no traffic. | Silence is not zero (see the trap in `docs/bank-dataset.md`): the detector decides what a missing minute means, and the stream has no clock message to tell late from missing (open point of the 2026-11-27 architecture entry). Container metrics arrive continuously, so the replay clock itself moves finely. |
 
 ### 3.3 What each component offers
@@ -577,7 +577,7 @@ small function behind them, so that the methods of the first wave differ by a fe
 
 | step | experiment | the question it answers |
 |---|---|---|
-| 0 | A static threshold on the business KPIs | How far does a fixed limit on `sr` and `mrt` go? (The fixed-rate clock is done: `docs/scoring.md`.) |
+| 0 | A static threshold on the business KPIs | How far does a fixed limit on `sr` and `mrt` go? (The fixed-rate clock is done: `docs/scoring.md`.) Measured on 2026-12-10, below. |
 | 1 | Robust z-score and CUSUM on the business KPIs only | **How many incidents are visible from the user side at all?** The ceiling of symptom-first detection, per reason and per component kind. |
 | 2 | Robust z-score on a curated list of resource KPIs per component, agreement rule per component | How many incidents are visible on their own component, and at what false positive cost? |
 | 3 | Same with plain z-score, EWMA, CUSUM, two-window test | Does the choice of test matter, or only the aggregation? |
@@ -589,6 +589,47 @@ small function behind them, so that the methods of the first wave differ by a fe
 
 Steps 1 and 2 are the two halves of the main design question (symptom-first or
 component-first, or the cascade of both), so they come before any refinement.
+
+### Step 0, measured on 2026-12-10
+
+Nine experiments (`experiments/static-threshold-*.toml`; the grid and its rule:
+`.claude/decisions/architecture.md`, 2026-12-10), each replayed on the day scenarios of the
+train and tuning days. No eval day was replayed. The values below are dated facts:
+`just aggregate <experiment> tuning` prints the current ones.
+
+| `sr_min` | `mrt_max_ms` | consecutive minutes | tuning score (95% interval over the incidents) | tuning found | tuning false positives | train score | train found | train false positives |
+|---|---|---|---|---|---|---|---|---|
+| 95 | off | 2 | 9.9 (2.0 to 19.8) | 5 of 50 | 0 | 4.6 | 3 of 43 | 2 |
+| 75 | off | 2 | 5.9 (0.0 to 13.9) | 3 of 50 | 0 | 6.9 | 3 of 43 | 0 |
+| 50 | off | 2 | 0.0 | 0 of 50 | 0 | 0.0 | 0 of 43 | 0 |
+| off | 5,000 | 2 | 13.2 (4.1 to 23.8) | 11 of 50 | 6 | -1.3 | 5 of 43 | 11 |
+| off | 10,000 | 2 | 5.4 (-0.6 to 12.3) | 4 of 50 | 2 | 2.3 | 2 of 43 | 2 |
+| off | 30,000 | 2 | 0.0 | 0 of 50 | 0 | 0.0 | 0 of 43 | 0 |
+| 95 | 5,000 | 1 | 4.1 (-6.1 to 15.3) | 11 of 50 | 16 | 0.3 | 8 of 43 | 16 |
+| 95 | 5,000 | 2 | 13.5 (4.1 to 24.4) | 11 of 50 | 6 | -1.3 | 6 of 43 | 13 |
+| 95 | 5,000 | 3 | 15.3 (5.2 to 26.3) | 11 of 50 | 4 | 4.4 | 6 of 43 | 8 |
+
+The answer to the step's question: a fixed limit goes as far as the Tomcat network faults
+and no further. Read on the best row (`static-threshold-sr95-mrt5000-c3`), all its
+detections on the seven days:
+
+- **What it finds**: 12 of its 17 matches are a network latency or packet loss fault on a
+  Tomcat, with every service breaching from the minute of t0 (12 of the 15 such incidents
+  of the seven days). The 5 others come from a run of `ServiceTest4` and the services slow
+  with it, start up to 11 minutes after t0 and are probably coincidences; they bring about
+  half of the tuning score.
+- **What it misses**: 60 of the 76 misses have no breaching minute in their window. No high
+  CPU incident is found (0 of 23), nor one on an IG or a Redis. Eight more are hidden by an
+  episode already open: one episode for the whole system (the 2026-12-02 grouping) absorbs
+  the next incident.
+- **Its false positives** (12) are all on `mrt` with `sr` at 100: seven on `ServiceTest4`
+  alone, two on minutes of two to seven requests, two system-wide slowdowns that neither
+  the labels nor the exclusions list (03-04 07:55, 03-10 17:33).
+- **Its floor on the delay** is three minutes: the persistence, since a row is available at
+  the end of its minute.
+- **Limits of the number**: the intervals of all nine overlap; the best row was chosen
+  among nine on the same tuning days, so its score is optimistic; on the train days it does
+  not clear zero. A second replay of 03-10 gave the same detections.
 
 ### What to read in each result
 
