@@ -392,3 +392,35 @@ recorded by Claude, not yet reviewed by the owner line by line.
   business KPIs or move to the KPIs of the components is the owner's call.
 - A method that must act on absence (silence) meets the open point of 2026-11-27 on a
   missing versus a late minute; this one does not.
+
+## 2026-12-10: The static threshold has one response-time limit for every service; its limits are chosen on a grid of nine experiments
+
+**Problem**: the 2026-12-02 entry on the static threshold left open whether `mrt_max_ms` is
+one value or one per service, "the owner's call before any tuning", and step 0 of
+`docs/anomaly-detector.md` needs limits chosen on data. A label-free profile of the
+business KPIs of the four train days (2026-12-10, not committed: a scratch script) showed:
+the medians of `mrt` go from 82 to 904 ms between services, and `ServiceTest4` is over
+1,000 ms in 47% of its minutes; from 10,000 ms up every service has about the same number
+of minutes over the limit (the 60-second timeouts hit all of them together); `sr` is close
+to binary (of 663 service-minutes under 100, 3 are at 99 or more), so limits of 99, 95 and
+90 select almost the same minutes. Proposed by Claude, decided by the owner on 2026-12-10.
+**Decided**:
+- One `mrt_max_ms` for every service. The detector's parameters stay as they are.
+- The limits are chosen among experiments fixed before any is scored, one file each
+  (`experiments/static-threshold-*.toml`), `quiet_minutes` 15 and `consecutive_minutes` 2:
+  `sr_min` alone at 95, 75 and 50; `mrt_max_ms` alone at 5,000, 10,000 and 30,000.
+- Then three more, written after those six are scored: the best `sr_min` with the best
+  `mrt_max_ms` at 2 consecutive minutes, and that pair at 1 and at 3.
+- Every experiment is replayed on the day scenarios of the train and tuning days. "Best" is
+  the score pooled on the tuning days (`just aggregate <experiment> tuning`); the train
+  days' result is reported beside it and decides nothing. No eval day is replayed.
+**Rejected**:
+- One limit per service: under 10,000 ms it is a hand-set form of what step 1 does (each
+  service against its own recent past), and it needs a change of the detector's parameters.
+- The full cross of the limits and of the persistence (22 experiments, about five hours of
+  replay): the extra cells are not expected to change the conclusion.
+- `sr_min` at 99 or 90, `mrt_max_ms` under 5,000: the same minutes as 95 for the first,
+  the normal state of `ServiceTest4` for the second.
+**Open**: what the tuning days' result says about spending more on the business KPIs or
+moving to the components (the open point of the 2026-12-02 entry): the owner's call once
+the nine are scored.
