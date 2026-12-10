@@ -1,0 +1,16 @@
+# The static threshold on the business KPIs (docs/anomaly-detector.md, 5.1;
+# service-anomaly-detector/src/static_threshold.rs), second part of the grid of
+# .claude/decisions/architecture.md, 2026-12-10: the two limits that scored best alone on
+# the tuning days (static-threshold-sr95, static-threshold-mrt5000), together, with
+# 2 consecutive breaching minute(s) before the method decides.
+#
+# An experiment is this file: its name is the file name and its id a hash of its content
+# (pipelines/src/replayer/experiment.py). A changed value is a new experiment; add a new
+# file rather than editing one that has replay runs.
+
+[detector]
+algorithm = "static_threshold"
+sr_min = 95.0
+mrt_max_ms = 5000.0
+consecutive_minutes = 2
+quiet_minutes = 15
