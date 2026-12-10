@@ -1,0 +1,15 @@
+# The static threshold on the business KPIs (docs/anomaly-detector.md, 5.1;
+# service-anomaly-detector/src/static_threshold.rs), one point of the grid of
+# .claude/decisions/architecture.md, 2026-12-10: the success rate alone, under 75 percent.
+# The other KPI is switched off by leaving its limit out. The grid was fixed before any of
+# its experiments was scored; the limit is chosen on the tuning days' pooled score.
+#
+# An experiment is this file: its name is the file name and its id a hash of its content
+# (pipelines/src/replayer/experiment.py). A changed value is a new experiment; add a new
+# file rather than editing one that has replay runs.
+
+[detector]
+algorithm = "static_threshold"
+sr_min = 75.0
+consecutive_minutes = 2
+quiet_minutes = 15
