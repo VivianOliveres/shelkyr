@@ -1,0 +1,1173 @@
+//! The robust z-score on the resource KPIs of the components (step 2 of
+//! `docs/anomaly-detector.md`; the design is `.claude/decisions/architecture.md`, 2026-12-11):
+//! a point of a series deviates when it is far from the recent past of that series, and a
+//! component is decided faulty when several series of one family deviate together.
+//!
+//! What it reads, and how:
+//! - `metric_container` rows only; every other row only moves the replay clock. A series is
+//!   (`cmdb_id`, `kpi_name`). It belongs to the family one of whose entries its `kpi_name`
+//!   ends with; a name that ends with no entry is ignored and keeps no state. A name cannot
+//!   end with entries of two families: the parameters refuse an entry that ends with an
+//!   entry of another family, since both are then suffixes of one name.
+//! - A point's time is the envelope's event time, never the row's source `timestamp`, whose
+//!   unit is the file's. A point whose event time is not after its series' last point is
+//!   ignored, neither scored nor stored: the stream is in available-time order, which for a
+//!   container metric is its event time, so it does not happen in a replay. A non-finite
+//!   value is not a point either.
+//! - The reference of a point at event time t is the earlier points of its series in
+//!   `[t - window, t)`: never the point itself, which joins the history after its test,
+//!   deviating or not. Older points are dropped. The centre is the reference median, the
+//!   scale `MAD_TO_SIGMA` x its median absolute deviation or, when that is 0,
+//!   `MEAN_AD_TO_SIGMA` x its mean absolute deviation from the median; when that is 0 too,
+//!   the reference is constant and the point is not scored. A median of an even count is
+//!   the mean of the two middle values. All of it is the offline test of
+//!   `pipelines/src/scoring/visibility.py` (`_reference_stats`), on a trailing window.
+//! - A point is scored once its series was first seen in this run `min_history_minutes`
+//!   before it, or longer, and its reference holds `min_points` points or more. It deviates
+//!   when `|value - median| / scale >= z_min`.
+//! - The decision time is the replay clock passed in. When a point deviates at clock c, c is
+//!   its series' latest deviation, and the component is decided faulty when at least
+//!   `agreeing_series` distinct series of that family on that component have a latest
+//!   deviation at or after `c - agreement_minutes`: the bound is included.
+//!
+//! The decisions go through the grouping layer (`grouping.rs`), one `Episodes` per component:
+//! a resource fault is local to its component, so two components open their own detections,
+//! and a fault sustained on one writes one row. The row names the component.
+//!
+//! A run starts with empty state: nothing is fitted offline, and nothing reads the wall clock.
+//! Every map is ordered: two replays of one window decide and write the same.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use serde::Deserialize;
+use serde_json::{Value as Json, json};
+
+use crate::consumer::rfc3339;
+use crate::detector::Fired;
+use crate::grouping::Episodes;
+use crate::message::{MetricContainer, Payload, ReplayMessage, Row};
+
+const MS_PER_MINUTE: i64 = 60_000;
+/// The factors that make the MAD and the mean absolute deviation estimate the standard
+/// deviation of normal data: the copies of `visibility.py`'s, held equal by
+/// `tests/contract.rs`.
+pub const MAD_TO_SIGMA: f64 = 1.4826;
+pub const MEAN_AD_TO_SIGMA: f64 = 1.2533;
+
+/// The parameters of `robust_z` in the experiment's `[detector]` section.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "RawParams")]
+pub struct RobustZParams {
+    /// A point deviates when its robust z is at or above it; above 0.
+    pub z_min: f64,
+    /// Distinct series of one family on one component that must agree; at least 1.
+    pub agreeing_series: u32,
+    /// How far behind the clock a latest deviation still agrees, bound included; at least 1.
+    pub agreement_minutes: u32,
+    /// The trailing window of the reference, in event time; at least 1.
+    pub window_minutes: u32,
+    /// Since the series' first point, before it is scored; at most `window_minutes`.
+    pub min_history_minutes: u32,
+    /// Points of the reference, before it is scored; at least 2.
+    pub min_points: u32,
+    /// Replay minutes without a decision on a component before its next is a new detection.
+    pub quiet_minutes: u32,
+    /// Family name to the KPI name suffixes of its series.
+    pub families: BTreeMap<String, Vec<String>>,
+}
+
+/// The section as written. The numbers are read as JSON values and checked by `TryFrom`, so
+/// that every refusal names its key: serde's own message for `0` or `2.5` names none.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawParams {
+    z_min: Json,
+    agreeing_series: Json,
+    agreement_minutes: Json,
+    window_minutes: Json,
+    min_history_minutes: Json,
+    min_points: Json,
+    quiet_minutes: Json,
+    families: BTreeMap<String, Vec<String>>,
+}
+
+/// A value the parameters cannot hold, named with the form expected.
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum ParamsError {
+    #[error("z_min = {0}: expected a number above 0")]
+    ZMin(String),
+    #[error("{key} = {found}: expected a whole number, at least {min}")]
+    Count {
+        key: &'static str,
+        found: String,
+        min: u32,
+    },
+    #[error(
+        "min_history_minutes = {history}: expected at most window_minutes ({window}); a longer \
+         history delays the first score and changes no reference"
+    )]
+    HistoryLongerThanWindow { history: u32, window: u32 },
+    #[error("families is empty: expected at least one family of KPI name suffixes")]
+    NoFamily,
+    #[error("a family is named \"\": expected a name")]
+    UnnamedFamily,
+    #[error("family {0} has no entry: expected at least one KPI name suffix")]
+    EmptyFamily(String),
+    #[error("family {0} has an empty entry: expected KPI name suffixes, none empty")]
+    EmptyEntry(String),
+    #[error(
+        "entry {entry} of family {family} ends with entry {suffix} of family {other}: a KPI \
+         name would belong to both; expected no entry to end with another family's"
+    )]
+    Overlap {
+        family: String,
+        entry: String,
+        other: String,
+        suffix: String,
+    },
+}
+
+impl TryFrom<RawParams> for RobustZParams {
+    type Error = ParamsError;
+
+    fn try_from(raw: RawParams) -> Result<Self, ParamsError> {
+        let params = Self {
+            z_min: z_min(&raw.z_min)?,
+            agreeing_series: count(&raw.agreeing_series, "agreeing_series", 1)?,
+            agreement_minutes: count(&raw.agreement_minutes, "agreement_minutes", 1)?,
+            window_minutes: count(&raw.window_minutes, "window_minutes", 1)?,
+            min_history_minutes: count(&raw.min_history_minutes, "min_history_minutes", 0)?,
+            min_points: count(&raw.min_points, "min_points", 2)?,
+            quiet_minutes: count(&raw.quiet_minutes, "quiet_minutes", 1)?,
+            families: raw.families,
+        };
+        if params.min_history_minutes > params.window_minutes {
+            return Err(ParamsError::HistoryLongerThanWindow {
+                history: params.min_history_minutes,
+                window: params.window_minutes,
+            });
+        }
+        check_families(&params.families)?;
+        Ok(params)
+    }
+}
+
+/// JSON holds no NaN nor infinity (serde_json refuses `1e400`): a number is finite.
+fn z_min(value: &Json) -> Result<f64, ParamsError> {
+    value
+        .as_f64()
+        .filter(|z| *z > 0.0)
+        .ok_or_else(|| ParamsError::ZMin(value.to_string()))
+}
+
+fn count(value: &Json, key: &'static str, min: u32) -> Result<u32, ParamsError> {
+    value
+        .as_u64()
+        .and_then(|number| u32::try_from(number).ok())
+        .filter(|number| *number >= min)
+        .ok_or_else(|| ParamsError::Count {
+            key,
+            found: value.to_string(),
+            min,
+        })
+}
+
+fn check_families(families: &BTreeMap<String, Vec<String>>) -> Result<(), ParamsError> {
+    if families.is_empty() {
+        return Err(ParamsError::NoFamily);
+    }
+    for (family, entries) in families {
+        if family.is_empty() {
+            return Err(ParamsError::UnnamedFamily);
+        }
+        if entries.is_empty() {
+            return Err(ParamsError::EmptyFamily(family.clone()));
+        }
+        if entries.iter().any(String::is_empty) {
+            return Err(ParamsError::EmptyEntry(family.clone()));
+        }
+    }
+    check_no_overlap(families)
+}
+
+/// No entry ends with an entry of another family. Within a family an overlap is harmless.
+fn check_no_overlap(families: &BTreeMap<String, Vec<String>>) -> Result<(), ParamsError> {
+    let entries: Vec<(&String, &String)> = families
+        .iter()
+        .flat_map(|(family, entries)| entries.iter().map(move |entry| (family, entry)))
+        .collect();
+    let overlap = entries
+        .iter()
+        .flat_map(|long| entries.iter().map(move |short| (long, short)))
+        .find(|((family, entry), (other, suffix))| family != other && entry.ends_with(*suffix));
+    match overlap {
+        None => Ok(()),
+        Some(((family, entry), (other, suffix))) => Err(ParamsError::Overlap {
+            family: (*family).clone(),
+            entry: (*entry).clone(),
+            other: (*other).clone(),
+            suffix: (*suffix).clone(),
+        }),
+    }
+}
+
+/// The median of `values`, reordered; None when there is none. Of an even count, the mean of
+/// the two middle values, as Polars computes it.
+fn median(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let (middle, odd) = (values.len() / 2, values.len() % 2 == 1);
+    let (lower, upper, _) = values.select_nth_unstable_by(middle, f64::total_cmp);
+    if odd {
+        return Some(*upper);
+    }
+    let below = lower.iter().copied().max_by(f64::total_cmp)?;
+    Some((below + *upper) / 2.0)
+}
+
+/// The centre and the scale of a reference, as `visibility.py`'s `_reference_stats`; None
+/// when the reference is empty or constant.
+fn centre_and_scale(reference: impl Iterator<Item = f64>) -> Option<(f64, f64)> {
+    let mut values: Vec<f64> = reference.collect();
+    let centre = median(&mut values)?;
+    let mut spread: Vec<f64> = values.iter().map(|value| (value - centre).abs()).collect();
+    // Summed before the MAD reorders them: the same sum every run, in the stream's order.
+    let mean_ad = spread.iter().sum::<f64>() / spread.len() as f64;
+    let mad = median(&mut spread)?;
+    if mad > 0.0 {
+        return Some((centre, MAD_TO_SIGMA * mad));
+    }
+    (mean_ad > 0.0).then_some((centre, MEAN_AD_TO_SIGMA * mean_ad))
+}
+
+/// What decides whether one point is scored and deviates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PointTest {
+    z_min: f64,
+    window_ms: i64,
+    min_history_ms: i64,
+    min_points: usize,
+}
+
+/// A point scored against its reference.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Robust {
+    median: f64,
+    scale: f64,
+    z: f64,
+}
+
+/// The latest deviating point of a series.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Deviation {
+    /// The replay clock when it deviated: the decision time.
+    clock_ms: i64,
+    event_ms: i64,
+    value: f64,
+    robust: Robust,
+}
+
+impl Deviation {
+    fn evidence(&self, kpi_name: &str) -> Json {
+        json!({
+            "kpi_name": kpi_name,
+            "value": self.value,
+            "median": self.robust.median,
+            "scale": self.robust.scale,
+            "z": self.robust.z,
+            "deviated_at": rfc3339(self.clock_ms),
+            "event_time": rfc3339(self.event_ms),
+        })
+    }
+}
+
+/// One series of one component.
+#[derive(Clone, Debug, PartialEq)]
+struct Series {
+    /// Its index in `RobustZ::families`.
+    family: usize,
+    /// The event time of its first point in this run.
+    first_seen_ms: i64,
+    /// (event time, value), in increasing event time, none older than the window before the
+    /// latest.
+    points: VecDeque<(i64, f64)>,
+    latest_deviation: Option<Deviation>,
+}
+
+impl Series {
+    fn new(family: usize, first_seen_ms: i64) -> Self {
+        Self {
+            family,
+            first_seen_ms,
+            points: VecDeque::new(),
+            latest_deviation: None,
+        }
+    }
+
+    /// The point at `event_ms`, scored against the reference before it when the series has
+    /// the history and the points, then stored. A point not after the last is ignored.
+    fn add(&mut self, test: &PointTest, event_ms: i64, value: f64) -> Option<Robust> {
+        if self
+            .points
+            .back()
+            .is_some_and(|(last, _)| *last >= event_ms)
+        {
+            return None;
+        }
+        let oldest = event_ms.saturating_sub(test.window_ms);
+        while self.points.front().is_some_and(|(at, _)| *at < oldest) {
+            self.points.pop_front();
+        }
+        let scored = self.has_history(test, event_ms).then(|| self.score(value));
+        self.points.push_back((event_ms, value));
+        scored.flatten()
+    }
+
+    fn has_history(&self, test: &PointTest, event_ms: i64) -> bool {
+        event_ms.saturating_sub(self.first_seen_ms) >= test.min_history_ms
+            && self.points.len() >= test.min_points
+    }
+
+    fn score(&self, value: f64) -> Option<Robust> {
+        let (median, scale) = centre_and_scale(self.points.iter().map(|(_, value)| *value))?;
+        let z = (value - median).abs() / scale;
+        Some(Robust { median, scale, z })
+    }
+}
+
+/// The series of one component, by KPI name.
+type Component = BTreeMap<String, Series>;
+
+/// The series of `family` in `component` whose latest deviation is at `since_ms` or later, in
+/// KPI name order.
+fn deviating_since(
+    component: &Component,
+    family: usize,
+    since_ms: i64,
+) -> Vec<(&String, &Deviation)> {
+    component
+        .iter()
+        .filter(|(_, series)| series.family == family)
+        .filter_map(|(kpi, series)| series.latest_deviation.as_ref().map(|dev| (kpi, dev)))
+        .filter(|(_, deviation)| deviation.clock_ms >= since_ms)
+        .collect()
+}
+
+/// A point of a series, from one row, and the replay clock after it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Point {
+    event_ms: i64,
+    clock_ms: i64,
+    value: f64,
+}
+
+/// The method of the experiment: the point test per series, the agreement per component and
+/// family, then one episode per component.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RobustZ {
+    test: PointTest,
+    agreeing: usize,
+    agreement_ms: i64,
+    quiet_ms: i64,
+    /// (name, entries), in name order: a family is its index here.
+    families: Vec<(String, Vec<String>)>,
+    components: BTreeMap<String, Component>,
+    /// The episodes of each component that has decided.
+    episodes: BTreeMap<String, Episodes>,
+}
+
+impl RobustZ {
+    pub fn new(params: &RobustZParams) -> Self {
+        let minutes = |count: u32| i64::from(count) * MS_PER_MINUTE;
+        Self {
+            test: PointTest {
+                z_min: params.z_min,
+                window_ms: minutes(params.window_minutes),
+                min_history_ms: minutes(params.min_history_minutes),
+                // A u32 fits a usize on every target this service builds for.
+                min_points: usize::try_from(params.min_points).unwrap_or(usize::MAX),
+            },
+            agreeing: usize::try_from(params.agreeing_series).unwrap_or(usize::MAX),
+            agreement_ms: minutes(params.agreement_minutes),
+            quiet_ms: minutes(params.quiet_minutes),
+            families: params.families.clone().into_iter().collect(),
+            components: BTreeMap::new(),
+            episodes: BTreeMap::new(),
+        }
+    }
+
+    /// A detection at `clock_ms`, the replay clock after `message`, when its point deviates,
+    /// completes an agreement on its component and opens a new episode there.
+    pub fn observe(&mut self, clock_ms: i64, message: &ReplayMessage) -> Option<Fired> {
+        let Payload::Row(Row::MetricContainer(row)) = &message.payload else {
+            return None;
+        };
+        if !row.value.is_finite() {
+            return None;
+        }
+        let family = self.family_of(&row.kpi_name)?;
+        let point = Point {
+            event_ms: message.event_time_ms,
+            clock_ms,
+            value: row.value,
+        };
+        if !self.deviates(row, family, point) {
+            return None;
+        }
+        let since_ms = clock_ms.saturating_sub(self.agreement_ms);
+        let agreeing = deviating_since(self.components.get(&row.cmdb_id)?, family, since_ms);
+        if agreeing.len() < self.agreeing {
+            return None;
+        }
+        let evidence = self.evidence(family, &agreeing);
+        self.opens(&row.cmdb_id, clock_ms).then(|| Fired {
+            detected_at_ms: clock_ms,
+            component: Some(row.cmdb_id.clone()),
+            evidence,
+        })
+    }
+
+    /// A decision on `cmdb_id` at `clock_ms`: true when it opens an episode of that component.
+    fn opens(&mut self, cmdb_id: &str, clock_ms: i64) -> bool {
+        let quiet_ms = self.quiet_ms;
+        self.episodes
+            .entry(cmdb_id.to_owned())
+            .or_insert_with(|| Episodes::new(quiet_ms))
+            .decide(clock_ms)
+    }
+
+    /// The family of a KPI name: the first, in name order, with an entry it ends with.
+    fn family_of(&self, kpi_name: &str) -> Option<usize> {
+        self.families.iter().position(|(_, entries)| {
+            entries
+                .iter()
+                .any(|entry| kpi_name.ends_with(entry.as_str()))
+        })
+    }
+
+    /// Whether the point of `row`'s series deviates; its deviation is then recorded.
+    fn deviates(&mut self, row: &MetricContainer, family: usize, point: Point) -> bool {
+        let component = self.components.entry(row.cmdb_id.clone()).or_default();
+        let series = component
+            .entry(row.kpi_name.clone())
+            .or_insert_with(|| Series::new(family, point.event_ms));
+        let Some(robust) = series.add(&self.test, point.event_ms, point.value) else {
+            return false;
+        };
+        if robust.z < self.test.z_min {
+            return false;
+        }
+        series.latest_deviation = Some(Deviation {
+            clock_ms: point.clock_ms,
+            event_ms: point.event_ms,
+            value: point.value,
+            robust,
+        });
+        true
+    }
+
+    fn evidence(&self, family: usize, agreeing: &[(&String, &Deviation)]) -> Json {
+        let series: Vec<Json> = agreeing
+            .iter()
+            .map(|(kpi, deviation)| deviation.evidence(kpi))
+            .collect();
+        json!({
+            "family": self.families.get(family).map(|(name, _)| name.as_str()),
+            "series": series,
+            "z_min": self.test.z_min,
+            "agreeing_series": self.agreeing,
+            "agreement_minutes": self.agreement_ms / MS_PER_MINUTE,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detector::{ConfigError, Detector, DetectorConfig, parse_config};
+    use crate::message::TraceSpan;
+
+    const SECOND: i64 = 1_000;
+    const MINUTE: i64 = 60_000;
+    /// 2021-03-04T02:00:00Z.
+    const T: i64 = 1_614_823_200_000;
+    const TOMCAT: &str = "Tomcat01";
+    const MG: &str = "MG01";
+    const USER_TIME: &str = "OSLinux-CPU_CPU_CPUUserTime";
+    const JVM_CPU: &str = "JVM-Operating System_7779_JVM_JVM_CPULoad";
+    const USED_MEM: &str = "OSLinux-OSLinux_MEMORY_MEMORY_MEMUsedMemPerc";
+    const FS_USED: &str = "OSLinux-OSLinux_FILESYSTEM_-tomcat_FSUsedSpace";
+    const NOT_LISTED: &str = "OSLinux-OSLinux_NETWORK_ens160_NETBandwidthUtil";
+    /// Seconds between two points of a baseline: the irregular cadence of the dataset.
+    const CADENCE_S: [i64; 6] = [60, 300, 120, 180, 90, 240];
+    /// The values of a baseline, in turn. Over 13 points: median 40.0, MAD 0.3.
+    const LEVELS: [f64; 6] = [40.0, 41.5, 39.2, 40.8, 40.3, 39.7];
+    /// A baseline of 13 points from T ends 33 minutes after it: past the 30 of history.
+    const BASELINE_POINTS: usize = 13;
+    /// A minute after the last point of a baseline from T.
+    const AFTER: i64 = T + 34 * MINUTE;
+    /// Far from a baseline: z of about 124.
+    const SPIKE: f64 = 95.0;
+
+    fn families() -> BTreeMap<String, Vec<String>> {
+        let family = |name: &str, entries: &[&str]| {
+            let entries = entries.iter().map(|entry| (*entry).to_owned()).collect();
+            (name.to_owned(), entries)
+        };
+        BTreeMap::from([
+            family(
+                "cpu",
+                &["CPU_CPU_CPUUserTime", "CPU_CPU_CPUCpuUtil", "_JVM_CPULoad"],
+            ),
+            family("disk_space", &["_FSUsedSpace", "_FSCapacity"]),
+            family("memory", &["MEMORY_MEMORY_MEMUsedMemPerc"]),
+        ])
+    }
+
+    fn params() -> RobustZParams {
+        RobustZParams {
+            z_min: 10.0,
+            agreeing_series: 2,
+            agreement_minutes: 3,
+            window_minutes: 60,
+            min_history_minutes: 30,
+            min_points: 10,
+            quiet_minutes: 15,
+            families: families(),
+        }
+    }
+
+    /// A container metric row as the stream carries it: the source timestamp in seconds,
+    /// available at its event time.
+    fn metric(component: &str, kpi_name: &str, event_ms: i64, value: f64) -> ReplayMessage {
+        let row = MetricContainer {
+            timestamp: event_ms / 1000,
+            cmdb_id: component.into(),
+            kpi_name: kpi_name.into(),
+            value,
+        };
+        ReplayMessage {
+            experiment_id: "8704edb991a5ef24".into(),
+            replay_run_id: "run-a".into(),
+            event_time_ms: event_ms,
+            available_time_ms: event_ms,
+            payload: Payload::Row(Row::MetricContainer(row)),
+        }
+    }
+
+    /// `count` ordinary points of a series from `start`, on the irregular cadence.
+    fn baseline(component: &str, kpi_name: &str, start: i64, count: usize) -> Vec<ReplayMessage> {
+        let times = (0..count).scan(start, |at, index| {
+            let now = *at;
+            *at += CADENCE_S[index % CADENCE_S.len()] * SECOND;
+            Some(now)
+        });
+        times
+            .zip(LEVELS.iter().cycle())
+            .map(|(at, value)| metric(component, kpi_name, at, *value))
+            .collect()
+    }
+
+    /// The baselines from T of `series` (component, KPI name), in available-time order.
+    fn baselines(series: &[(&str, &str)]) -> Vec<ReplayMessage> {
+        let mut all: Vec<ReplayMessage> = series
+            .iter()
+            .flat_map(|(component, kpi)| baseline(component, kpi, T, BASELINE_POINTS))
+            .collect();
+        all.sort_by_key(|message| message.available_time_ms);
+        all
+    }
+
+    /// What `method` fires on `messages`, the clock being each message's available time.
+    fn feed(method: &mut RobustZ, messages: &[ReplayMessage]) -> Vec<Fired> {
+        messages
+            .iter()
+            .filter_map(|message| method.observe(message.available_time_ms, message))
+            .collect()
+    }
+
+    /// A method of `params` that has read the baselines of `series`, firing nothing.
+    fn warmed_with(params: &RobustZParams, series: &[(&str, &str)]) -> RobustZ {
+        let mut method = RobustZ::new(params);
+        assert_eq!(feed(&mut method, &baselines(series)), []);
+        method
+    }
+
+    fn warmed(series: &[(&str, &str)]) -> RobustZ {
+        warmed_with(&params(), series)
+    }
+
+    /// The clocks and components of what `method` fires on `messages`.
+    fn fired(method: &mut RobustZ, messages: &[ReplayMessage]) -> Vec<(i64, Option<String>)> {
+        feed(method, messages)
+            .into_iter()
+            .map(|fired| (fired.detected_at_ms, fired.component))
+            .collect()
+    }
+
+    fn tomcat_at(at: i64) -> (i64, Option<String>) {
+        (at, Some(TOMCAT.to_owned()))
+    }
+
+    // The configuration.
+
+    /// The section of the experiment's canonical JSON, with `changes` applied: a value
+    /// replaces a key's, None removes it.
+    fn section(changes: &[(&str, Option<Json>)]) -> Json {
+        let mut section = json!({
+            "algorithm": "robust_z", "z_min": 10.0, "agreeing_series": 2,
+            "agreement_minutes": 3, "window_minutes": 60, "min_history_minutes": 30,
+            "min_points": 10, "quiet_minutes": 15,
+            "families": {"cpu": ["CPU_CPU_CPUUserTime", "_JVM_CPULoad"],
+                         "disk_space": ["_FSUsedSpace", "_FSCapacity"]},
+        });
+        for (key, value) in changes {
+            match value {
+                Some(value) => section[*key] = value.clone(),
+                None => drop(section.as_object_mut().unwrap().remove(*key)),
+            }
+        }
+        section
+    }
+
+    fn config_of(section: &Json) -> Result<Option<DetectorConfig>, ConfigError> {
+        parse_config(&json!({"name": "x", "detector": section}).to_string())
+    }
+
+    fn refused(changes: &[(&str, Option<Json>)]) -> String {
+        match config_of(&section(changes)) {
+            Err(ConfigError::Invalid(message)) => message,
+            other => panic!("{changes:?}: expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn robust_z_is_selected_with_its_parameters_and_named_as_its_stage() {
+        let config = config_of(&section(&[]));
+        let Ok(Some(DetectorConfig::RobustZ(read))) = config else {
+            panic!("expected robust_z, got {config:?}");
+        };
+        let counts = (
+            read.agreeing_series,
+            read.agreement_minutes,
+            read.window_minutes,
+            read.min_history_minutes,
+            read.min_points,
+            read.quiet_minutes,
+        );
+        assert_eq!((read.z_min, counts), (10.0, (2, 3, 60, 30, 10, 15)));
+        let cpu = ["CPU_CPU_CPUUserTime", "_JVM_CPULoad"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(read.families.get("cpu"), Some(&cpu));
+        assert_eq!(read.families.len(), 2);
+        let detector = Detector::new(Some(&DetectorConfig::RobustZ(read)), T);
+        assert_eq!(detector.stage(), "robust_z");
+    }
+
+    #[test]
+    fn each_invalid_number_is_refused_naming_its_key() {
+        let invalid = [
+            ("z_min", vec![json!(0), json!(-1.5), json!("10")]),
+            ("agreeing_series", vec![json!(0), json!(2.5), json!("2")]),
+            ("agreement_minutes", vec![json!(0), json!(-3)]),
+            ("window_minutes", vec![json!(0), json!(4_294_967_296_u64)]),
+            ("min_history_minutes", vec![json!(-1), json!(1.5)]),
+            ("min_points", vec![json!(0), json!(1)]),
+            ("quiet_minutes", vec![json!(0), json!(null)]),
+        ];
+        let cases = invalid
+            .into_iter()
+            .flat_map(|(key, values)| values.into_iter().map(move |value| (key, value)));
+        for (key, value) in cases {
+            let message = refused(&[(key, Some(value.clone()))]);
+            let expected = format!("{key} = {value}: expected");
+            assert!(message.starts_with(&expected), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_lowest_values_allowed_are_accepted() {
+        let lowest = [
+            ("z_min", json!(0.001)),
+            ("agreeing_series", json!(1)),
+            ("agreement_minutes", json!(1)),
+            ("window_minutes", json!(1)),
+            ("min_history_minutes", json!(0)),
+            ("min_points", json!(2)),
+            ("quiet_minutes", json!(1)),
+        ];
+        let changes: Vec<(&str, Option<Json>)> = lowest
+            .into_iter()
+            .map(|(key, value)| (key, Some(value)))
+            .collect();
+        assert!(matches!(config_of(&section(&changes)), Ok(Some(_))));
+    }
+
+    #[test]
+    fn a_history_may_equal_the_window_but_not_exceed_it() {
+        let equal = [("min_history_minutes", Some(json!(60)))];
+        assert!(matches!(config_of(&section(&equal)), Ok(Some(_))));
+        let message = refused(&[("min_history_minutes", Some(json!(61)))]);
+        assert!(
+            message.starts_with("min_history_minutes = 61: expected at most window_minutes (60)"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_or_missing_key_is_refused_naming_it() {
+        let message = refused(&[("z_mim", Some(json!(10)))]);
+        assert!(message.contains("unknown field `z_mim`"), "{message}");
+        for key in ["z_min", "min_history_minutes", "families"] {
+            let message = refused(&[(key, None)]);
+            assert!(
+                message.contains(&format!("missing field `{key}`")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn families_without_a_family_an_entry_or_a_name_are_refused() {
+        let cases = [
+            (json!({}), "families is empty"),
+            (json!({"cpu": []}), "family cpu has no entry"),
+            (
+                json!({"cpu": ["_JVM_CPULoad", ""]}),
+                "family cpu has an empty entry",
+            ),
+            (json!({"": ["_JVM_CPULoad"]}), "a family is named \"\""),
+            (json!({"cpu": "_JVM_CPULoad"}), "expected a sequence"),
+        ];
+        for (families, expected) in cases {
+            let message = refused(&[("families", Some(families))]);
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+
+    #[test]
+    fn an_entry_ending_with_an_entry_of_another_family_is_refused_naming_both() {
+        let overlapping = json!({"cpu": ["_CPULoad"], "jvm": ["_GC", "_JVM_CPULoad"]});
+        let message = refused(&[("families", Some(overlapping))]);
+        assert!(
+            message.starts_with(
+                "entry _JVM_CPULoad of family jvm ends with entry _CPULoad of family cpu"
+            ),
+            "{message}"
+        );
+        let same_family = json!({"cpu": ["_CPULoad", "_JVM_CPULoad"], "jvm": ["_GC"]});
+        assert!(matches!(
+            config_of(&section(&[("families", Some(same_family))])),
+            Ok(Some(_))
+        ));
+    }
+
+    #[test]
+    fn a_number_json_cannot_hold_refuses_the_whole_configuration() {
+        // What makes every z_min read finite: serde_json refuses it before any check.
+        let text = section(&[])
+            .to_string()
+            .replace("\"z_min\":10.0", "\"z_min\":1e400");
+        assert!(text.contains("1e400"), "{text}");
+        let config = parse_config(&format!(r#"{{"name":"x","detector":{text}}}"#));
+        assert!(matches!(config, Err(ConfigError::NotJson(_))), "{config:?}");
+    }
+
+    // The centre and the scale.
+
+    #[test]
+    fn median_of_an_even_count_is_the_mean_of_the_two_middle_values() {
+        assert_eq!(median(&mut [10.0, 1.0, 4.0, 2.0]), Some(3.0));
+        assert_eq!(median(&mut [7.0, 1.0, 4.0]), Some(4.0));
+        assert_eq!(median(&mut [2.5]), Some(2.5));
+        assert_eq!(median(&mut []), None);
+    }
+
+    #[test]
+    fn scale_is_1_4826_times_the_mad_when_the_mad_is_above_zero() {
+        // Polars on [1, 2, 4, 10]: median 3, deviations 2, 1, 1, 7, MAD 1.5.
+        let (centre, scale) = centre_and_scale([1.0, 2.0, 4.0, 10.0].into_iter()).unwrap();
+        assert_eq!(centre, 3.0);
+        assert!((scale - 2.2239).abs() < 1e-12, "{scale}");
+    }
+
+    #[test]
+    fn scale_is_1_2533_times_the_mean_deviation_when_the_mad_is_zero() {
+        // Deviations 0, 0, 0, 0, 4: MAD 0, mean absolute deviation 0.8.
+        let (centre, scale) = centre_and_scale([5.0, 5.0, 9.0, 5.0, 5.0].into_iter()).unwrap();
+        assert_eq!(centre, 5.0);
+        assert!((scale - 1.002_64).abs() < 1e-12, "{scale}");
+    }
+
+    #[test]
+    fn a_constant_or_empty_reference_has_no_scale() {
+        assert_eq!(centre_and_scale([7.0; 10].into_iter()), None);
+        assert_eq!(centre_and_scale(std::iter::empty()), None);
+    }
+
+    // The point test of one series.
+
+    fn point_test() -> PointTest {
+        PointTest {
+            z_min: 10.0,
+            window_ms: 60 * MINUTE,
+            min_history_ms: 30 * MINUTE,
+            min_points: 10,
+        }
+    }
+
+    /// A series that has stored `points` (event time, value), first seen at the first one.
+    fn series_of(points: &[(i64, f64)]) -> Series {
+        let mut series = Series::new(0, points[0].0);
+        for (at, value) in points {
+            series.add(&point_test(), *at, *value);
+        }
+        series
+    }
+
+    /// The values 1 to 10, two minutes apart from T.
+    fn one_to_ten() -> Vec<(i64, f64)> {
+        (0..10)
+            .map(|index| (T + index * 2 * MINUTE, (index + 1) as f64))
+            .collect()
+    }
+
+    #[test]
+    fn a_point_is_scored_on_the_points_before_it_then_joins_them() {
+        let mut series = series_of(&one_to_ten());
+        // Median 5.5, MAD 2.5: with the point itself the median would be 6.
+        let scored = series.add(&point_test(), T + 30 * MINUTE, 100.0).unwrap();
+        assert_eq!(scored.median, 5.5);
+        assert!((scored.scale - 3.7065).abs() < 1e-12, "{scored:?}");
+        assert!((scored.z - 94.5 / 3.7065).abs() < 1e-9, "{scored:?}");
+        // It deviated, and it is in the reference of the next point all the same.
+        let next = series.add(&point_test(), T + 31 * MINUTE, 5.0).unwrap();
+        assert_eq!((next.median, series.points.len()), (6.0, 12));
+    }
+
+    #[test]
+    fn the_mean_deviation_branch_scores_a_point_by_hand() {
+        // Nine 5s and one 9: MAD 0, mean absolute deviation 0.4, scale 0.50132.
+        let mut points: Vec<(i64, f64)> = (0..10).map(|i| (T + i * 2 * MINUTE, 5.0)).collect();
+        points[4].1 = 9.0;
+        let scored = series_of(&points)
+            .add(&point_test(), T + 30 * MINUTE, 10.0)
+            .unwrap();
+        assert_eq!(scored.median, 5.0);
+        assert!((scored.scale - 0.501_32).abs() < 1e-12, "{scored:?}");
+        assert!((scored.z - 5.0 / 0.501_32).abs() < 1e-9, "{scored:?}");
+    }
+
+    #[test]
+    fn a_constant_reference_is_not_scored() {
+        let points: Vec<(i64, f64)> = (0..10).map(|i| (T + i * 2 * MINUTE, 7.0)).collect();
+        let mut series = series_of(&points);
+        assert_eq!(series.add(&point_test(), T + 30 * MINUTE, 1000.0), None);
+        assert_eq!(series.points.len(), 11, "stored all the same");
+    }
+
+    #[test]
+    fn no_score_before_the_history_even_with_the_points() {
+        // Twelve points from T, a minute apart: enough points, not enough history.
+        let points: Vec<(i64, f64)> = (0..12)
+            .map(|i| (T + i * MINUTE, LEVELS[i as usize % 6]))
+            .collect();
+        let mut series = series_of(&points);
+        assert_eq!(series.add(&point_test(), T + 30 * MINUTE - 1, 40.0), None);
+        assert!(series.add(&point_test(), T + 30 * MINUTE, 40.0).is_some());
+    }
+
+    #[test]
+    fn no_score_under_the_points_even_with_the_history() {
+        let mut series = series_of(&one_to_ten()[..9]);
+        assert_eq!(series.add(&point_test(), T + 40 * MINUTE, 3.0), None);
+        // That point made ten.
+        assert!(series.add(&point_test(), T + 41 * MINUTE, 3.0).is_some());
+    }
+
+    #[test]
+    fn points_older_than_the_window_leave_the_reference_and_the_memory() {
+        // Ten points from T, a minute apart; the next one is an hour after the first.
+        let points: Vec<(i64, f64)> = (0..10)
+            .map(|i| (T + i * MINUTE, LEVELS[i as usize % 6]))
+            .collect();
+        let mut at_bound = series_of(&points);
+        assert!(
+            at_bound.add(&point_test(), T + 60 * MINUTE, 40.0).is_some(),
+            "T is in"
+        );
+        let mut past = series_of(&points);
+        assert_eq!(
+            past.add(&point_test(), T + 60 * MINUTE + 1, 40.0),
+            None,
+            "T is out"
+        );
+        assert_eq!(past.points.front(), Some(&(T + MINUTE, LEVELS[1])));
+        assert_eq!(past.points.len(), 10);
+    }
+
+    #[test]
+    fn a_point_not_after_its_series_last_is_ignored() {
+        let mut series = series_of(&one_to_ten());
+        let last = T + 18 * MINUTE;
+        for at in [last, last - MINUTE] {
+            assert_eq!(series.add(&point_test(), at, 99.0), None);
+            assert_eq!(series.points.len(), 10, "{at}");
+        }
+        assert_eq!(series.points.back(), Some(&(last, 10.0)));
+    }
+
+    // The method: which rows, which series, the agreement, the episodes.
+
+    #[test]
+    fn a_kpi_name_in_no_family_is_ignored_and_keeps_no_state() {
+        let mut method = warmed(&[(TOMCAT, NOT_LISTED)]);
+        let spikes = [metric(TOMCAT, NOT_LISTED, AFTER, SPIKE)];
+        assert_eq!(feed(&mut method, &spikes), []);
+        assert!(method.components.is_empty());
+    }
+
+    #[test]
+    fn a_family_is_the_one_whose_entry_ends_the_kpi_name() {
+        let method = RobustZ::new(&params());
+        assert_eq!(method.family_of(JVM_CPU), Some(0));
+        assert_eq!(method.family_of(FS_USED), Some(1));
+        assert_eq!(method.family_of(USED_MEM), Some(2));
+        assert_eq!(method.family_of("OSLinux-CPU_CPU_CPUUserTime_total"), None);
+        assert_eq!(method.family_of(NOT_LISTED), None);
+    }
+
+    #[test]
+    fn rows_of_other_signals_change_nothing() {
+        let span = TraceSpan {
+            timestamp: T,
+            cmdb_id: TOMCAT.into(),
+            parent_id: "f2c1b0e7a9d84c3b".into(),
+            span_id: "1a2b3c4d5e6f7081".into(),
+            trace_id: "9e8d7c6b5a493827".into(),
+            duration: 250,
+        };
+        let mut message = metric(TOMCAT, USER_TIME, T, 40.0);
+        message.payload = Payload::Row(Row::TraceSpan(span));
+        let mut method = RobustZ::new(&params());
+        assert_eq!(method.observe(T, &message), None);
+        assert!(method.components.is_empty());
+    }
+
+    #[test]
+    fn two_series_of_one_family_on_one_component_agree_up_to_the_bound() {
+        let series = [(TOMCAT, USER_TIME), (TOMCAT, JVM_CPU)];
+        let mut method = warmed(&series);
+        let spikes = [
+            metric(TOMCAT, USER_TIME, AFTER, SPIKE),
+            metric(TOMCAT, JVM_CPU, AFTER + 3 * MINUTE, SPIKE),
+        ];
+        assert_eq!(fired(&mut method, &spikes), [tomcat_at(AFTER + 3 * MINUTE)]);
+        let mut method = warmed(&series);
+        let spikes = [
+            metric(TOMCAT, USER_TIME, AFTER, SPIKE),
+            metric(TOMCAT, JVM_CPU, AFTER + 3 * MINUTE + 1, SPIKE),
+        ];
+        assert_eq!(fired(&mut method, &spikes), []);
+    }
+
+    #[test]
+    fn one_series_deviating_twice_is_not_two() {
+        let mut method = warmed(&[(TOMCAT, USER_TIME), (TOMCAT, JVM_CPU)]);
+        let spikes = [
+            metric(TOMCAT, USER_TIME, AFTER, SPIKE),
+            metric(TOMCAT, USER_TIME, AFTER + MINUTE, SPIKE),
+        ];
+        assert_eq!(fired(&mut method, &spikes), []);
+    }
+
+    #[test]
+    fn two_families_or_two_components_do_not_add_up() {
+        let mut method = warmed(&[(TOMCAT, USER_TIME), (TOMCAT, USED_MEM)]);
+        let spikes = [
+            metric(TOMCAT, USER_TIME, AFTER, SPIKE),
+            metric(TOMCAT, USED_MEM, AFTER + MINUTE, SPIKE),
+        ];
+        assert_eq!(fired(&mut method, &spikes), [], "two families");
+        let mut method = warmed(&[(TOMCAT, USER_TIME), (MG, JVM_CPU)]);
+        let spikes = [
+            metric(TOMCAT, USER_TIME, AFTER, SPIKE),
+            metric(MG, JVM_CPU, AFTER + MINUTE, SPIKE),
+        ];
+        assert_eq!(fired(&mut method, &spikes), [], "two components");
+    }
+
+    #[test]
+    fn a_point_that_does_not_deviate_decides_nothing() {
+        let mut params = params();
+        params.agreeing_series = 1;
+        let mut method = warmed_with(&params, &[(TOMCAT, USER_TIME)]);
+        let points = [
+            metric(TOMCAT, USER_TIME, AFTER, 41.0),
+            metric(TOMCAT, USER_TIME, AFTER + MINUTE, SPIKE),
+        ];
+        assert_eq!(fired(&mut method, &points), [tomcat_at(AFTER + MINUTE)]);
+    }
+
+    #[test]
+    fn a_point_whose_z_equals_z_min_deviates() {
+        let mut params = params();
+        params.agreeing_series = 1;
+        let spike = [metric(TOMCAT, USER_TIME, AFTER, SPIKE)];
+        let first = feed(&mut warmed_with(&params, &[(TOMCAT, USER_TIME)]), &spike);
+        let z = first[0].evidence["series"][0]["z"].as_f64().unwrap();
+        params.z_min = z;
+        let at_limit = fired(&mut warmed_with(&params, &[(TOMCAT, USER_TIME)]), &spike);
+        assert_eq!(at_limit, [tomcat_at(AFTER)]);
+        params.z_min = z.next_up();
+        let above = fired(&mut warmed_with(&params, &[(TOMCAT, USER_TIME)]), &spike);
+        assert_eq!(above, []);
+    }
+
+    /// Both CPU series of `component` deviating at `at` and a minute later.
+    fn cpu_fault(component: &str, at: i64) -> [ReplayMessage; 4] {
+        [USER_TIME, JVM_CPU, USER_TIME, JVM_CPU]
+            .iter()
+            .zip([at, at, at + MINUTE, at + MINUTE])
+            .map(|(kpi, at)| metric(component, kpi, at, SPIKE))
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_sustained_fault_on_a_component_is_one_detection_until_a_quiet_period() {
+        let mut method = warmed(&[(TOMCAT, USER_TIME), (TOMCAT, JVM_CPU)]);
+        // Decisions at AFTER and AFTER + 1, then at AFTER + 16: a quiet period after the last.
+        let mut spikes = cpu_fault(TOMCAT, AFTER).to_vec();
+        spikes.extend(cpu_fault(TOMCAT, AFTER + 16 * MINUTE));
+        let opened = fired(&mut method, &spikes);
+        assert_eq!(opened, [tomcat_at(AFTER), tomcat_at(AFTER + 16 * MINUTE)]);
+    }
+
+    #[test]
+    fn two_components_open_their_own_detections_in_the_same_minute() {
+        let mut method = warmed(&[
+            (TOMCAT, USER_TIME),
+            (TOMCAT, JVM_CPU),
+            (MG, USER_TIME),
+            (MG, JVM_CPU),
+        ]);
+        let mut spikes = cpu_fault(TOMCAT, AFTER).to_vec();
+        spikes.extend(cpu_fault(MG, AFTER + 30 * SECOND));
+        spikes.sort_by_key(|message| message.available_time_ms);
+        let opened = fired(&mut method, &spikes);
+        let mg = (AFTER + 30 * SECOND, Some(MG.to_owned()));
+        assert_eq!(opened, [tomcat_at(AFTER), mg]);
+    }
+
+    #[test]
+    fn a_non_finite_value_is_not_a_point() {
+        let mut method = warmed(&[(TOMCAT, USER_TIME), (TOMCAT, JVM_CPU)]);
+        let odd = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let rows: Vec<ReplayMessage> = odd
+            .iter()
+            .flat_map(|value| {
+                [
+                    metric(TOMCAT, USER_TIME, AFTER, *value),
+                    metric(MG, JVM_CPU, AFTER, *value),
+                ]
+            })
+            .collect();
+        assert_eq!(feed(&mut method, &rows), []);
+        assert_eq!(
+            method.components[TOMCAT][USER_TIME].points.len(),
+            BASELINE_POINTS
+        );
+        assert!(
+            !method.components.contains_key(MG),
+            "no series starts with one"
+        );
+    }
+
+    #[test]
+    fn the_point_s_time_is_the_envelope_s_event_time_not_the_row_s_timestamp() {
+        let series = [(TOMCAT, USER_TIME), (TOMCAT, JVM_CPU)];
+        let mut messages = baselines(&series);
+        messages.extend(cpu_fault(TOMCAT, AFTER));
+        let rows = messages
+            .iter_mut()
+            .filter_map(|message| match &mut message.payload {
+                Payload::Row(Row::MetricContainer(row)) => Some(row),
+                _ => None,
+            });
+        rows.for_each(|row| row.timestamp = 7);
+        let mut method = RobustZ::new(&params());
+        assert_eq!(fired(&mut method, &messages), [tomcat_at(AFTER)]);
+    }
+
+    /// A CPU fault on Tomcat01: user time far off at AFTER, the disk space too (another
+    /// family), the JVM's CPU two minutes later. The clock is a quarter of a second after each
+    /// point: the decision time is the clock's, the point's time its event time.
+    fn cpu_fault_evidence() -> Fired {
+        let mut method = warmed(&[(TOMCAT, USER_TIME), (TOMCAT, JVM_CPU), (TOMCAT, FS_USED)]);
+        let rows = [
+            metric(TOMCAT, USER_TIME, AFTER, SPIKE),
+            metric(TOMCAT, FS_USED, AFTER, SPIKE),
+            metric(TOMCAT, JVM_CPU, AFTER + 2 * MINUTE, 12.0),
+        ];
+        let mut fired: Vec<Fired> = rows
+            .iter()
+            .filter_map(|row| method.observe(row.event_time_ms + 250, row))
+            .collect();
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        fired.remove(0)
+    }
+
+    #[test]
+    fn evidence_names_the_family_the_agreeing_series_in_name_order_and_the_parameters() {
+        let fired = cpu_fault_evidence();
+        assert_eq!(fired.detected_at_ms, AFTER + 2 * MINUTE + 250);
+        let evidence = &fired.evidence;
+        let named = (&evidence["family"], &evidence["z_min"]);
+        assert_eq!(named, (&json!("cpu"), &json!(10.0)));
+        let counts = (&evidence["agreeing_series"], &evidence["agreement_minutes"]);
+        assert_eq!(counts, (&json!(2), &json!(3)));
+        let series = evidence["series"].as_array().unwrap();
+        let kpis: Vec<&Json> = series.iter().map(|series| &series["kpi_name"]).collect();
+        let expected = [JVM_CPU, USER_TIME].map(Json::from);
+        assert_eq!(kpis, expected.iter().collect::<Vec<_>>());
+        assert_eq!(series[1]["deviated_at"], "2021-03-04T02:34:00.250Z");
+        assert_eq!(series[1]["value"], json!(SPIKE));
+    }
+
+    #[test]
+    fn evidence_of_a_series_is_its_point_its_reference_and_its_times() {
+        let fired = cpu_fault_evidence();
+        let jvm = &fired.evidence["series"][0];
+        assert_eq!(jvm["deviated_at"], "2021-03-04T02:36:00.250Z");
+        assert_eq!(jvm["event_time"], "2021-03-04T02:36:00.000Z");
+        assert_eq!(
+            (&jvm["value"], &jvm["median"]),
+            (&json!(12.0), &json!(40.0))
+        );
+        // The baseline's MAD is 0.3.
+        let scale = jvm["scale"].as_f64().unwrap();
+        assert!((scale - 0.3 * MAD_TO_SIGMA).abs() < 1e-9, "{scale}");
+        let z = jvm["z"].as_f64().unwrap();
+        assert!((z - 28.0 / scale).abs() < 1e-9, "{z}");
+    }
+
+    #[test]
+    fn the_same_rows_give_the_same_detections() {
+        let series = [
+            (TOMCAT, USER_TIME),
+            (TOMCAT, JVM_CPU),
+            (MG, USER_TIME),
+            (MG, JVM_CPU),
+        ];
+        let mut messages = baselines(&series);
+        messages.extend(cpu_fault(TOMCAT, AFTER));
+        messages.extend(cpu_fault(MG, AFTER + 2 * MINUTE));
+        let first = feed(&mut RobustZ::new(&params()), &messages);
+        assert_eq!(first.len(), 2);
+        assert_eq!(feed(&mut RobustZ::new(&params()), &messages), first);
+    }
+}

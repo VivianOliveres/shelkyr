@@ -1,0 +1,33 @@
+# DEVELOPMENT EXPERIMENT ONLY, not part of the grid: its values are NOT TUNED, and its numbers
+# are not a result.
+#
+# The robust z-score on the resource KPIs of the components (docs/anomaly-detector.md, step 2;
+# service-anomaly-detector/src/robust_z.rs; .claude/decisions/architecture.md, 2026-12-11). A
+# series (component, KPI name) belongs to a family when its KPI name ends with one of the
+# family's entries. A point deviates when |value - median| / scale >= z_min, against the
+# earlier points of its series in the trailing `window_minutes` (scale: 1.4826 x MAD, else
+# 1.2533 x mean absolute deviation; a constant reference is not scored), once the series was
+# first seen `min_history_minutes` before it and its reference holds `min_points` points. A
+# component is decided faulty when `agreeing_series` series of one family on it have deviated
+# within `agreement_minutes` of the replay clock; one detection per episode of a component
+# (src/grouping.rs, `quiet_minutes`), naming it.
+#
+# An experiment is this file: its name is the file name and its id a hash of its content
+# (pipelines/src/replayer/experiment.py). A changed value is a new experiment; add a new
+# file rather than editing one that has replay runs.
+
+[detector]
+algorithm = "robust_z"
+z_min = 10.0
+agreeing_series = 2
+agreement_minutes = 3
+window_minutes = 60
+min_history_minutes = 30
+min_points = 10
+quiet_minutes = 15
+
+[detector.families]
+cpu = ["CPU_CPU_CPUUserTime", "CPU_CPU_CPUCpuUtil", "CPU_CPU_CPULoad", "_JVM_CPULoad"]
+memory = ["MEMORY_MEMORY_UserMem", "MEMORY_MEMORY_NoCacheMemPerc", "MEMORY_MEMORY_CacheMem", "MEMORY_MEMORY_MEMUsedMemPerc"]
+disk_io = ["LOCALDISK-sdb_DSKReadWrite", "LOCALDISK-sdb_DSKPercentBusy", "LOCALDISK-sdb_DSKWTps", "LOCALDISK-sdb_DSKRead"]
+disk_space = ["_FSUsedSpace", "_FSCapacity"]

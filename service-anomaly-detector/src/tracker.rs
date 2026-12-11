@@ -118,7 +118,7 @@ impl Run {
             sequence,
             stage: self.detector.stage(),
             detected_at_ms: fired.detected_at_ms,
-            component: None,
+            component: fired.component,
             score: None,
             evidence: fired.evidence,
         })

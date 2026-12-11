@@ -3,8 +3,9 @@
 //! Postgres, and reports the run on its status endpoint. Its detectors are the skeleton,
 //! which detects nothing (`.claude/decisions/architecture.md`, 2026-11-27, delivery C), the
 //! fixed-rate detector, a clock that reads no telemetry (`docs/scoring.md`), and a static
-//! threshold on the business KPIs (`static_threshold.rs`), grouped into one detection per
-//! episode (`grouping.rs`).
+//! threshold on the business KPIs (`static_threshold.rs`) and a robust z-score on the
+//! resource KPIs of each component (`robust_z.rs`), grouped into one detection per episode
+//! (`grouping.rs`).
 
 pub mod api;
 pub mod config;
@@ -13,6 +14,7 @@ pub mod detector;
 pub mod grouping;
 pub mod isolation;
 pub mod message;
+pub mod robust_z;
 pub mod static_threshold;
 pub mod store;
 pub mod tracker;

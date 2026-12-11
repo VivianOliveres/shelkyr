@@ -20,6 +20,21 @@
 //! quiet_minutes = 15
 //! ```
 //!
+//! ```toml
+//! [detector]
+//! algorithm = "robust_z"
+//! z_min = 10.0
+//! agreeing_series = 2
+//! agreement_minutes = 3
+//! window_minutes = 60
+//! min_history_minutes = 30
+//! min_points = 10
+//! quiet_minutes = 15
+//!
+//! [detector.families]
+//! cpu = ["CPU_CPU_CPUUserTime", "_JVM_CPULoad"]
+//! ```
+//!
 //! An unknown algorithm, a missing or invalid parameter and an unknown key are errors of the
 //! run, never a default: a typo must not become another experiment silently.
 //!
@@ -32,6 +47,7 @@ use serde_json::{Value as Json, json};
 
 use crate::consumer::rfc3339;
 use crate::message::ReplayMessage;
+use crate::robust_z::{RobustZ, RobustZParams};
 use crate::static_threshold::{StaticThreshold, StaticThresholdParams};
 
 /// The section of the experiment that configures this service.
@@ -51,6 +67,8 @@ pub enum DetectorConfig {
     FixedRate(FixedRateParams),
     /// A static threshold on the business KPIs (`static_threshold.rs`).
     StaticThreshold(StaticThresholdParams),
+    /// A robust z-score on the resource KPIs of each component (`robust_z.rs`).
+    RobustZ(RobustZParams),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -113,11 +131,13 @@ fn json_kind(value: &Json) -> &'static str {
     }
 }
 
-/// What an algorithm decided on one message: a system-level detection.
+/// What an algorithm decided on one message: a detection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fired {
     /// The replay clock when it fired: the available time of the message, epoch ms UTC.
     pub detected_at_ms: i64,
+    /// The component it names (a `cmdb_id`); None for a system-level detection.
+    pub component: Option<String>,
     pub evidence: Json,
 }
 
@@ -128,6 +148,7 @@ pub enum Detector {
     Silent,
     FixedRate(FixedRate),
     StaticThreshold(StaticThreshold),
+    RobustZ(RobustZ),
 }
 
 impl Detector {
@@ -141,6 +162,7 @@ impl Detector {
             Some(DetectorConfig::StaticThreshold(params)) => {
                 Detector::StaticThreshold(StaticThreshold::new(*params))
             }
+            Some(DetectorConfig::RobustZ(params)) => Detector::RobustZ(RobustZ::new(params)),
         }
     }
 
@@ -150,6 +172,7 @@ impl Detector {
             Detector::Silent => "skeleton",
             Detector::FixedRate(_) => "fixed_rate",
             Detector::StaticThreshold(_) => "static_threshold",
+            Detector::RobustZ(_) => "robust_z",
         }
     }
 
@@ -160,6 +183,7 @@ impl Detector {
             Detector::Silent => None,
             Detector::FixedRate(fixed_rate) => fixed_rate.observe(clock_ms),
             Detector::StaticThreshold(method) => method.observe(clock_ms, message),
+            Detector::RobustZ(method) => method.observe(clock_ms, message),
         }
     }
 }
@@ -203,6 +227,7 @@ impl FixedRate {
         self.next_tick_ms = following;
         Some(Fired {
             detected_at_ms: clock_ms,
+            component: None,
             evidence: json!({
                 "tick": rfc3339(tick_ms),
                 "period_s": self.params.period_s.get(),

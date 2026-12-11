@@ -250,6 +250,7 @@ impl StaticThreshold {
         let evidence = self.test.observe(message)?;
         self.episodes.decide(clock_ms).then_some(Fired {
             detected_at_ms: clock_ms,
+            component: None,
             evidence,
         })
     }

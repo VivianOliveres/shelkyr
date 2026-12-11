@@ -586,6 +586,78 @@ mod tests {
         messages
     }
 
+    const ROBUST_Z: &str = r#"{"detector":{"agreeing_series":2,"agreement_minutes":3,"algorithm":"robust_z","families":{"cpu":["CPU_CPU_CPUUserTime","_JVM_CPULoad"]},"min_history_minutes":30,"min_points":10,"quiet_minutes":15,"window_minutes":60,"z_min":10.0},"name":"x"}"#;
+
+    /// A robust z run: two CPU series of Tomcat01, a point every one or three minutes for 40
+    /// minutes, then both far off at 42:00 and 43:00; the end marker at 45:00. It detects
+    /// once, at 42:00, naming the component.
+    fn robust_z_run(replay_run_id: &str) -> Vec<ReplayMessage> {
+        let start = ReplayStart {
+            experiment_name: "x".into(),
+            experiment_config: ROBUST_Z.into(),
+            window_start_ms: WINDOW_START,
+        };
+        let mut messages = vec![envelope(replay_run_id, WINDOW_START, Payload::Start(start))];
+        let ordinary = (0..20).map(|index| {
+            (
+                index * 2 + index % 2,
+                [40.0, 41.0, 39.5][index as usize % 3],
+            )
+        });
+        let points = ordinary
+            .chain([(42, 95.0), (43, 95.0)])
+            .flat_map(|(minute, value)| {
+                [
+                    "OSLinux-CPU_CPU_CPUUserTime",
+                    "JVM-Operating System_7779_JVM_JVM_CPULoad",
+                ]
+                .map(|kpi_name| tomcat_metric(replay_run_id, kpi_name, minute, value))
+            });
+        messages.extend(points);
+        let counts = SignalCounts {
+            metric_container: 44,
+            ..SignalCounts::default()
+        };
+        let end = Payload::End(ReplayEnd { counts });
+        messages.push(envelope(replay_run_id, WINDOW_START + 45 * 60_000, end));
+        messages
+    }
+
+    /// A container metric row of Tomcat01, `minute` minutes after the window's start.
+    fn tomcat_metric(
+        replay_run_id: &str,
+        kpi_name: &str,
+        minute: i64,
+        value: f64,
+    ) -> ReplayMessage {
+        let at = WINDOW_START + minute * 60_000;
+        let row = MetricContainer {
+            timestamp: at / 1000,
+            cmdb_id: "Tomcat01".into(),
+            kpi_name: kpi_name.into(),
+            value,
+        };
+        envelope(replay_run_id, at, Payload::Row(Row::MetricContainer(row)))
+    }
+
+    database_test! {
+    async fn a_robust_z_detection_is_written_with_its_component(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        let tracker = Arc::new(Mutex::new(Tracker::default()));
+        let status = read(&pool, &tracker, robust_z_run(RUN)).await;
+        assert!(status.done, "{status:?}");
+        assert_eq!((status.detections, status.error), (1, None));
+        let rows = stored(&pool, RUN).await;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let written = (row.stage.as_str(), row.component.as_deref(), row.detected_at.as_str());
+        assert_eq!(written, ("robust_z", Some("Tomcat01"), "2021-03-04T02:42:00.000Z"));
+        assert_eq!(row.score, None);
+        let evidence: serde_json::Value = serde_json::from_str(&row.evidence).unwrap();
+        assert_eq!(evidence["family"], "cpu");
+    }
+    }
+
     /// Hands `messages` to a reader writing to `pool`, on a thread that is not the
     /// runtime's, as the consumer thread does; returns the status after the last one.
     async fn read(

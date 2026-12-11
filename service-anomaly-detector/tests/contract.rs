@@ -20,6 +20,7 @@ use service_anomaly_detector::detector::{SECTION, parse_config};
 use service_anomaly_detector::message::{
     Decoder, Payload, ReplayMessage, Row, SCHEMA_PATH, SCHEMA_SHA256, SCHEMA_TEXT, Signal,
 };
+use service_anomaly_detector::robust_z::{MAD_TO_SIGMA, MEAN_AD_TO_SIGMA};
 
 fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -265,6 +266,15 @@ fn python_assignment(source: &str, name: &str) -> String {
         .unwrap_or_else(|| panic!("no `{prefix}...` line"))
         .trim()
         .to_owned()
+}
+
+#[test]
+fn robust_z_scale_factors_are_the_train_profile_s() {
+    // The online test reproduces the offline one of the train-day profile.
+    let visibility = read("pipelines/src/scoring/visibility.py");
+    let factor = |name: &str| python_assignment(&visibility, name).parse::<f64>().unwrap();
+    assert_eq!(factor("MAD_TO_SIGMA"), MAD_TO_SIGMA);
+    assert_eq!(factor("MEAN_AD_TO_SIGMA"), MEAN_AD_TO_SIGMA);
 }
 
 #[test]
