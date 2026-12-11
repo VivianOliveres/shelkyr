@@ -579,7 +579,7 @@ small function behind them, so that the methods of the first wave differ by a fe
 |---|---|---|
 | 0 | A static threshold on the business KPIs | How far does a fixed limit on `sr` and `mrt` go? (The fixed-rate clock is done: `docs/scoring.md`.) Measured on 2026-12-10, below. |
 | 1 | Robust z-score and CUSUM on the business KPIs only | **How many incidents are visible from the user side at all?** The ceiling of symptom-first detection, per reason and per component kind. |
-| 2 | Robust z-score on a curated list of resource KPIs per component, agreement rule per component | How many incidents are visible on their own component, and at what false positive cost? |
+| 2 | Robust z-score on a curated list of resource KPIs per component, agreement rule per component | How many incidents are visible on their own component, and at what false positive cost?  Measured on 2026-12-11, below, before step 1. |
 | 3 | Same with plain z-score, EWMA, CUSUM, two-window test | Does the choice of test matter, or only the aggregation? |
 | 4 | Step 2 with load normalisation; false positives by hour of day before and after | How much of the false positive count is the traffic ramps? |
 | 5 | Latency series from spans and from access logs, alone and added to step 2 | Do the network faults (43% of the incidents) become detectable, and how late? |
@@ -630,6 +630,59 @@ detections on the seven days:
 - **Limits of the number**: the intervals of all nine overlap; the best row was chosen
   among nine on the same tuning days, so its score is optimistic; on the train days it does
   not clear zero. A second replay of 03-10 gave the same detections.
+
+### Step 2, measured on 2026-12-11
+
+Six experiments (`experiments/robust-z-*.toml`, the method `robust_z` of the detector; the
+design, the list of series and the grid: `.claude/decisions/architecture.md`, 2026-12-11),
+each replayed on the day scenarios of the train and tuning days. Step 1 was skipped: step 0
+showed no signal on the business KPIs for the CPU, memory and disk incidents. No eval day
+was replayed. The values below are dated facts: `just aggregate <experiment> tuning` prints
+the current ones.
+
+| z limit | agreeing series | window (min) | tuning score | tuning found | tuning false positives | train score | train found | train false positives |
+|---|---|---|---|---|---|---|---|---|
+| 10 | 2 | 60 | -113.8 | 42 of 50 | 212 | -398.8 | 37 of 43 | 428 |
+| 10 | 3 | 60 | 8.3 | 29 of 50 | 49 | -79.3 | 34 of 43 | 140 |
+| 20 | 2 | 60 | -4.0 | 35 of 50 | 79 | -158.0 | 36 of 43 | 211 |
+| 20 | 3 | 60 | 28.1 | 21 of 50 | 14 | -4.5 | 29 of 43 | 62 |
+| 20 | 3 | 30 | 29.6 (15.9 to 42.5) | 19 of 50 | 8 | 17.7 (4.1 to 31.1) | 29 of 43 | 42 |
+| 20 | 3 | 180 | 26.1 | 22 of 50 | 18 | -6.8 | 29 of 43 | 65 |
+
+The answer to the step's question: the CPU, memory and disk I/O incidents are visible on
+their own component within about two minutes, and the false positive cost decides the
+score. Read on the best row (`robust-z-z20-k3-w30`), all its detections on the seven days:
+
+- **What it finds**: 45 of its 48 matches are on the labelled component. On the train days
+  every high CPU (11), JVM CPU (3) and disk I/O (4) incident is found, and 5 of 7 high
+  memory. The 7 JVM out-of-memory matches come from the CPU family on the right component,
+  and 7 of the 9 disk I/O matches from the memory family: the detection is real, its family
+  would name the wrong reason. Three matches are on another component (two coincidences,
+  one detection given to an earlier incident's window by a scorer that does not read the
+  component).
+- **What it misses**, among the reasons in scope (11 incidents): the agreement rule against
+  the shape of the data. With a 30-minute window and 10 points required, the slower series
+  are often not scored (`_FSUsedSpace` on 66% of its points, the `sdb` series on 15 to
+  23%), which costs the three tuning disk I/O misses; a constant reference hides a step
+  (`MEMUsedMemPerc` is constant on 68% of its points); one filesystem gives two readings
+  and three are asked. No disk space incident is found at 3 agreeing series, in any window
+  (0 of 4). One miss is an episode already open on the component for another family. The
+  network incidents (35 of the 93) are out of scope.
+- **Its false positives** (50): 20 on 2021-03-05, the day without incident (7 when its
+  traffic resumes). 14 at nightly minutes: a CPU rise on `Mysql01` and `apache02` at 23:52
+  to 23:56 on nearly every day, a drop of the Tomcats' cache memory at 01:00, changes at
+  midnight. 28 with nothing found in common, spread over 12 components and all six CPU and
+  memory series. One follows a missed incident. The recovery of a fault deviating against a
+  reference that absorbed it, feared in the design, is not seen: 0 or 1 case.
+- **What stricter settings cost**: going from 2 to 3 series or from z 10 to 20 mostly loses
+  network matches on another component, which were coincidences of a detector firing every
+  few minutes. The reason that really pays is disk space. At 2 series, a third to a half of
+  the disk space detections are one filesystem read twice.
+- **Limits of the number**: the three windows are not separated (26 to 30 on tuning, far
+  inside the interval), and part of the 30-minute window's lower false positive count comes
+  from series it does not score. The best row was chosen among six on the same tuning days,
+  so its score is optimistic. Every per-reason statement rests on 2 to 12 incidents. A
+  second replay of 03-10 (60-minute window) gave the same detections.
 
 ### What to read in each result
 
