@@ -1,0 +1,20 @@
+# Step 2 of docs/anomaly-detector.md, grid of .claude/decisions/architecture.md (2026-12-11):
+# robust z limit 10, 2 agreeing series of one family within 3 minutes, 60-minute window.
+# The parameters are explained in service-anomaly-detector/src/robust_z.rs.
+# A file that has replay runs is not edited: a changed value is a new file.
+
+[detector]
+algorithm = "robust_z"
+z_min = 10.0
+agreeing_series = 2
+agreement_minutes = 3
+window_minutes = 60
+min_history_minutes = 30
+min_points = 10
+quiet_minutes = 15
+
+[detector.families]
+cpu = ["CPU_CPU_CPUUserTime", "CPU_CPU_CPUCpuUtil", "CPU_CPU_CPULoad", "_JVM_CPULoad"]
+memory = ["MEMORY_MEMORY_UserMem", "MEMORY_MEMORY_NoCacheMemPerc", "MEMORY_MEMORY_CacheMem", "MEMORY_MEMORY_MEMUsedMemPerc"]
+disk_io = ["LOCALDISK-sdb_DSKReadWrite", "LOCALDISK-sdb_DSKPercentBusy", "LOCALDISK-sdb_DSKWTps", "LOCALDISK-sdb_DSKRead"]
+disk_space = ["_FSUsedSpace", "_FSCapacity"]
