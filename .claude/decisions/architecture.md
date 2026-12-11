@@ -424,3 +424,57 @@ to binary (of 663 service-minutes under 100, 3 are at 99 or more), so limits of 
 **Open**: what the tuning days' result says about spending more on the business KPIs or
 moving to the components (the open point of the 2026-12-02 entry): the owner's call once
 the nine are scored.
+
+## 2026-12-11: Step 2 comes before step 1: a robust z-score on a curated list of resource KPIs, agreement and one episode per component
+
+**Problem**: step 0 of `docs/anomaly-detector.md` (measured 2026-12-10) finds the network
+faults of Tomcat on the business KPIs and nothing else: 0 of 23 high CPU incidents, and 60
+of its 76 misses have no breaching minute at all. The open point of the 2026-12-10 entry
+(more work on the business KPIs, or the components) had to be settled. A label-aware
+profile of the four train days (2026-12-10, a scratch script, not committed; it tunes
+nothing) measured, per KPI family, how many incident windows have k series of the
+component deviating at a robust z of 10 within 3 minutes, against quiet windows: CPU 11 of
+11 at k = 2 and 3, disk I/O 4 of 4, memory 6 of 7, network 1 of 12 at k = 2, JVM heap 0 of
+5. The noise is carried by a few series (per-core CPU, I/O wait, the `sda` disk, IG's
+packet counters); with every series of a family, some family agrees in 71% of the quiet
+windows of one day. Proposed by Claude, approved by the owner on 2026-12-11.
+**Decided**:
+- Step 1 (robust z and CUSUM on the business KPIs) is skipped for now; step 2 is next.
+- A new algorithm of `service-anomaly-detector`, `robust_z`, reading `metric_container`
+  rows only. Its scope is CPU, memory, disk I/O and disk space.
+- The list of series is in the experiment file, the same for every component: per family,
+  the KPI names (a name ending with a listed entry belongs to the family). CPU:
+  `CPU_CPU_CPUUserTime`, `CPU_CPU_CPUCpuUtil`, `CPU_CPU_CPULoad`, `_JVM_CPULoad`; memory:
+  `MEMORY_MEMORY_UserMem`, `MEMORY_MEMORY_NoCacheMemPerc`, `MEMORY_MEMORY_CacheMem`,
+  `MEMORY_MEMORY_MEMUsedMemPerc`; disk I/O: `LOCALDISK-sdb_DSKReadWrite`,
+  `LOCALDISK-sdb_DSKPercentBusy`, `LOCALDISK-sdb_DSKWTps`, `LOCALDISK-sdb_DSKRead`; disk
+  space: `_FSUsedSpace`, `_FSCapacity` of every filesystem. One series of each mirror pair
+  is listed (utilisation and not idle, used and not free), so two agreeing series are two
+  measurements. Disk space is the exception, taken by Claude: its two entries read the
+  same quantity, because a family of one measurement could never meet the agreement rule.
+- The test: a point is compared with the points of its own series in the trailing window
+  before it (event time), centre the median, scale as in `pipelines/src/scoring/visibility.py`
+  (1.4826 x MAD; when the MAD is 0, 1.2533 x the mean absolute deviation; when that is 0
+  too the series is not scored). A series scores once it was first seen 30 minutes ago and
+  has 10 points in its window. A run starts with empty state: nothing is fitted offline.
+- The decision: a component is decided faulty when `agreeing_series` series of one family
+  have deviated within `agreement_minutes` of the replay clock. One episode per component
+  (`grouping.rs`, quiet period 15 minutes), and the detection row names the component.
+- The grid, fixed before any is scored, protocol of the 2026-12-10 entry (train and tuning
+  day scenarios, "best" is the tuning days' pooled score, no eval day): z limit 10 or 20
+  crossed with 2 or 3 agreeing series within 3 minutes, on a 60-minute window; then the
+  best of the four with a 30-minute and a 180-minute window.
+**Rejected**:
+- Step 1 first: it would refine a signal that step 0 showed absent for the CPU, memory and
+  disk incidents (no breaching minute), which are 26 of the 43 train incidents.
+- Network and JVM heap families in this step: their own series do not move together
+  (network 1 of 12 at k = 2, heap 0 of 5). Network is left to step 5; step 0 already finds
+  12 of the 15 Tomcat network incidents.
+- Every series of a family instead of a list: unusable noise (71% of quiet windows).
+- A normal state fitted offline on the train days: more machinery (a version, a table) for
+  a first measurement; the empty start costs the first 30 minutes of each day scenario.
+- One episode for the whole system, as in step 0: 8 of step 0's misses were absorbed by an
+  open system-wide episode, and resource faults are local to a component.
+**Open**: the per-kind choice of series rests on 3 or 4 train incidents per kind, so the
+list is a guess that the tuning days judge; whether disk space stays (one train incident)
+is the owner's call once the grid is scored.
