@@ -684,6 +684,34 @@ score. Read on the best row (`robust-z-z20-k3-w30`), all its detections on the s
   so its score is optimistic. Every per-reason statement rests on 2 to 12 incidents. A
   second replay of 03-10 (60-minute window) gave the same detections.
 
+### Step 2, after the reading: measured on 2026-12-15
+
+Three changes followed the reading above (`.claude/decisions/`, the entries of 2026-12-15):
+the matching reads the component a detection names (`docs/scoring.md`), an experiment can
+open one episode per component and family, and disk space is detected by a rise of the
+percentage used (at least 5 points within 5 minutes, one reading enough) instead of the
+robust z. `robust-z-z20-k3-w30-rise5` is the best row above with the last two; both rows
+below are scored with the new matching.
+
+| experiment | tuning score (95% interval) | tuning found | on own component | tuning false positives | train score | train found | on own component | train false positives |
+|---|---|---|---|---|---|---|---|---|
+| `robust-z-z20-k3-w30` | 30.4 (16.6 to 44.2) | 19 of 50 | 19 | 8 | 17.6 (4.1 to 30.8) | 29 of 43 | 28 | 42 |
+| `robust-z-z20-k3-w30-rise5` | 37.4 (23.5 to 51.3) | 23 of 50 | 23 | 9 | 7.6 (-5.9 to 20.7) | 30 of 43 | 29 | 53 |
+
+- **Disk space is found**: 4 of 4 on the seven days (3 tuning, 1 train), where no robust z
+  setting at 3 series found one. The rise rule wrote 7 detections in all: those 4 and 3 on
+  the train days outside any labelled window (the train days hold unlabelled fills of the
+  same shape).
+- **One episode per component and family finds one more high CPU incident** on the tuning
+  days (12 of 12) and writes more rows: 8 more memory detections and 3 more disk I/O on
+  the train days, where a second family of a component used to extend the open episode.
+  Most of them fall outside every window, which is what takes the train score from 17.6 to
+  7.6.
+- **The two sets of days disagree**, and both differences are inside the intervals: the
+  change is not shown to be better or worse. The train days carry the day without incident
+  and most of the nightly false positives.
+- A second replay of 03-10 gave the same detections.
+
 ### What to read in each result
 
 Beyond the three metrics of rule 6:
