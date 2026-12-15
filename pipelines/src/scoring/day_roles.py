@@ -51,8 +51,15 @@ DAY_ROLES: dict[date, DayRole] = {
 }
 
 
+TRAIN_DAYS = tuple(sorted(day for day, role in DAY_ROLES.items() if role is DayRole.TRAIN))
+
+
 class DayRoleError(ValueError):
     """A day without a role, or a window touching days of two roles."""
+
+
+class TrainDaysOnlyError(ValueError):
+    """A day that is not a train day was asked for, or would be read."""
 
 
 class EvalDaysNotGrantedError(RuntimeError):
@@ -67,6 +74,18 @@ def day_role(day: date) -> DayRole:
             f"{', '.join(str(known) for known in DAY_ROLES)}"
         )
     return DAY_ROLES[day]
+
+
+def require_train_days(days: Sequence[date]) -> list[date]:
+    """`days` sorted, each once. Raises `TrainDaysOnlyError` naming any that is not a train day:
+    what is fitted offline is fitted on train days only (`rca-evaluation` rule 1)."""
+    refused = sorted({day for day in days if DAY_ROLES.get(day) is not DayRole.TRAIN})
+    if refused:
+        roles = ", ".join(f"{day} ({DAY_ROLES.get(day, 'no role')})" for day in refused)
+        raise TrainDaysOnlyError(
+            f"{roles}: not a train day. Expected days of {[str(day) for day in TRAIN_DAYS]}"
+        )
+    return sorted(set(days))
 
 
 def owner_day(moment: datetime) -> date | None:

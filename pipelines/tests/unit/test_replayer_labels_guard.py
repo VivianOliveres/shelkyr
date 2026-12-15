@@ -16,6 +16,9 @@ only through the label reader `scoring.labels`: without it, its graph is clean t
 
 The exclusions of the unlabelled failures (`scenarios/bank-exclusions.toml`) are scoring-side
 truth like the labels, held the same way: only through their reader `scoring.exclusions`.
+
+What a detector reads offline is held the same way: the step that fits a normal state
+(`steps.fit_series_spread`) reaches neither the labels nor the exclusions.
 """
 
 import ast
@@ -148,6 +151,15 @@ def test_replayer_entry_point_reaches_the_labels_only_through_the_label_reader()
     # The scenario catalogue is read without the labels: it holds windows and counts only.
     assert "scoring.catalogue" in without_reader
     assert label_references(without_reader) == []
+
+
+def test_normal_state_fit_import_graph_never_reaches_the_labels():
+    closure = project_closure(["steps.fit_series_spread"])
+
+    # The bronze reader and the train-day guard are reached: the walk is not vacuous.
+    assert {"storage.s3_client", "scoring.day_roles"} <= closure.keys()
+    assert not READERS & closure.keys()
+    assert label_references(closure) == []
 
 
 def test_replayer_modules_found_are_every_file_of_the_package():

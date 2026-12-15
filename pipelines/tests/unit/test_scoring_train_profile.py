@@ -8,12 +8,10 @@ import polars as pl
 import pytest
 from replayer_bronze import app, at, container
 
-from scoring.day_roles import DAY_ROLES, DayRole
 from scoring.detection import Incident
 from scoring.train_profile import (
     APP,
     CONTAINER,
-    TRAIN_DAYS,
     Context,
     ProfileWindow,
     TrainDaysOnlyError,
@@ -23,7 +21,6 @@ from scoring.train_profile import (
     examined,
     main,
     read_span,
-    require_train_days,
     span_days,
     top_series,
     view_fields,
@@ -48,26 +45,6 @@ from storage.s3_client import MissingPartitionError, S3Client
 
 D04, D05, D09 = date(2021, 3, 4), date(2021, 3, 5), date(2021, 3, 9)
 MINUTE = timedelta(minutes=1)
-
-
-def test_train_days_are_the_train_days_of_the_day_roles():
-    assert TRAIN_DAYS == tuple(sorted(d for d, r in DAY_ROLES.items() if r is DayRole.TRAIN))
-    assert TRAIN_DAYS[0] == D04
-
-
-def test_require_train_days_with_a_tuning_eval_or_unknown_day_raises_naming_each():
-    with pytest.raises(TrainDaysOnlyError) as refused:
-        require_train_days([D04, D09, date(2021, 3, 23), date(2021, 3, 8)])
-
-    message = str(refused.value)
-    assert "2021-03-09 (tuning)" in message
-    assert "2021-03-23 (eval)" in message
-    assert "2021-03-08 (no role)" in message
-    assert "2021-03-04 (" not in message
-
-
-def test_require_train_days_returns_the_train_days_sorted_once():
-    assert require_train_days([D05, D04, D05]) == [D04, D05]
 
 
 def test_span_days_skips_a_day_without_role_and_refuses_a_day_of_another_role():

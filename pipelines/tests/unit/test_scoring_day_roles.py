@@ -10,13 +10,16 @@ from scoring.catalogue import catalogue_path, read_catalogue
 from scoring.day_roles import (
     DAY_ROLES,
     EVAL_DAYS_FLAG,
+    TRAIN_DAYS,
     DayRole,
     DayRoleError,
     EvalDaysNotGrantedError,
+    TrainDaysOnlyError,
     _require_time_order,
     day_role,
     owner_day,
     require_eval_days_granted,
+    require_train_days,
     roles_in_order,
     window_role,
 )
@@ -143,3 +146,25 @@ def test_owner_day_gives_a_dataset_day_itself_and_a_day_just_before_one_to_it():
     assert owner_day(at(8, 23, 59)) == D09
     assert owner_day(at(3, 23, 59)) == date(2021, 3, 4)
     assert owner_day(at(14, 12)) is None
+
+
+def test_train_days_are_the_train_days_of_the_day_roles():
+    assert TRAIN_DAYS == tuple(sorted(d for d, r in DAY_ROLES.items() if r is DayRole.TRAIN))
+    assert TRAIN_DAYS[0] == D04
+
+
+def test_require_train_days_with_a_tuning_eval_or_unknown_day_raises_naming_each():
+    with pytest.raises(TrainDaysOnlyError) as refused:
+        require_train_days([D04, D09, date(2021, 3, 23), date(2021, 3, 8)])
+
+    message = str(refused.value)
+    assert "2021-03-09 (tuning)" in message
+    assert "2021-03-23 (eval)" in message
+    assert "2021-03-08 (no role)" in message
+    assert "2021-03-04 (" not in message
+    assert "2021-03-08 (no role), 2021-03-09 (tuning), 2021-03-23 (eval):" in message
+    assert "Expected days of ['2021-03-04', '2021-03-05', '2021-03-06', '2021-03-07']" in message
+
+
+def test_require_train_days_returns_the_train_days_sorted_once():
+    assert require_train_days([date(2021, 3, 5), D04, date(2021, 3, 5)]) == [D04, date(2021, 3, 5)]

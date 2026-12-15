@@ -69,9 +69,9 @@ detector:
     # pipe it would not. tee -i ignores Ctrl-C and drains the last lines once the binary exits.
     exec service-anomaly-detector/target/release/service-anomaly-detector > >(tee -ia "$HOME/.local/state/shelkyr/logs/service-anomaly-detector.log") 2>&1
 
-# Python integration tests: need `just up` first
-test-integration:
-    cd pipelines && uv run pytest tests/integration -q
+# Python integration tests: need `just up` first. A selection: `just test-integration tests/integration/test_steps_fit_series_spread.py`
+test-integration *args="tests/integration":
+    cd pipelines && uv run pytest -q {{args}}
 
 # Format check, ruff, pyrefly and the two project lints
 lint:

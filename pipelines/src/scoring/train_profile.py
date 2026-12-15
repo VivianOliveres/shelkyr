@@ -37,7 +37,13 @@ import polars as pl
 
 from config import get_config
 from replayer.isolation import ForeignEndpointError, require_shelkyr_endpoints
-from scoring.day_roles import DAY_ROLES, DayRole
+from scoring.day_roles import (
+    DAY_ROLES,
+    TRAIN_DAYS,
+    DayRole,
+    TrainDaysOnlyError,
+    require_train_days,
+)
 from scoring.detection import Incident
 from scoring.labels import read_dataset_incidents
 from scoring.train_profile_report import EpisodeRecord, Profile, write_report
@@ -74,7 +80,6 @@ from utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-TRAIN_DAYS = tuple(sorted(day for day, role in DAY_ROLES.items() if role is DayRole.TRAIN))
 DEFAULT_OUTPUT = Path("~/.local/state/shelkyr/train-profile")
 CONTAINER = "bronze_bank_metric_container"
 APP = "bronze_bank_metric_app"
@@ -87,26 +92,11 @@ EXIT_FAILED = 1
 _MINUTE = timedelta(minutes=1)
 
 
-class TrainDaysOnlyError(ValueError):
-    """A day that is not a train day was asked for, or would be read."""
-
-
 EXPECTED_ERRORS: tuple[type[Exception], ...] = (
     TrainDaysOnlyError,
     ForeignEndpointError,
     MissingPartitionError,
 )
-
-
-def require_train_days(days: Sequence[date]) -> list[date]:
-    """`days` sorted, each once. Raises `TrainDaysOnlyError` naming any that is not a train day."""
-    refused = sorted({day for day in days if DAY_ROLES.get(day) is not DayRole.TRAIN})
-    if refused:
-        roles = ", ".join(f"{day} ({DAY_ROLES.get(day, 'no role')})" for day in refused)
-        raise TrainDaysOnlyError(
-            f"{roles}: not a train day. Expected days of {[str(day) for day in TRAIN_DAYS]}"
-        )
-    return sorted(set(days))
 
 
 def span_days(start: datetime, end: datetime) -> list[date]:

@@ -27,7 +27,12 @@ from replayer.replay import ReplayResult, ReplayTerminated, ScoredRunWithoutScen
 from replayer.run_registry import RunStatus
 from replayer.wait import DETECTOR, WAIT_TIMEOUT_S, FetchError, Service
 from scoring.catalogue import CatalogueError, render
-from scoring.day_roles import EVAL_DAYS_FLAG, DayRoleError, EvalDaysNotGrantedError
+from scoring.day_roles import (
+    EVAL_DAYS_FLAG,
+    DayRoleError,
+    EvalDaysNotGrantedError,
+    TrainDaysOnlyError,
+)
 from scoring.detection import (
     MixedExclusionsError,
     OverlappingExclusionsError,
@@ -37,7 +42,6 @@ from scoring.episode_evidence import UnknownDayError
 from scoring.experiment_result import ExcludedExperimentError, MissingRunsError, MixedBuildsError
 from scoring.replay_run import ScoringRunMismatchError, check_replay_window, score_replay_run
 from scoring.scenarios import Scenario, ScenarioError, ScenarioKind
-from scoring.train_profile import TrainDaysOnlyError
 from storage.datasets import DatasetContractError
 
 # Has a [detector] section: its runs are scored.
@@ -497,7 +501,10 @@ NOT_EXPECTED: dict[type[BaseException], str] = {
     MissingRunsError: "raised by the aggregation (scoring.aggregate.EXPECTED_ERRORS)",
     ExcludedExperimentError: "raised by the aggregation (scoring.aggregate.EXPECTED_ERRORS)",
     MixedBuildsError: "raised by the aggregation (scoring.aggregate.EXPECTED_ERRORS)",
-    TrainDaysOnlyError: "raised by the train-day profile (scoring.train_profile.EXPECTED_ERRORS)",
+    TrainDaysOnlyError: (
+        "raised by the offline train-day commands (scoring.train_profile, "
+        "steps.fit_series_spread: their EXPECTED_ERRORS)"
+    ),
     UnknownDayError: "raised by the episode evidence (scoring.episode_evidence.EXPECTED_ERRORS)",
     OverlappingExclusionsError: "raised to the loader, which raises it as ExclusionFileError",
     MixedExclusionsError: "an invariant of the aggregation, which scores every run with one list",

@@ -64,6 +64,7 @@ Python trains and benchmarks; Rust serves. Why, and the build order:
 | experiments (the configurations under test) | `experiments/*.toml`; a file that has replay runs is not edited |
 | live models, thresholds, prompt versions | not created yet: the ONE config module the services and the backtest both import |
 | replay runs, their status and their detections | the Postgres tables `replay_run` and `detection` |
+| normal states fitted offline on train days (versions, days fitted on, per-series payloads) | the Postgres tables `normal_state_version` and `normal_state`, written by the step `fit_series_spread`; each fit is also an MLflow run |
 | status and counts of a pipeline step | not created yet: a Postgres table; until then the object store, listed now |
 | past experiments and backtests | MLflow |
 | experiments kept out of report tables | `EXCLUDED_EXPERIMENTS` in `pipelines/src/scoring/experiment_result.py` |
