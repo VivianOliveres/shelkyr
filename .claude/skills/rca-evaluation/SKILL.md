@@ -78,6 +78,7 @@ else. The flag is never passed without the owner's grant for that command.
 |---|---|
 | detected | a detection is matched to the incident (rule 8): it lies inside the detection window `[t0 - 1 min, t0 + 15 min]` |
 | detection rate | detected incidents / incidents, as a count and a share |
+| found on own component | detected incidents whose matched detection names the incident's component, as a count out of the incidents; 0 for a detector that names none, and the table says so |
 | detection delay | the matched detection's time minus t0; negative when it comes before t0 |
 | false positive | a detection outside every incident's detection window and outside every exclusion |
 | excluded | a detection outside every incident's detection window and inside an exclusion: the window of an unlabelled user-facing failure listed by hand (the file and its rule: `docs/scoring.md`). Neither found nor false |
@@ -107,11 +108,14 @@ look good.
 
 **8. One detection, one incident.** Incidents can be 11 minutes apart and each is an
 independent failure to be found on its own, so detection windows overlap. Detections are
-taken in order of `detected_at`, then `sequence`, and each is exactly one of:
+taken in order of `detected_at`, then `sequence`, in two passes
+(`.claude/decisions/evaluation.md`, 2026-12-15): first, a detection that names a component
+goes to the earliest incident not yet matched ON THAT COMPONENT whose detection window
+contains it; then every detection still unmatched is exactly one of:
 
 | verdict | definition |
 |---|---|
-| match | goes to the earliest incident not yet matched whose detection window contains it |
+| match | goes to the earliest incident not yet matched whose detection window contains it, whatever its component |
 | duplicate | inside at least one window, but every such incident is already matched |
 | excluded | outside every incident's detection window, inside an exclusion |
 | false positive | outside every incident's detection window and every exclusion |
@@ -120,8 +124,10 @@ An incident's window wins over an exclusion. The exclusion list is read by the s
 only, like the labels: no publishing code and no component under test reads it.
 
 Duplicates are reported as their own count, never folded into the false positives: they
-measure bad grouping. The component of a detection is not read here (that is rule 9). The
-matching is logged so a reader can audit it.
+measure bad grouping. A detection without a component only takes the second pass, so a
+detector that names none is matched by time alone. A match on another component stays a
+match: whether the root cause's component is right is rule 9. The matching is logged, with
+each detection's component, so a reader can audit it.
 
 **The score.** One number per run and per result: NAB's score
 (`.claude/decisions/evaluation.md`, 2026-12-02), computed by the scoring module from the

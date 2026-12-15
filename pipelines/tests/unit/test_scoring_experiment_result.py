@@ -87,8 +87,11 @@ def run_row(  # noqa: PLR0913 - a row's columns, each with the default of a usua
     )
 
 
-def detection_row(sequence: int, detected_at: datetime) -> tuple:
-    return (sequence, detected_at, "fixed_rate", None)
+def detection_row(sequence: int, detected_at: datetime, component: str | None = None) -> tuple:
+    """A `detection` row as the scoring's query returns it; a fixed-rate one, naming no
+    component, by default."""
+    stage = "fixed_rate" if component is None else "robust_z"
+    return (sequence, detected_at, stage, component)
 
 
 @dataclass
@@ -258,6 +261,30 @@ def test_compute_result_rescores_each_chosen_run_from_its_detection_rows(experim
     )
     assert busy == expected
     assert result.pooled == pool_scores([run.score for run in result.runs])
+
+
+def named_db(experiment: Experiment) -> FakeConnection:
+    """The quiet run finds IG01 by its own detection; in the busy run, 10:25 lies in the
+    windows of Tomcat01 (10:11 to 10:27) and Mysql02 (10:23 to 10:39) and names Mysql02."""
+    db = unbalanced_db(experiment)
+    db.detections = {
+        "quiet": [detection_row(0, at(12, 1, 2), "IG01")],
+        "busy": [detection_row(0, at(12, 10, 25), "Mysql02")],
+    }
+    return db
+
+
+def test_compute_result_rescores_reading_the_component_each_row_names(experiment, s3):
+    result = compute_result(named_db(experiment), s3, ResultRequest(experiment, (QUIET, BUSY)))
+
+    busy = result.runs[1].score
+    assert [(o.incident.component, o.match is not None) for o in busy.outcomes] == [
+        ("Tomcat01", False),
+        ("Mysql02", True),
+        ("Redis01", False),
+    ]
+    assert busy.metrics["detection.incidents_found_on_own_component"] == 1
+    assert result.pooled.metrics["detection.incidents_found_on_own_component"] == 2
 
 
 def test_compute_result_with_a_missing_scenario_refuses_before_reading_rows_or_labels(
@@ -629,6 +656,26 @@ def test_render_table_shows_each_metric_with_its_counts_and_interval(experiment,
     ) in table
 
 
+def test_render_table_counts_the_incidents_found_on_their_own_component(experiment, s3, mlflow):
+    result = compute_result(named_db(experiment), s3, ResultRequest(experiment, (QUIET, BUSY)))
+
+    log_result(result)
+
+    assert (
+        "found on own component         2/4  incidents whose matched detection names their "
+        "component"
+    ) in render_table(result)
+    assert mlflow.metrics["detection.incidents_found_on_own_component"] == 2
+
+
+def test_render_table_of_detections_naming_no_component_says_so(experiment, s3):
+    result = compute_result(unbalanced_db(experiment), s3, ResultRequest(experiment, (QUIET, BUSY)))
+
+    assert "found on own component         0/4  no detection names a component" in render_table(
+        result
+    )
+
+
 def test_render_table_of_no_incident_says_why_the_rate_is_undefined(experiment, s3):
     empty = Scenario("2021-03-12-05", ScenarioKind.INCIDENT, D12, at(12, 14), at(12, 15), 0, False)
     db = FakeConnection(experiment=(experiment.name, experiment.config), runs=[run_row("e", empty)])
@@ -697,6 +744,7 @@ def test_render_table_prints_the_whole_result_as_a_reader_sees_it(experiment, s3
         f"NAB score interval                  95% CI [{nab_low:.2f}, {nab_high:.2f}] over the "
         "incidents only: the false positive cost is held fixed",
         f"detection rate               0.500  2/4, 95% CI [{low:.3f}, {high:.3f}]",
+        "found on own component         0/4  no detection names a component",
         "delay median (s)              90.0  over 2 detected incident(s)",
         "delay p90 (s)                114.0  over 2 detected incident(s)",  # 60 s and 120 s
         "detections                       4  2 match(es), 0 duplicate(s), 2 false positive(s), "

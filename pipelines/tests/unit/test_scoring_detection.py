@@ -112,6 +112,7 @@ def test_score_detections_reports_every_metric_with_its_count():
     assert metrics == {
         "detection.incidents": 2,
         "detection.incidents_detected": 1,
+        "detection.incidents_found_on_own_component": 1,  # A, by a Tomcat01 detection
         "detection.incidents_missed": 1,
         "detection.detections": 3,
         "detection.matches": 1,
@@ -222,15 +223,6 @@ def test_the_same_incident_given_twice_is_two_incidents_and_one_match_detects_on
 
     assert [o.match is not None for o in score.outcomes] == [True, False]
     assert score.metrics["detection.incidents_detected"] == 1
-
-
-def test_the_component_of_a_detection_is_never_read():
-    named = [detection(0, 10, 13, component="Mysql02"), detection(1, 10, 25, component=None)]
-    other = [detection(0, 10, 13, component="Tomcat01"), detection(1, 10, 25, component="IG01")]
-
-    assert verdicts_of(score_detections([A, B], named, WINDOW, NO_EXCLUSIONS)) == verdicts_of(
-        score_detections([A, B], other, WINDOW, NO_EXCLUSIONS)
-    )
 
 
 def test_zero_detections_give_a_defined_zero_rate_and_no_delay():

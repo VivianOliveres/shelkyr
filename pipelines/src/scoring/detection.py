@@ -1,16 +1,23 @@
 """Detection scoring: the ONE definition of the detection metrics.
 
 The replayer, the backtest and every report import it (`rca-evaluation` rules 6, 7, 8 and 12;
-`.claude/decisions/evaluation.md`, the entries of 2026-11-25 and 2026-11-30). Pure:
-incidents, detections and the replayed window in; one verdict per detection, one outcome per
-incident and the metrics out. It reads no label itself: the incidents arrive as `Incident` values.
+`.claude/decisions/evaluation.md`, the entries of 2026-11-25, 2026-11-30 and 2026-12-15).
+Pure: incidents, detections and the replayed window in; one verdict per detection, one
+outcome per incident and the metrics out. It reads no label itself: the incidents arrive as
+`Incident` values.
 
 - The detection window of an incident is `[t0 - WINDOW_BEFORE_T0, t0 + WINDOW_AFTER_T0]`,
   both bounds included. There is no merge gap: every detection row is one detection.
-- Detections are taken in order of `detected_at`, then `sequence`. Each is exactly one of: a
-  match (it goes to the earliest incident not yet matched whose window contains it), a
-  duplicate (inside at least one window, every such incident already matched), a false
-  positive (outside every window). The component of a detection is never read here.
+- Detections are taken in order of `detected_at`, then `sequence`, in two passes. First, a
+  detection that names a component goes to the earliest incident not yet matched ON THAT
+  COMPONENT whose window contains it. Then each detection still unmatched is exactly one of:
+  a match (it goes to the earliest incident not yet matched whose window contains it,
+  whatever its component), a duplicate (inside at least one window, every such incident
+  already matched), a false positive (outside every window). A detection without a
+  component only takes the second pass, so a run whose detections name none is matched by
+  time alone, as before 2026-12-15. An incident is "found on its own component" when its
+  matched detection names the incident's component; a match on another component stays a
+  match.
 - A replayed window holds each detection window whole or not at all: a window that cuts one
   is refused (`CutWindowError`), since the score would then depend on where it was cut. The
   incidents scored are those whose t0 is inside `[start, end)`; any other is ignored.
@@ -180,7 +187,8 @@ def exclusions_version(exclusions: Sequence[Exclusion]) -> str:
 
 @dataclass(frozen=True)
 class Detection:
-    """One `detection` row. `stage` and `component` are carried to the audit only."""
+    """One `detection` row. `component` (None when the detector names none) is read by the
+    matching's first pass; `stage` is carried to the audit only."""
 
     sequence: int
     detected_at: datetime
@@ -221,11 +229,16 @@ class IncidentOutcome:
         """Detection delay: the matched detection's time minus t0, negative when earlier."""
         return None if self.match is None else self.match.detected_at - self.incident.t0
 
+    @property
+    def on_own_component(self) -> bool:
+        """Found by a detection that names the incident's component."""
+        return self.match is not None and self.match.component == self.incident.component
+
 
 @dataclass(frozen=True)
 class DetectionScore:
     window: ReplayWindow
-    verdicts: tuple[DetectionVerdict, ...]  # in matching order
+    verdicts: tuple[DetectionVerdict, ...]  # by `detected_at`, then `sequence`
     outcomes: tuple[IncidentOutcome, ...]  # the incidents of the window, earliest first
     metrics: dict[str, float]  # numbers only: goes to `mlflow.log_metrics` as it is
     undefined: dict[str, str]  # metric name -> why it has no value
@@ -471,8 +484,9 @@ def nab_parts(incidents: Sequence[Incident], verdicts: Sequence[DetectionVerdict
 
     - continuous time instead of rows: y is a ratio of durations, and a window's last instant
       is at y = 0, where NAB's last row is at -1/W (W rows in the window);
-    - NAB scores the best detection of a window; this credits the matched one, the earliest
-      the matching gave the incident (the same detection when windows do not overlap);
+    - NAB scores the best detection of a window; this credits the one the matching gave the
+      incident: the earliest naming its component, else the earliest by time, which can be
+      later than another component's detection in the same window;
     - NAB ignores its probationary period (the first 15% of a series); there is none here:
       a scenario's lead is scored, its false positives included;
     - the preceding window of a false positive is looked for among the run's incidents only:
@@ -600,17 +614,25 @@ def match_detections(
 def _match(
     ordered: list[Incident], detections: Sequence[Detection], exclusions: Sequence[Exclusion]
 ) -> tuple[tuple[DetectionVerdict, ...], dict[int, Detection]]:
-    """The verdicts, and the matched detection of each incident by its position in `ordered`
-    (sorted): two equal labels stay two incidents. A detection outside every detection window
-    is excluded when an exclusion's window contains it (the first one, by time)."""
+    """The verdicts, in the order of `detected_at` then `sequence`, and the matched detection
+    of each incident by its position in `ordered` (sorted): two equal labels stay two
+    incidents. The first pass (`_match_own_components`) matches the detections that name an
+    incident's component; the others are matched here by time alone. A detection outside
+    every detection window is excluded when an exclusion's window contains it (the first
+    one, by time)."""
     by_time = sorted(exclusions)
-    matched: dict[int, Detection] = {}
+    taken = sorted(detections, key=lambda d: (d.detected_at, d.sequence))
+    own = _match_own_components(ordered, taken)
+    matched = {position: taken[index] for index, position in own.items()}
     verdicts = []
-    for detection in sorted(detections, key=lambda d: (d.detected_at, d.sequence)):
+    for index, detection in enumerate(taken):
         within = [i for i, inc in enumerate(ordered) if inc.window_contains(detection.detected_at)]
         free = [i for i in within if i not in matched]
         incidents_within = tuple(ordered[i] for i in within)
-        if free:
+        if index in own:
+            incident = ordered[own[index]]
+            verdict = DetectionVerdict(detection, Verdict.MATCH, incident, incidents_within)
+        elif free:
             matched[free[0]] = detection
             verdict = DetectionVerdict(detection, Verdict.MATCH, ordered[free[0]], incidents_within)
         elif within:
@@ -623,6 +645,31 @@ def _match(
             verdict = DetectionVerdict(detection, Verdict.FALSE_POSITIVE, None, ())
         verdicts.append(verdict)
     return tuple(verdicts), matched
+
+
+def _match_own_components(ordered: list[Incident], taken: list[Detection]) -> dict[int, int]:
+    """The first pass (`.claude/decisions/evaluation.md`, 2026-12-15): each detection of
+    `taken` (in matching order) that names a component goes to the earliest incident of
+    `ordered` not yet matched on that component whose window contains it. Returns the
+    position in `ordered` of the incident each such detection matched, by its index in
+    `taken`. A detection without a component is left to the second pass."""
+    own: dict[int, int] = {}
+    for index, detection in enumerate(taken):
+        if detection.component is None:
+            continue
+        position = next(
+            (
+                i
+                for i, incident in enumerate(ordered)
+                if i not in own.values()
+                and incident.component == detection.component
+                and incident.window_contains(detection.detected_at)
+            ),
+            None,
+        )
+        if position is not None:
+            own[index] = position
+    return own
 
 
 def incidents_inside(incidents: Sequence[Incident], window: ReplayWindow) -> list[Incident]:
@@ -738,6 +785,8 @@ def _metrics(  # noqa: PLR0913 - a run and a pool give the same six inputs, comp
     metrics: dict[str, float] = {
         "detection.incidents": len(outcomes),
         "detection.incidents_detected": len(detected),
+        # A count, not a share: no interval, and 0 for a detector that names no component.
+        "detection.incidents_found_on_own_component": sum(o.on_own_component for o in outcomes),
         "detection.incidents_missed": len(outcomes) - len(detected),
         "detection.detections": len(verdicts),
         "detection.matches": counts[Verdict.MATCH],

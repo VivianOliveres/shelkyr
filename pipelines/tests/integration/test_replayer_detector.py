@@ -587,6 +587,8 @@ def test_fixed_rate_replay_logs_the_detection_metrics_to_its_mlflow_run(config, 
     assert metrics == {
         "detection.incidents": 1,
         "detection.incidents_detected": 1,
+        # The fixed rate names no component: matched by time alone.
+        "detection.incidents_found_on_own_component": 0,
         "detection.incidents_missed": 0,
         "detection.detections": len(rows),
         "detection.matches": verdicts.count(MATCH),

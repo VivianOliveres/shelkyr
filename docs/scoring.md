@@ -1,7 +1,8 @@
 # The score of an experiment
 
-Written on 2026-12-02. It says how Shelkyr turns the detections of an experiment into one
-number, where the formula comes from, and what the number does not say. The code is the
+Written on 2026-12-02; the matching updated on 2026-12-15. It says how Shelkyr turns the
+detections of an experiment into one number, where the formula comes from, and what the
+number does not say. The code is the
 definition (`pipelines/src/scoring/detection.py`); when it disagrees with this page, the
 code wins and this page is corrected. Why this was chosen over the alternatives:
 `.claude/decisions/evaluation.md`, 2026-12-02. The values marked "measured" are dated
@@ -31,11 +32,33 @@ which of them moved.
 | Scoring with a credited segment ("point adjustment") [8] | to avoid: a random detector beats published methods under it |
 | Practitioner guides [9] | false alerts cost the trust of on-call engineers; one guide aims at a precision above 80% even at the cost of missed incidents. Vendor material, not a controlled study |
 
+## Matching a detection to an incident
+
+Updated on 2026-12-15 (`.claude/decisions/evaluation.md`, "A detection that names a
+component is matched first to an incident on that component"). The detections are taken in
+order of time, then of sequence, in two passes.
+
+1. A detection that names a component goes to the earliest incident not yet matched on
+   that component whose detection window contains it.
+2. Every detection still unmatched is matched by time alone: to the earliest incident not
+   yet matched whose window contains it, whatever its component. Inside a window whose
+   incidents are all matched, it is a duplicate; outside every window, excluded or a false
+   positive (below).
+
+A detection without a component (the static threshold, the fixed rate) only takes the second
+pass: those experiments score as they did before this date. A match on another component
+stays a match. Each table also reports **found on own component**: the incidents whose
+matched detection names the incident's component, as a count out of the incidents. For a
+detector that names no component it is 0, and the table says so.
+
+The first pass can give an incident a later detection than time alone would (its own
+component's, after another component's): its credit below is that later detection's.
+
 ## The formula
 
 It is NAB's, as its code computes it, on Shelkyr's detection window and matching rule (the
-`rca-evaluation` skill: the window, a match, a duplicate, an excluded detection, a false
-positive).
+section above, and the `rca-evaluation` skill: the window, a match, a duplicate, an
+excluded detection, a false positive).
 
 `s(y) = 2 / (1 + e^(5y)) − 1`, and `s(y) = −1` when `y > 3`.
 
@@ -95,7 +118,8 @@ scored at all.
   results scored with two lists are not pooled.
 
 Where this differs from NAB's code: time is continuous here and NAB counts rows; NAB keeps
-the best detection of a window, Shelkyr the matched one, which is the earliest; NAB leaves
+the best detection of a window, Shelkyr the matched one (the earliest on the incident's
+component, else the earliest); NAB leaves
 out a learning period at the start of each file and Shelkyr has none; a false positive looks
 for the window before it inside its own run only.
 

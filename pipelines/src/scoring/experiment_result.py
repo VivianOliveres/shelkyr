@@ -33,9 +33,10 @@ re-scored from its stored `detection` rows and pooled into one score
   the first line of its table, so a tuning-day number is never read as an eval number.
 
 The table opens with NAB's score (`.claude/decisions/evaluation.md`, 2026-12-02;
-`docs/scoring.md`): its value, its raw parts and its interval over the incidents only. Then
-the excluded detections and, per category, the unlabelled failures with an excluded
-detection, out of those the scenarios reach.
+`docs/scoring.md`): its value, its raw parts and its interval over the incidents only. The
+detection rate is followed by the incidents found on their own component (2026-12-15), a
+count out of the incidents. Then the excluded detections and, per category, the unlabelled
+failures with an excluded detection, out of those the scenarios reach.
 
 Logged: one MLflow run per result, in the MLflow experiment `RESULT_MLFLOW_EXPERIMENT`, with
 the experiment's id and name, the scenarios and the replay runs pooled, the scoring
@@ -455,6 +456,21 @@ def _nab_rows(pooled: PooledScore) -> list[tuple[str, str, str]]:
     ]
 
 
+def _own_component_row(pooled: PooledScore) -> tuple[str, str, str]:
+    """The incidents found on their own component, out of the incidents
+    (`.claude/decisions/evaluation.md`, 2026-12-15). Its 0 says nothing of a detector that
+    names no component: the note says which case it is."""
+    m = pooled.metrics
+    found = f"{m['detection.incidents_found_on_own_component']:.0f}/{m['detection.incidents']:.0f}"
+    if any(verdict.detection.component is not None for verdict in pooled.verdicts):
+        return (
+            "found on own component",
+            found,
+            "incidents whose matched detection names their component",
+        )
+    return ("found on own component", found, "no detection names a component")
+
+
 def _metric_lines(pooled: PooledScore) -> list[str]:
     m, undefined = pooled.metrics, pooled.undefined
 
@@ -472,6 +488,7 @@ def _metric_lines(pooled: PooledScore) -> list[str]:
     rows = [
         *_nab_rows(pooled),
         ("detection rate", value("detection.rate", 3), f"{detected:.0f}/{incidents:.0f}{interval}"),
+        _own_component_row(pooled),
         ("delay median (s)", value("detection.delay_median_s", 1), over),
         ("delay p90 (s)", value("detection.delay_p90_s", 1), over),
         (

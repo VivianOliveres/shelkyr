@@ -164,6 +164,21 @@ def test_score_replay_run_logs_params_days_metrics_and_the_matching(s3, mlflow, 
     ) in records
 
 
+def test_score_replay_run_matches_each_row_to_the_incident_on_its_component(s3, mlflow):
+    # 10:25 lies in the windows of Tomcat01 (10:11 to 10:27) and Mysql02 (10:23 to 10:39).
+    db = FakeConnection(rows=[row(0, at(12, 10, 25), "Mysql02")])
+
+    score = score_replay_run(db, s3, RUN_ID, WINDOW, 2, 1)
+
+    assert [(o.incident.component, o.match is not None) for o in score.outcomes] == [
+        ("Tomcat01", False),
+        ("Mysql02", True),
+    ]
+    assert mlflow.metrics["detection.incidents_found_on_own_component"] == 1
+    (logged,) = mlflow.dicts[MATCHING_ARTIFACT]["detections"]
+    assert (logged["component"], logged["incident"]["component"]) == ("Mysql02", "Mysql02")
+
+
 def test_score_replay_run_excludes_a_detection_inside_a_committed_exclusion(s3, mlflow):
     # 03-12 11:40 lies in the committed exclusion 2021-03-12-1137 (11:36 to 11:57, UTC+8).
     rows = [row(0, at(12, 10, 13)), row(1, at(12, 11, 40)), row(2, at(12, 12))]
