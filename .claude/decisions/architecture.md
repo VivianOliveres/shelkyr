@@ -542,3 +542,49 @@ owner on 2026-12-15.
 **Open**: the rule's values rest on one labelled incident and three look-alikes of the
 train days; a slow fill to 100% has no step and stays unseen, which is a real failure
 nobody labelled.
+
+## 2026-12-15: Step 4 is a minimum deviation on the memory family, from a spread fitted on the train days; load normalisation is not built
+
+**Problem**: `robust-z-z20-k3-w30-rise5` writes 53 false positives on the train days and 9
+on the tuning days. Step 4 of `docs/anomaly-detector.md` planned load normalisation for
+them. A reading of the 62 (2026-12-15, offline, a Python copy of the detector that
+reproduces every stored row) estimates that load normalisation removes 3 on the train days
+and none on the tuning days: the load explains 2 to 3 points of a Tomcat's CPU, the false
+positives move 10 to 70. The one lever with a size is a minimum absolute deviation, and
+almost all of its cut is in the memory family, where a move of a few hundred of `CacheMem`
+against a 30-minute scale of 0.4 to 7 gives a z of 20 to 1000.
+**Decided** (proposed by Claude, approved by the owner on 2026-12-15):
+- **The rule.** In the `robust_z` algorithm, a series of a listed family deviates only when
+  its z reaches `z_min` AND `|value - median|` is at least `spreads` times the series'
+  spread in the normal state. Section `[detector.min_deviation]` of the experiment:
+  `families` (here `["memory"]`), `spreads`, `normal_state` (a version id). Absent, nothing
+  changes: the files already replayed are not edited.
+- **The spread** of a series (component, KPI name) is 1.4826 x MAD of its values over the
+  days fitted, else 1.2533 x the mean absolute deviation, the constants the detector's
+  scale already uses. A series constant on those days has a spread of 0, so no floor.
+- **The first normal state.** Migration: `normal_state_version` (version id, kind, days
+  fitted on, code version) and `normal_state` (version id, component, series,
+  `payload_kind`, JSON payload), as the entry of 2026-11-26 laid out. Payload kind
+  `series_spread.v1`: the spread and the number of points. A Python step fits it from
+  bronze `MetricContainer`, refuses any day that is not a train day (`DAY_ROLES`) and
+  refuses to write an existing version id: a version is immutable once written.
+- **The detector** loads the version when it processes the start message. An unknown
+  version, or a row that does not deserialize, is an error of the run. A series of a
+  listed family with no row in the version never deviates. The evidence of a detection
+  carries the spread and the floor of each series.
+- **Values**: `spreads` of 0.5, 1 and 2 are replayed, one experiment file each, and the
+  choice is made on the tuning days.
+**Rejected**:
+- Load normalisation as step 4 planned: estimated at 3 false positives of 62.
+- The floor on every family: on cpu and disk_io it removes about 3.
+- A fixed floor in points on the percentage series (the largest estimated cut): it
+  switches off series whose whole daily range is under 1 point.
+- Suppressing known clock slots (the 01:00 Tomcat cache drop, 23:55 on `Mysql01`):
+  fitted in-sample on the train days, it did nothing on the tuning days.
+- A spread recomputed during the replay over a long trailing window: empty at the start
+  of a day scenario, and not what was estimated.
+**Open**: the estimate loses 3 or 4 found incidents (Tomcat disk I/O faults found only
+through a small memory move); making them findable on the disk_io family is not decided.
+The train-day results of these experiments are in-sample for the spread; the tuning days
+are not. The gain expected on the tuning days (about 3 false positives of 9) is inside the
+score's interval.
