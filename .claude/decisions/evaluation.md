@@ -400,3 +400,41 @@ owner, who approved Claude's recommendation on each on 2026-12-02.
 - A late reaction to the 03-24 14:20 outage after 14:29 is matched to the `Tomcat02`
   incident of 14:30.
 - One reading set every window, from business KPIs and light telemetry.
+
+## 2026-12-15: A detection that names a component is matched first to an incident on that component
+
+**Problem**: the matching of 2026-11-30 reads time only. With a detector that names its
+component (`robust_z`, 2026-12-11), the reading of step 2 found a detection on `IG02`, for
+`IG02`'s own high CPU incident (2021-03-12 10:24, detected at 10:26), given to an earlier
+`Mysql01` incident whose window still held it: `IG02` was counted missed and `Mysql01`
+found. And a `Mysql02` incident was matched by a `Tomcat01` detection while `Mysql02`'s
+own, later in the window, was scored a duplicate. The platform is meant to help an on-duty
+engineer, so which component a detection names matters. Proposed by Claude, approved by
+the owner on 2026-12-15 ("a scorer that prefers the incident on the detection's own
+component, with found on the right component reported as its own count"); the two-pass
+form below is Claude's reading of that approval.
+**Decided**:
+- The matching runs in two passes over the detections, each in the order of the 2026-11-30
+  rule. First, a detection that names a component goes to the earliest incident not yet
+  matched ON THAT COMPONENT whose detection window contains it. Then every detection still
+  unmatched is treated as before: the earliest incident not yet matched whose window
+  contains it, whatever its component; a duplicate when all are matched; excluded; false
+  positive.
+- A detection without a component (the static threshold, the fixed rate) only takes the
+  second pass: the results of every earlier experiment are unchanged.
+- A match on another component stays a match: the detector found that something was wrong
+  at the right time. Each result also reports "found on its own component": the incidents
+  whose matched detection names the incident's component, as a count beside the detection
+  rate. The score's formula and weights do not change.
+- The robust z results of 2026-12-11 are dated facts of the earlier matching; re-scored,
+  they may move by a few matches.
+**Rejected**:
+- Requiring the component to be right for a match: a detector without a component could
+  never match, and the root cause's component is the explainer's metric (`rca-evaluation`,
+  rule 9), scored apart.
+- One pass with a preference at each detection: an earlier detection on another component
+  would still take the incident from its own component's later detection (the `Mysql02`
+  case).
+- Leaving the matching and reporting the mix-ups by hand: every reading would redo it.
+**Open**: the family of a detection is not read: it names the wrong reason for some faults
+(an out-of-memory seen through CPU), and the reason is the explainer's to give.

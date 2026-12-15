@@ -478,3 +478,30 @@ windows of one day. Proposed by Claude, approved by the owner on 2026-12-11.
 **Open**: the per-kind choice of series rests on 3 or 4 train incidents per kind, so the
 list is a guess that the tuning days judge; whether disk space stays (one train incident)
 is the owner's call once the grid is scored.
+
+## 2026-12-15: The robust z method can open one episode per component and family
+
+**Problem**: the reading of step 2 (`docs/anomaly-detector.md`, 2026-12-11) found a high CPU
+incident on `IG01` (2021-03-10 00:19) hidden by an episode opened 17 minutes earlier on the
+same component for a filesystem change: one episode per component is shared by every
+family, so the CPU decisions extended it and no row was written. For an on-duty engineer
+the open detection said "disk space" while the CPU had since gone wrong. One case.
+Proposed by Claude, approved by the owner on 2026-12-15.
+**Decided**:
+- `robust_z` takes a parameter `episode_key`: `component` (one episode per component, as
+  the six experiments of 2026-12-11 were replayed) or `component_family` (one per component
+  and family). The grouping rule is part of the experiment (`rca-evaluation`, rule 7), so
+  the two are compared as experiments.
+- The key may be left out and then means `component`: the six files of 2026-12-11 have
+  replay runs and are not edited, and they must keep configuring the method they were
+  replayed with. This is the one default of the section, for that reason only; new files
+  write the key.
+- A fault moving two families of one component then writes two rows; the second is a
+  duplicate in the score (counted, not penalised).
+**Rejected**:
+- Changing the grouping in place with no parameter: the same experiment id would name two
+  behaviours, told apart only by the build version.
+- A required key: the six replayed files would stop parsing, and editing them changes
+  their experiment id.
+- Leaving it: the family is what the detection says about the fault; a second fault of
+  another kind on the same machine is news to the engineer.
