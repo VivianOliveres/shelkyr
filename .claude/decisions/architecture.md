@@ -505,3 +505,40 @@ Proposed by Claude, approved by the owner on 2026-12-15.
   their experiment id.
 - Leaving it: the family is what the detection says about the fault; a second fault of
   another kind on the same machine is news to the engineer.
+
+## 2026-12-15: Disk space is detected by a rise of the percentage used, not by the robust z
+
+**Problem**: the robust z method finds no "high disk space usage" incident at 3 agreeing
+series in any window (0 of 4 on the seven days, 2026-12-11): a filesystem has two readings
+of one quantity, flat most of the time, so the agreement rule cannot be met, and at 2
+series a third to a half of the family's detections were one filesystem read twice (159 of
+428 train false positives). A label-aware description of the filesystem series of the four
+train days (2026-12-15, a scratch script; it tunes nothing) showed: `_FSCapacity` is the
+percentage used; the one labelled incident (`IG02`, 2021-03-06) is a single step of
+`/tomcat` from 15% to 89%, held 4 to 6 minutes, visible at t0; three unlabelled fills have
+the same shape, all to just under 90%. Counted in 81.6 quiet hours: a rise of at least 5
+points within 5 minutes fires twice (two of those fills) and at t0 on the incident; a level
+of 90 misses all four and a level of 80 fires for good on full disks (`Mysql02`
+`/mysqlbak` at 100% all week, `MG01`/`MG02` `/tomcat` filling to 100% on 03-07, unlabelled);
+a robust z of 20 on one reading alone fires 357 times. Proposed by Claude, approved by the
+owner on 2026-12-15.
+**Decided**:
+- Inside the `robust_z` method, an optional rule of its own, in the experiment's section
+  (`[detector.rise]`): a series whose KPI name ends with `suffix` (`_FSCapacity`) decides
+  its component faulty when its value is at least `rise_min` (5 points) above the lowest
+  value of that series in the `within_minutes` (5) before it. One reading is enough: no
+  agreement, no z, no minimum history beyond one earlier point in those minutes. Its
+  detections carry the family `disk_space` and go through the same episodes.
+- The `disk_space` family leaves the robust z families of the new experiments. The z keeps
+  CPU, memory and disk I/O.
+- The three unlabelled fills of the train days are not excluded: an exclusion is a failure
+  the users felt on the business KPIs (2026-12-02), so they are scored false positives.
+**Rejected**:
+- Dropping disk space from the method: the owner wants it found.
+- One agreeing series, or a z on one reading: 357 firings in quiet time.
+- A fixed level: 90 misses the fault, 80 fires on disks that are simply full.
+- A separate algorithm and stage: one experiment configures one algorithm today, and a
+  cascade of stages is not built.
+**Open**: the rule's values rest on one labelled incident and three look-alikes of the
+train days; a slow fill to 100% has no step and stays unseen, which is a real failure
+nobody labelled.
