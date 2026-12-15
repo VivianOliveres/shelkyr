@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO normal_state (version_id, component, series, payload_kind, payload) VALUES ($1, $2, $3, $4, $5::text::jsonb)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "01dafd428eb74d26fb0a8140f78006ba627be5fff0c54f7fb95ed88e19072a04"
+}

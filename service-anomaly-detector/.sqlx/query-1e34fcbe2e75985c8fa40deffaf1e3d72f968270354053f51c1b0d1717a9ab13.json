@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO normal_state_version (version_id, kind, days, code_version) VALUES ($1, 'series_spread', ARRAY['2021-03-04'::date], 'test')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1e34fcbe2e75985c8fa40deffaf1e3d72f968270354053f51c1b0d1717a9ab13"
+}

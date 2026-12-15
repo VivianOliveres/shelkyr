@@ -20,6 +20,7 @@ use service_anomaly_detector::detector::{SECTION, parse_config};
 use service_anomaly_detector::message::{
     Decoder, Payload, ReplayMessage, Row, SCHEMA_PATH, SCHEMA_SHA256, SCHEMA_TEXT, Signal,
 };
+use service_anomaly_detector::min_deviation::PAYLOAD_KIND;
 use service_anomaly_detector::robust_z::{MAD_TO_SIGMA, MEAN_AD_TO_SIGMA};
 
 fn repository() -> PathBuf {
@@ -275,6 +276,16 @@ fn robust_z_scale_factors_are_the_train_profile_s() {
     let factor = |name: &str| python_assignment(&visibility, name).parse::<f64>().unwrap();
     assert_eq!(factor("MAD_TO_SIGMA"), MAD_TO_SIGMA);
     assert_eq!(factor("MEAN_AD_TO_SIGMA"), MEAN_AD_TO_SIGMA);
+}
+
+#[test]
+fn series_spread_payload_kind_is_the_fit_step_s() {
+    // The detector refuses a normal state row of any other kind.
+    let step = read("pipelines/src/steps/fit_series_spread.py");
+    assert_eq!(
+        python_assignment(&step, "PAYLOAD_KIND"),
+        format!("\"{PAYLOAD_KIND}\"")
+    );
 }
 
 #[test]

@@ -35,6 +35,14 @@
 //!   reading rising far enough above the lowest of the minutes before it decides its
 //!   component faulty, under the rule's own family. The parameters refuse a suffix that
 //!   overlaps an entry of `families`, so a KPI name is read by one rule only.
+//! - With a `[detector.min_deviation]` table, a point of a series of a family it lists
+//!   deviates only when its z reaches `z_min` AND its distance to the median reaches a floor
+//!   of `spreads` times the series' spread in a normal state fitted offline
+//!   (`min_deviation.rs`, `.claude/decisions/architecture.md`, 2026-12-15). A series of such
+//!   a family with no spread never deviates; the agreement counts only the series that pass
+//!   both tests. The evidence of a decision of such a family names the version, and each of
+//!   its series carries its `spread` and its `min_deviation`; the evidence of every other
+//!   decision is as without the table.
 //!
 //! The decisions of both rules go through the grouping layer (`grouping.rs`), one `Episodes`
 //! per key of `episode_key` (`.claude/decisions/architecture.md`, 2026-12-15): per component,
@@ -44,8 +52,11 @@
 //! component writes one row. The row names the component; its evidence names the family,
 //! the rule and the key.
 //!
-//! A run starts with empty state: nothing is fitted offline, and nothing reads the wall clock.
-//! Every map is ordered: two replays of one window decide and write the same.
+//! A run starts with empty state. The one thing fitted offline is the minimum deviation's
+//! spread of each series, read from Postgres by the consumer at the start of the run and
+//! handed to the method before its first row; without the table, nothing is. Nothing reads
+//! the wall clock, and every map is ordered: two replays of one window decide and write the
+//! same.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -56,6 +67,9 @@ use crate::consumer::rfc3339;
 use crate::detector::Fired;
 use crate::grouping::Episodes;
 use crate::message::{MetricContainer, Payload, ReplayMessage, Row};
+use crate::min_deviation::{
+    Floor, MinDeviation, MinDeviationParams, NormalStateRequest, RawMinDeviation, SeriesSpreads,
+};
 use crate::rise::{RawRise, Rise, RiseParams};
 
 pub(crate) const MS_PER_MINUTE: i64 = 60_000;
@@ -96,6 +110,9 @@ pub struct RobustZParams {
     pub families: BTreeMap<String, Vec<String>>,
     /// The rise rule, `[detector.rise]`; None when the section has no such table.
     pub rise: Option<RiseParams>,
+    /// The minimum deviation, `[detector.min_deviation]`; None when the section has no such
+    /// table.
+    pub min_deviation: Option<MinDeviationParams>,
 }
 
 /// What the decisions of the method are grouped by into episodes.
@@ -143,6 +160,8 @@ struct RawParams {
     families: BTreeMap<String, Vec<String>>,
     #[serde(default, deserialize_with = "present")]
     rise: Option<RawRise>,
+    #[serde(default, deserialize_with = "present")]
+    min_deviation: Option<RawMinDeviation>,
 }
 
 /// An optional key that is written: its value, even `null`, which is then refused like any
@@ -209,6 +228,24 @@ pub enum ParamsError {
          a detection's family says which rule decided it"
     )]
     RiseFamilyTaken(String),
+    #[error("min_deviation.families = {0}: expected a non-empty list of family names")]
+    MinDeviationFamilies(String),
+    #[error(
+        "min_deviation.families names {name}, which is not a family of families: expected one \
+         of {known}"
+    )]
+    MinDeviationUnknownFamily { name: String, known: String },
+    #[error("min_deviation.families names {0} twice: expected each family once")]
+    MinDeviationDuplicateFamily(String),
+    #[error(
+        "min_deviation.families names {0}, the family of the rise rule: expected a family of \
+         families, whose series the z rule reads"
+    )]
+    MinDeviationRiseFamily(String),
+    #[error("min_deviation.spreads = {0}: expected a number above 0")]
+    MinDeviationSpreads(String),
+    #[error("min_deviation.normal_state = {0}: expected a normal state version id, not empty")]
+    MinDeviationNormalState(String),
 }
 
 impl TryFrom<RawParams> for RobustZParams {
@@ -226,6 +263,10 @@ impl TryFrom<RawParams> for RobustZParams {
             episode_key: episode_key(raw.episode_key.as_ref())?,
             families: raw.families,
             rise: raw.rise.map(RiseParams::try_from).transpose()?,
+            min_deviation: raw
+                .min_deviation
+                .map(MinDeviationParams::try_from)
+                .transpose()?,
         };
         if params.min_history_minutes > params.window_minutes {
             return Err(ParamsError::HistoryLongerThanWindow {
@@ -236,6 +277,9 @@ impl TryFrom<RawParams> for RobustZParams {
         check_families(&params.families)?;
         if let Some(rise) = &params.rise {
             rise.check_against(&params.families)?;
+        }
+        if let Some(rule) = &params.min_deviation {
+            rule.check_against(&params.families, params.rise.as_ref())?;
         }
         Ok(params)
     }
@@ -366,11 +410,13 @@ struct Deviation {
     event_ms: i64,
     value: f64,
     robust: Robust,
+    /// The minimum deviation it reached, for a series of a family the floor applies to.
+    floor: Option<Floor>,
 }
 
 impl Deviation {
     fn evidence(&self, kpi_name: &str) -> Json {
-        json!({
+        let mut evidence = json!({
             "kpi_name": kpi_name,
             "value": self.value,
             "median": self.robust.median,
@@ -378,7 +424,12 @@ impl Deviation {
             "z": self.robust.z,
             "deviated_at": rfc3339(self.clock_ms),
             "event_time": rfc3339(self.event_ms),
-        })
+        });
+        if let (Some(floor), Some(fields)) = (self.floor, evidence.as_object_mut()) {
+            fields.insert("spread".into(), json!(floor.spread));
+            fields.insert("min_deviation".into(), json!(floor.min_deviation));
+        }
+        evidence
     }
 }
 
@@ -454,6 +505,24 @@ fn deviating_since(
         .collect()
 }
 
+/// What the minimum deviation says of a point of `row`, of `family`, whose z reached `z_min`,
+/// `deviation` being its distance to the median: Some(None) when no floor applies to the
+/// family, Some(the floor) when the point reaches its series' floor, None when it does not
+/// deviate.
+fn floor_test(
+    rule: Option<&MinDeviation>,
+    family: usize,
+    row: &MetricContainer,
+    deviation: f64,
+) -> Option<Option<Floor>> {
+    match rule.filter(|rule| rule.applies_to(family)) {
+        None => Some(None),
+        Some(rule) => rule
+            .cleared(&row.cmdb_id, &row.kpi_name, deviation)
+            .map(Some),
+    }
+}
+
 /// A point of a series, from one row, and the replay clock after it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Point {
@@ -474,6 +543,8 @@ pub struct RobustZ {
     families: Vec<(String, Vec<String>)>,
     components: BTreeMap<String, Component>,
     rise: Option<Rise>,
+    /// Boxed: its state would make the method much larger than the other algorithms.
+    min_deviation: Option<Box<MinDeviation>>,
     episode_key: EpisodeKey,
     /// The episodes of each key that has decided: (component, None) under `component`,
     /// (component, family name) under `component_family`.
@@ -483,6 +554,7 @@ pub struct RobustZ {
 impl RobustZ {
     pub fn new(params: &RobustZParams) -> Self {
         let minutes = |count: u32| i64::from(count) * MS_PER_MINUTE;
+        let families: Vec<(String, Vec<String>)> = params.families.clone().into_iter().collect();
         Self {
             test: PointTest {
                 z_min: params.z_min,
@@ -494,11 +566,28 @@ impl RobustZ {
             agreeing: usize::try_from(params.agreeing_series).unwrap_or(usize::MAX),
             agreement_ms: minutes(params.agreement_minutes),
             quiet_ms: minutes(params.quiet_minutes),
-            families: params.families.clone().into_iter().collect(),
+            min_deviation: params
+                .min_deviation
+                .as_ref()
+                .map(|rule| Box::new(MinDeviation::new(rule, &families))),
+            families,
             components: BTreeMap::new(),
             rise: params.rise.as_ref().map(Rise::new),
             episode_key: params.episode_key,
             episodes: BTreeMap::new(),
+        }
+    }
+
+    /// The normal state the method must be handed before the first row of the run, until it
+    /// is: the minimum deviation's version.
+    pub fn normal_state_needed(&self) -> Option<NormalStateRequest> {
+        self.min_deviation.as_ref().and_then(|rule| rule.needed())
+    }
+
+    /// The spreads of the minimum deviation's version, read by the consumer.
+    pub fn load_normal_state(&mut self, spreads: SeriesSpreads) {
+        if let Some(rule) = &mut self.min_deviation {
+            rule.load(spreads);
         }
     }
 
@@ -574,7 +663,9 @@ impl RobustZ {
         })
     }
 
-    /// Whether the point of `row`'s series deviates; its deviation is then recorded.
+    /// Whether the point of `row`'s series deviates: its z reaches `z_min` and, for a family
+    /// of the minimum deviation, its distance to the median reaches the series' floor. Its
+    /// deviation is then recorded.
     fn deviates(&mut self, row: &MetricContainer, family: usize, point: Point) -> bool {
         let component = self.components.entry(row.cmdb_id.clone()).or_default();
         let series = component
@@ -586,13 +677,27 @@ impl RobustZ {
         if robust.z < self.test.z_min {
             return false;
         }
+        let deviation = (point.value - robust.median).abs();
+        let floored = self.min_deviation.as_deref();
+        let Some(floor) = floor_test(floored, family, row, deviation) else {
+            return false;
+        };
         series.latest_deviation = Some(Deviation {
             clock_ms: point.clock_ms,
             event_ms: point.event_ms,
             value: point.value,
             robust,
+            floor,
         });
         true
+    }
+
+    /// The points a series keeps, and whether it has deviated in this run; None when it has
+    /// no state.
+    #[cfg(test)]
+    pub(crate) fn series_state(&self, cmdb_id: &str, kpi_name: &str) -> Option<(usize, bool)> {
+        let series = self.components.get(cmdb_id)?.get(kpi_name)?;
+        Some((series.points.len(), series.latest_deviation.is_some()))
     }
 
     fn evidence(&self, family: usize, agreeing: &[(&String, &Deviation)]) -> Json {
@@ -600,14 +705,22 @@ impl RobustZ {
             .iter()
             .map(|(kpi, deviation)| deviation.evidence(kpi))
             .collect();
-        json!({
+        let mut evidence = json!({
             "family": self.families.get(family).map(|(name, _)| name.as_str()),
             "rule": RULE,
             "series": series,
             "z_min": self.test.z_min,
             "agreeing_series": self.agreeing,
             "agreement_minutes": self.agreement_ms / MS_PER_MINUTE,
-        })
+        });
+        let floored = self
+            .min_deviation
+            .as_ref()
+            .filter(|rule| rule.applies_to(family));
+        if let (Some(rule), Some(fields)) = (floored, evidence.as_object_mut()) {
+            fields.insert("normal_state".into(), json!(rule.normal_state()));
+        }
+        evidence
     }
 }
 
@@ -624,7 +737,7 @@ pub(crate) mod tests {
     pub(crate) const TOMCAT: &str = "Tomcat01";
     const MG: &str = "MG01";
     pub(crate) const USER_TIME: &str = "OSLinux-CPU_CPU_CPUUserTime";
-    const JVM_CPU: &str = "JVM-Operating System_7779_JVM_JVM_CPULoad";
+    pub(crate) const JVM_CPU: &str = "JVM-Operating System_7779_JVM_JVM_CPULoad";
     const USED_MEM: &str = "OSLinux-OSLinux_MEMORY_MEMORY_MEMUsedMemPerc";
     const FS_USED: &str = "OSLinux-OSLinux_FILESYSTEM_-tomcat_FSUsedSpace";
     const NOT_LISTED: &str = "OSLinux-OSLinux_NETWORK_ens160_NETBandwidthUtil";
@@ -633,13 +746,13 @@ pub(crate) mod tests {
     /// The values of a baseline, in turn. Over 13 points: median 40.0, MAD 0.3.
     const LEVELS: [f64; 6] = [40.0, 41.5, 39.2, 40.8, 40.3, 39.7];
     /// A baseline of 13 points from T ends 33 minutes after it: past the 30 of history.
-    const BASELINE_POINTS: usize = 13;
+    pub(crate) const BASELINE_POINTS: usize = 13;
     /// A minute after the last point of a baseline from T.
     pub(crate) const AFTER: i64 = T + 34 * MINUTE;
     /// Far from a baseline: z of about 124.
     pub(crate) const SPIKE: f64 = 95.0;
 
-    fn families() -> BTreeMap<String, Vec<String>> {
+    pub(crate) fn families() -> BTreeMap<String, Vec<String>> {
         let family = |name: &str, entries: &[&str]| {
             let entries = entries.iter().map(|entry| (*entry).to_owned()).collect();
             (name.to_owned(), entries)
@@ -666,6 +779,7 @@ pub(crate) mod tests {
             episode_key: EpisodeKey::Component,
             families: families(),
             rise: None,
+            min_deviation: None,
         }
     }
 
@@ -706,7 +820,7 @@ pub(crate) mod tests {
     }
 
     /// The baselines from T of `series` (component, KPI name), in available-time order.
-    fn baselines(series: &[(&str, &str)]) -> Vec<ReplayMessage> {
+    pub(crate) fn baselines(series: &[(&str, &str)]) -> Vec<ReplayMessage> {
         let mut all: Vec<ReplayMessage> = series
             .iter()
             .flat_map(|(component, kpi)| baseline(component, kpi, T, BASELINE_POINTS))
@@ -1243,7 +1357,14 @@ pub(crate) mod tests {
     /// family), the JVM's CPU two minutes later. The clock is a quarter of a second after each
     /// point: the decision time is the clock's, the point's time its event time.
     fn cpu_fault_evidence() -> Fired {
-        let mut method = warmed(&[(TOMCAT, USER_TIME), (TOMCAT, JVM_CPU), (TOMCAT, FS_USED)]);
+        cpu_fault_evidence_with(RobustZ::new(&params()))
+    }
+
+    /// The same with `method`, fresh: its normal state loaded when it needs one.
+    pub(crate) fn cpu_fault_evidence_with(method: RobustZ) -> Fired {
+        let mut method = method;
+        let baselines = baselines(&[(TOMCAT, USER_TIME), (TOMCAT, JVM_CPU), (TOMCAT, FS_USED)]);
+        assert_eq!(feed(&mut method, &baselines), []);
         let rows = [
             metric(TOMCAT, USER_TIME, AFTER, SPIKE),
             metric(TOMCAT, FS_USED, AFTER, SPIKE),
@@ -1289,6 +1410,20 @@ pub(crate) mod tests {
         assert!((scale - 0.3 * MAD_TO_SIGMA).abs() < 1e-9, "{scale}");
         let z = jvm["z"].as_f64().unwrap();
         assert!((z - 28.0 / scale).abs() < 1e-9, "{z}");
+    }
+
+    /// The evidence of `cpu_fault_evidence` as the method wrote it before the minimum
+    /// deviation existed: the replayed experiments' evidence, which must not move.
+    pub(crate) const CPU_FAULT_EVIDENCE: &str = r#"{"agreeing_series":2,"agreement_minutes":3,"episode_key":"component","family":"cpu","rule":"robust_z","series":[{"deviated_at":"2021-03-04T02:36:00.250Z","event_time":"2021-03-04T02:36:00.000Z","kpi_name":"JVM-Operating System_7779_JVM_JVM_CPULoad","median":40.0,"scale":0.44477999999999573,"value":12.0,"z":62.95247088448282},{"deviated_at":"2021-03-04T02:34:00.250Z","event_time":"2021-03-04T02:34:00.000Z","kpi_name":"OSLinux-CPU_CPU_CPUUserTime","median":40.0,"scale":0.44477999999999573,"value":95.0,"z":123.65663923737696}],"z_min":10.0}"#;
+
+    #[test]
+    fn without_a_min_deviation_the_evidence_is_the_one_written_before_it_byte_for_byte() {
+        let fired = cpu_fault_evidence();
+        assert_eq!(fired.evidence.to_string(), CPU_FAULT_EVIDENCE);
+        assert_eq!(
+            (fired.detected_at_ms, fired.component.as_deref()),
+            (AFTER + 2 * MINUTE + 250, Some(TOMCAT))
+        );
     }
 
     #[test]

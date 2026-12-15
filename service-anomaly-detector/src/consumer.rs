@@ -23,7 +23,8 @@
 //!
 //! A thread, not an async task: decoding and tracking every message is CPU work, and the
 //! blocking poll keeps it off the runtime that serves the API. The thread also writes the
-//! detections, synchronously (`store.rs` says why).
+//! detections, synchronously (`store.rs` says why), and reads the normal state a run's
+//! detector needs when it processes the run's start message, before the next message.
 //!
 //! The wall clock is read here for poll timeouts and pauses (I/O timeouts) and for a run's
 //! throughput (a log of the service itself); the tracker, which holds the logic, never sees
@@ -356,23 +357,45 @@ impl Reader {
     }
 
     /// A run starts, or is read again from its start: its earlier rows go first, unless it
-    /// is closed to writes (`store.rs` says why).
+    /// is closed to writes (`store.rs` says why). An open run then reads the normal state its
+    /// detector needs, before the next message.
     fn start(&mut self, started: &Started, replay_run_id: &str, at: (i64, u32)) {
         self.run_started = Some(Instant::now());
         log_start(started, &lock(&self.tracker), at);
         match self.store.open_run(replay_run_id) {
-            Ok(RunState::Open { deleted: 0 }) => {}
             Ok(RunState::Open { deleted }) => {
-                info!(
-                    replay_run_id,
-                    deleted, "detections of an earlier reading of this run deleted"
-                );
+                log_deleted(replay_run_id, deleted);
+                self.load_normal_state(replay_run_id);
             }
             Ok(RunState::Closed) => self.read_only(replay_run_id),
             Ok(RunState::Unknown) => self.fail(replay_run_id, unknown_run(replay_run_id), None),
             Err(error) => self.fail(
                 replay_run_id,
                 format!("the run could not be opened in the database: {error}"),
+                error.detail(),
+            ),
+        }
+    }
+
+    /// The normal state the detector of run `replay_run_id` needs, read and handed to it; a
+    /// read that fails puts the run in error.
+    fn load_normal_state(&self, replay_run_id: &str) {
+        let Some(needed) = lock(&self.tracker).normal_state_needed(replay_run_id) else {
+            return;
+        };
+        match self.store.series_spreads(&needed.version, &needed.suffixes) {
+            Ok(spreads) => {
+                info!(
+                    replay_run_id,
+                    normal_state = %needed.version,
+                    series = spreads.len(),
+                    "normal state loaded"
+                );
+                lock(&self.tracker).record_normal_state(replay_run_id, spreads);
+            }
+            Err(error) => self.fail(
+                replay_run_id,
+                format!("the normal state could not be loaded: {error}"),
                 error.detail(),
             ),
         }
@@ -411,6 +434,15 @@ impl Reader {
     fn fail(&self, replay_run_id: &str, error: String, detail: Option<String>) {
         error!(replay_run_id, %error, detail, "the run is in error: it will not be reported done");
         lock(&self.tracker).record_failure(replay_run_id, error);
+    }
+}
+
+fn log_deleted(replay_run_id: &str, deleted: u64) {
+    if deleted > 0 {
+        info!(
+            replay_run_id,
+            deleted, "detections of an earlier reading of this run deleted"
+        );
     }
 }
 
@@ -546,6 +578,7 @@ fn log_end(mismatches: &[Mismatch], tracker: &Tracker, seconds: Option<f64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::min_deviation::SeriesSpreads;
     use rdkafka::Timestamp;
     use rdkafka::message::OwnedMessage;
     use serde_json::Value as Json;
@@ -595,6 +628,8 @@ mod tests {
     #[derive(Debug, Default)]
     struct Calls {
         opened: Vec<String>,
+        /// Each normal state read: (version, suffixes).
+        loaded: Vec<(String, Vec<String>)>,
         /// Each detection, with whether the status showed its run done when it was written.
         inserted: Vec<(Detection, bool)>,
     }
@@ -607,6 +642,7 @@ mod tests {
         refuse_insert: bool,
         /// What `open_run` answers when it does not refuse.
         state: RunState,
+        refuse_normal_state: bool,
     }
 
     fn refused() -> crate::store::StoreError {
@@ -622,6 +658,20 @@ mod tests {
             refuse_if(self.refuse_clear)?;
             self.calls.lock().unwrap().opened.push(replay_run_id.into());
             Ok(self.state)
+        }
+
+        fn series_spreads(
+            &self,
+            version: &str,
+            suffixes: &[String],
+        ) -> Result<SeriesSpreads, crate::store::StoreError> {
+            let asked = (version.to_owned(), suffixes.to_vec());
+            self.calls.lock().unwrap().loaded.push(asked);
+            let refused = crate::store::StoreError::UnknownNormalState(version.into());
+            let key = ("Tomcat01".into(), "OSLinux-CPU_CPU_CPUCpuUtil".into());
+            (!self.refuse_normal_state)
+                .then(|| SeriesSpreads::from([(key, 0.5)]))
+                .ok_or(refused)
         }
 
         fn insert(&self, detection: &Detection) -> Result<(), crate::store::StoreError> {
@@ -641,6 +691,8 @@ mod tests {
         tracker: Arc<Mutex<Tracker>>,
         values: Vec<Vec<u8>>,
         calls: Arc<Mutex<Calls>>,
+        /// Whether the store refuses to read a normal state, as for an unknown version.
+        refuse_normal_state: bool,
     }
 
     impl Harness {
@@ -650,6 +702,7 @@ mod tests {
                 tracker: Arc::new(Mutex::new(Tracker::default())),
                 values: fixture_values(),
                 calls: Arc::default(),
+                refuse_normal_state: false,
             }
         }
 
@@ -668,6 +721,7 @@ mod tests {
                 refuse_clear,
                 refuse_insert,
                 state,
+                refuse_normal_state: self.refuse_normal_state,
             };
             Reader::new(
                 Arc::clone(&self.decoder),
@@ -1397,5 +1451,116 @@ mod tests {
         let mut expected: Vec<u64> = (1..=FIRST_PROBLEMS_LOGGED).collect();
         expected.extend([100_000, 200_000, 300_000]);
         assert_eq!(logged, expected);
+    }
+
+    /// A robust z experiment with a floor on its CPU family, from normal state
+    /// `series-spread-test-v1`.
+    const FLOORED: &str = r#"{"detector":{"agreeing_series":1,"agreement_minutes":3,"algorithm":"robust_z","families":{"cpu":["CPU_CPU_CPUCpuUtil"]},"min_deviation":{"families":["cpu"],"normal_state":"series-spread-test-v1","spreads":1.0},"min_history_minutes":0,"min_points":2,"quiet_minutes":15,"window_minutes":60,"z_min":10.0},"name":"x"}"#;
+
+    /// A run of `experiment_config`: its start, two rows, its end marker.
+    fn run_of(reader: &mut Reader, experiment_config: &str) {
+        let messages = [
+            start_of(experiment_config),
+            metric_at(WINDOW_START + 30_000),
+            metric_at(WINDOW_START + 60_000),
+            end_after(2),
+        ];
+        for (message, offset) in messages.iter().zip(0_i64..) {
+            reader.process(message, (offset, 7));
+        }
+    }
+
+    #[test]
+    fn start_of_an_open_run_reads_the_normal_state_its_detector_needs() {
+        let harness = Harness::new();
+        let mut reader = harness.reader();
+        let logs = captured(Level::INFO, || run_of(&mut reader, FLOORED));
+        let loaded = harness.calls.lock().unwrap().loaded.clone();
+        let suffixes = vec!["CPU_CPU_CPUCpuUtil".to_owned()];
+        assert_eq!(loaded, [("series-spread-test-v1".to_owned(), suffixes)]);
+        let tracker = harness.tracker.lock().unwrap();
+        assert_eq!(
+            tracker.normal_state_needed(RUN),
+            None,
+            "handed to the detector"
+        );
+        let status = tracker.status("v");
+        assert_eq!((status.done, status.error), (true, None));
+        let line = lines(&logs, "normal state loaded");
+        assert_eq!(line.len(), 1);
+        assert_eq!(
+            (&line[0]["normal_state"], &line[0]["series"]),
+            (&Json::from("series-spread-test-v1"), &Json::from(1))
+        );
+    }
+
+    #[test]
+    fn a_normal_state_not_read_puts_the_run_in_error_and_writes_nothing() {
+        let mut harness = Harness::new();
+        harness.refuse_normal_state = true;
+        let mut reader = harness.reader();
+        let logs = captured(Level::INFO, || run_of(&mut reader, FLOORED));
+        let status = harness.tracker.lock().unwrap().status("v");
+        let error = status.error.unwrap();
+        assert!(
+            error.starts_with(
+                "the normal state could not be loaded: normal state version \
+                 series-spread-test-v1 is not in the service's database"
+            ),
+            "{error}"
+        );
+        assert!(!status.done);
+        assert!(harness.calls.lock().unwrap().inserted.is_empty());
+        let failed = lines(&logs, "the run is in error: it will not be reported done");
+        assert_eq!(failed.len(), 1);
+    }
+
+    #[test]
+    fn a_run_closed_to_writes_or_unknown_reads_no_normal_state() {
+        for state in [RunState::Closed, RunState::Unknown] {
+            let harness = Harness::new();
+            let mut reader = harness.reader_with(false, false, state);
+            run_of(&mut reader, FLOORED);
+            assert!(harness.calls.lock().unwrap().loaded.is_empty(), "{state:?}");
+        }
+        let harness = Harness::new();
+        let mut reader = harness.reader_with(false, false, RunState::Closed);
+        run_of(&mut reader, FLOORED);
+        let status = harness.tracker.lock().unwrap().status("v");
+        assert_eq!(
+            (status.done, status.error),
+            (true, None),
+            "followed, not written"
+        );
+    }
+
+    #[test]
+    fn a_run_without_a_floor_reads_no_normal_state() {
+        let harness = Harness::new();
+        let mut reader = harness.reader();
+        fixed_rate_run(&mut reader);
+        assert!(harness.calls.lock().unwrap().loaded.is_empty());
+    }
+
+    #[test]
+    fn rows_of_an_earlier_reading_deleted_at_the_start_are_logged_when_there_are_some() {
+        for (deleted, expected) in [(0, None), (1, Some(1)), (3, Some(3))] {
+            let harness = Harness::new();
+            let mut reader = harness.reader_with(false, false, RunState::Open { deleted });
+            let logs = captured(Level::INFO, || fixed_rate_run(&mut reader));
+            let line = lines(
+                &logs,
+                "detections of an earlier reading of this run deleted",
+            );
+            let logged: Vec<u64> = line
+                .iter()
+                .map(|line| line["deleted"].as_u64().unwrap())
+                .collect();
+            assert_eq!(
+                logged,
+                expected.into_iter().collect::<Vec<_>>(),
+                "{deleted}"
+            );
+        }
     }
 }

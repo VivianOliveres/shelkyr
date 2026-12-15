@@ -1,5 +1,6 @@
-//! The service's Postgres: one pool, the writes of the `detection` table and the probe of
-//! `/ready`.
+//! The service's Postgres: one pool, the writes of the `detection` table, the read of a
+//! normal state (`series_spreads`, at the start of a run whose detector needs one) and the
+//! probe of `/ready`.
 //!
 //! The consumer thread writes synchronously: a detection is committed before the next message
 //! is processed, so every row of a run is committed before its end marker makes it done (the
@@ -42,12 +43,13 @@ use sqlx::Connection;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use tokio::runtime::Handle;
 
+use crate::min_deviation::{PAYLOAD_KIND, SeriesSpreads, spread_of};
 use crate::tracker::Detection;
 
 /// The consumer thread is the only writer; the second connection serves `/ready`.
 const MAX_CONNECTIONS: u32 = 2;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
-/// One statement of the consumer thread, acquisition included.
+/// One call of the consumer thread to the database, acquisition included.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -73,6 +75,31 @@ pub enum StoreError {
          finished, or its row is gone): its detections can no longer be written"
     )]
     RunNotOpen(String),
+    #[error(
+        "normal state version {0} is not in the service's database: expected a version written \
+         by the fit step (pipelines/src/steps/fit_series_spread.py)"
+    )]
+    UnknownNormalState(String),
+    #[error(
+        "normal state version {version}, component {component}, series {series}: payload_kind \
+         {found}, expected {PAYLOAD_KIND}"
+    )]
+    PayloadKind {
+        version: String,
+        component: String,
+        series: String,
+        found: String,
+    },
+    #[error(
+        "normal state version {version}, component {component}, series {series}: the payload \
+         is not a {PAYLOAD_KIND}: {reason}"
+    )]
+    Payload {
+        version: String,
+        component: String,
+        series: String,
+        reason: String,
+    },
 }
 
 impl From<sqlx::Error> for StoreError {
@@ -200,10 +227,81 @@ pub async fn insert_detection(pool: &PgPool, detection: &Detection) -> Result<()
     Ok(())
 }
 
-/// Where the consumer thread writes a run's detections. Blocking.
+/// The spreads of normal state `version` for the series whose name ends with one of
+/// `suffixes`, by (component, series). An unknown version, a row of another payload kind or
+/// a payload that is not one of `PAYLOAD_KIND` is an error naming it, never a default.
+pub async fn series_spreads(
+    pool: &PgPool,
+    version: &str,
+    suffixes: &[String],
+) -> Result<SeriesSpreads, StoreError> {
+    let known = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM normal_state_version WHERE version_id = $1) AS "known!""#,
+        version
+    )
+    .fetch_one(pool)
+    .await?;
+    if !known {
+        return Err(StoreError::UnknownNormalState(version.to_owned()));
+    }
+    // `right`, not LIKE: an `_` of a suffix is a character, not a wildcard. The rows come in
+    // no defined order (and a locale's order is not byte order): they are keyed in a map.
+    let rows = sqlx::query_as!(
+        StateRow,
+        r#"SELECT component, series, payload_kind, payload::text AS "payload!"
+           FROM normal_state
+           WHERE version_id = $1
+             AND EXISTS (SELECT 1 FROM unnest($2::text[]) AS suffix
+                         WHERE right(series, length(suffix)) = suffix)"#,
+        version,
+        suffixes
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().map(|row| row.spread(version)).collect()
+}
+
+/// A `normal_state` row, its payload as JSON text.
+struct StateRow {
+    component: String,
+    series: String,
+    payload_kind: String,
+    payload: String,
+}
+
+impl StateRow {
+    /// Its key and its spread, when it is a row of `PAYLOAD_KIND` of version `version`.
+    fn spread(self, version: &str) -> Result<((String, String), f64), StoreError> {
+        if self.payload_kind != PAYLOAD_KIND {
+            return Err(StoreError::PayloadKind {
+                version: version.to_owned(),
+                component: self.component,
+                series: self.series,
+                found: self.payload_kind,
+            });
+        }
+        match spread_of(&self.payload) {
+            Ok(spread) => Ok(((self.component, self.series), spread)),
+            Err(reason) => Err(StoreError::Payload {
+                version: version.to_owned(),
+                component: self.component,
+                series: self.series,
+                reason,
+            }),
+        }
+    }
+}
+
+/// Where the consumer thread writes a run's detections and reads its normal state. Blocking.
 pub trait DetectionStore: Send {
     /// `open_run`, at the start message of a run.
     fn open_run(&self, replay_run_id: &str) -> Result<RunState, StoreError>;
+    /// `series_spreads`, at the start message of a run whose detector needs them.
+    fn series_spreads(
+        &self,
+        version: &str,
+        suffixes: &[String],
+    ) -> Result<SeriesSpreads, StoreError>;
     /// Returns once the row is committed.
     fn insert(&self, detection: &Detection) -> Result<(), StoreError>;
 }
@@ -239,6 +337,16 @@ impl DetectionStore for PgStore {
     fn insert(&self, detection: &Detection) -> Result<(), StoreError> {
         self.runtime.block_on(within_write_timeout(insert_detection(
             &self.pool, detection,
+        )))
+    }
+
+    fn series_spreads(
+        &self,
+        version: &str,
+        suffixes: &[String],
+    ) -> Result<SeriesSpreads, StoreError> {
+        self.runtime.block_on(within_write_timeout(series_spreads(
+            &self.pool, version, suffixes,
         )))
     }
 }
@@ -592,9 +700,14 @@ mod tests {
     /// minutes, then both far off at 42:00 and 43:00; the end marker at 45:00. It detects
     /// once, at 42:00, naming the component.
     fn robust_z_run(replay_run_id: &str) -> Vec<ReplayMessage> {
+        robust_z_run_of(replay_run_id, ROBUST_Z)
+    }
+
+    /// The same run under `experiment_config`.
+    fn robust_z_run_of(replay_run_id: &str, experiment_config: &str) -> Vec<ReplayMessage> {
         let start = ReplayStart {
             experiment_name: "x".into(),
-            experiment_config: ROBUST_Z.into(),
+            experiment_config: experiment_config.into(),
             window_start_ms: WINDOW_START,
         };
         let mut messages = vec![envelope(replay_run_id, WINDOW_START, Payload::Start(start))];
@@ -816,6 +929,240 @@ mod tests {
         read(&pool, &tracker, fixed_rate_run(OTHER_RUN)).await;
         assert_eq!(stored(&pool, RUN).await.len(), 2);
         assert_eq!(stored(&pool, OTHER_RUN).await.len(), 2);
+    }
+    }
+
+    // The normal state.
+
+    const VERSION: &str = "series-spread-test-v1";
+    const USED_MEM: &str = "OSLinux-OSLinux_MEMORY_MEMORY_MEMUsedMemPerc";
+    const CACHE_MEM: &str = "OSLinux-OSLinux_MEMORY_MEMORY_CacheMem";
+    const USER_TIME: &str = "OSLinux-CPU_CPU_CPUUserTime";
+    const JVM_CPU: &str = "JVM-Operating System_7779_JVM_JVM_CPULoad";
+
+    fn memory_suffixes() -> Vec<String> {
+        vec![
+            "MEMORY_MEMORY_MEMUsedMemPerc".into(),
+            "MEMORY_MEMORY_CacheMem".into(),
+        ]
+    }
+
+    /// A payload as the fit step writes it.
+    fn spread(spread: f64) -> String {
+        json!({"spread": spread, "points": 2880}).to_string()
+    }
+
+    /// What the fit step writes: the version row, then its rows (component, series,
+    /// payload kind, payload as JSON text), in the order given.
+    async fn write_version(pool: &PgPool, version: &str, rows: &[(&str, &str, &str, String)]) {
+        sqlx::query!(
+            "INSERT INTO normal_state_version (version_id, kind, days, code_version) \
+             VALUES ($1, 'series_spread', ARRAY['2021-03-04'::date], 'test')",
+            version
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        for (component, series, payload_kind, payload) in rows {
+            sqlx::query!(
+                "INSERT INTO normal_state (version_id, component, series, payload_kind, payload) \
+                 VALUES ($1, $2, $3, $4, $5::text::jsonb)",
+                version,
+                component,
+                series,
+                payload_kind,
+                payload
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    fn key(component: &str, series: &str) -> (String, String) {
+        (component.to_owned(), series.to_owned())
+    }
+
+    database_test! {
+    async fn spreads_of_an_unknown_version_are_refused_naming_it(pool: PgPool) {
+        write_version(&pool, VERSION, &[("Tomcat01", USED_MEM, PAYLOAD_KIND, spread(1.0))]).await;
+        let error = series_spreads(&pool, "series-spread-absent", &memory_suffixes()).await;
+        let Err(error) = error else { panic!("expected an error, got {error:?}") };
+        assert!(matches!(&error, StoreError::UnknownNormalState(_)), "{error:?}");
+        assert!(
+            error.to_string().starts_with(
+                "normal state version series-spread-absent is not in the service's database"
+            ),
+            "{error}"
+        );
+        assert_eq!(error.detail(), None);
+    }
+    }
+
+    database_test! {
+    async fn a_version_without_a_row_of_the_series_asked_gives_no_spread(pool: PgPool) {
+        write_version(&pool, VERSION, &[("Tomcat01", USER_TIME, PAYLOAD_KIND, spread(1.0))]).await;
+        let spreads = series_spreads(&pool, VERSION, &memory_suffixes()).await.unwrap();
+        assert!(spreads.is_empty(), "{spreads:?}");
+    }
+    }
+
+    database_test! {
+    async fn a_row_of_another_payload_kind_is_refused_naming_its_series_and_kind(pool: PgPool) {
+        let rows = [
+            ("Tomcat01", USED_MEM, PAYLOAD_KIND, spread(1.0)),
+            ("Tomcat02", CACHE_MEM, "series_spread.v2", spread(1.0)),
+        ];
+        write_version(&pool, VERSION, &rows).await;
+        let error = series_spreads(&pool, VERSION, &memory_suffixes()).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "normal state version {VERSION}, component Tomcat02, series {CACHE_MEM}: \
+                 payload_kind series_spread.v2, expected series_spread.v1"
+            )
+        );
+    }
+    }
+
+    database_test! {
+    async fn a_payload_not_of_its_kind_is_refused_naming_its_series(pool: PgPool) {
+        let payloads = [
+            (r#"{"spread": 0.4, "points": 3, "median": 2}"#, "unknown field `median`"),
+            (r#"{"spread": 0.4}"#, "missing field `points`"),
+            (r#"{"spread": -0.4, "points": 3}"#, "spread = -0.4: expected a number, at least 0"),
+            (r#"{"spread": 1e400, "points": 3}"#, "number out of range"),
+            (r#"{"spread": "0.4", "points": 3}"#, "invalid type: string"),
+        ];
+        for (index, (payload, reason)) in payloads.into_iter().enumerate() {
+            let version = format!("{VERSION}-{index}");
+            let rows = [
+                ("Tomcat01", USED_MEM, PAYLOAD_KIND, spread(1.0)),
+                ("Tomcat02", CACHE_MEM, PAYLOAD_KIND, payload.to_owned()),
+            ];
+            write_version(&pool, &version, &rows).await;
+            let error = series_spreads(&pool, &version, &memory_suffixes()).await.unwrap_err();
+            let shown = error.to_string();
+            let expected = format!(
+                "normal state version {version}, component Tomcat02, series {CACHE_MEM}: the \
+                 payload is not a series_spread.v1: "
+            );
+            assert!(shown.starts_with(&expected), "{payload}: {shown}");
+            assert!(shown.contains(reason), "{payload}: {shown}");
+        }
+    }
+    }
+
+    database_test! {
+    async fn the_spreads_of_the_series_asked_are_read_by_component_and_series(pool: PgPool) {
+        // Another version holds the same key, a series of another family is not asked (its
+        // payload would be refused), and a name that ends with a suffix only if `_` is a
+        // wildcard is not one of the series asked.
+        write_version(&pool, "series-spread-other", &[("Tomcat01", USED_MEM, PAYLOAD_KIND, spread(9.0))]).await;
+        let rows = [
+            ("Tomcat01", USED_MEM, PAYLOAD_KIND, spread(0.42)),
+            ("MG01", USED_MEM, PAYLOAD_KIND, spread(0.0)),
+            ("Tomcat01", CACHE_MEM, PAYLOAD_KIND, spread(3.5)),
+            ("Tomcat01", USER_TIME, PAYLOAD_KIND, r#"{"unread": true}"#.to_owned()),
+            ("Tomcat01", "OSLinux-OSLinux_MEMORYxMEMORYxMEMUsedMemPerc", PAYLOAD_KIND, spread(7.0)),
+        ];
+        write_version(&pool, VERSION, &rows).await;
+        let spreads = series_spreads(&pool, VERSION, &memory_suffixes()).await.unwrap();
+        let expected = SeriesSpreads::from([
+            (key("MG01", USED_MEM), 0.0),
+            (key("Tomcat01", CACHE_MEM), 3.5),
+            (key("Tomcat01", USED_MEM), 0.42),
+        ]);
+        assert_eq!(spreads, expected);
+    }
+    }
+
+    database_test! {
+    async fn the_spreads_do_not_depend_on_the_order_the_rows_come_in(pool: PgPool) {
+        // Upper and lower case: byte order and a locale's order disagree on them.
+        let rows = [
+            ("apache01", USED_MEM, PAYLOAD_KIND, spread(1.0)),
+            ("Tomcat01", USED_MEM, PAYLOAD_KIND, spread(2.0)),
+            ("IG01", CACHE_MEM, PAYLOAD_KIND, spread(3.0)),
+            ("Tomcat01", CACHE_MEM, PAYLOAD_KIND, spread(4.0)),
+        ];
+        let mut reversed = rows.clone();
+        reversed.reverse();
+        write_version(&pool, VERSION, &rows).await;
+        write_version(&pool, "series-spread-test-reversed", &reversed).await;
+        let read = series_spreads(&pool, VERSION, &memory_suffixes()).await.unwrap();
+        let read_reversed = series_spreads(&pool, "series-spread-test-reversed", &memory_suffixes())
+            .await
+            .unwrap();
+        assert_eq!(read, read_reversed);
+        let components: Vec<&str> = read.keys().map(|(component, _)| component.as_str()).collect();
+        assert_eq!(components, ["IG01", "Tomcat01", "Tomcat01", "apache01"]);
+        assert_eq!(read[&key("Tomcat01", CACHE_MEM)], 4.0);
+    }
+    }
+
+    /// `ROBUST_Z` with a floor of one spread on its CPU family, from `VERSION`.
+    const FLOORED: &str = r#"{"detector":{"agreeing_series":2,"agreement_minutes":3,"algorithm":"robust_z","families":{"cpu":["CPU_CPU_CPUUserTime","_JVM_CPULoad"]},"min_deviation":{"families":["cpu"],"normal_state":"series-spread-test-v1","spreads":1.0},"min_history_minutes":30,"min_points":10,"quiet_minutes":15,"window_minutes":60,"z_min":10.0},"name":"x"}"#;
+
+    database_test! {
+    async fn a_floored_run_writes_its_detection_with_the_spreads_of_its_version(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        let rows = [
+            ("Tomcat01", USER_TIME, PAYLOAD_KIND, spread(10.0)),
+            ("Tomcat01", JVM_CPU, PAYLOAD_KIND, spread(12.5)),
+        ];
+        write_version(&pool, VERSION, &rows).await;
+        let tracker = Arc::new(Mutex::new(Tracker::default()));
+        let status = read(&pool, &tracker, robust_z_run_of(RUN, FLOORED)).await;
+        assert_eq!((status.done, status.detections, status.error), (true, 1, None));
+        let rows = stored(&pool, RUN).await;
+        assert_eq!(rows[0].detected_at, "2021-03-04T02:42:00.000Z");
+        let evidence: serde_json::Value = serde_json::from_str(&rows[0].evidence).unwrap();
+        assert_eq!(evidence["normal_state"], VERSION);
+        let floors: Vec<(&serde_json::Value, &serde_json::Value)> = evidence["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|series| (&series["kpi_name"], &series["min_deviation"]))
+            .collect();
+        let (jvm, user) = (json!(JVM_CPU), json!(USER_TIME));
+        assert_eq!(floors, [(&jvm, &json!(12.5)), (&user, &json!(10.0))]);
+    }
+    }
+
+    database_test! {
+    async fn a_floored_run_read_twice_ends_with_the_same_rows_byte_for_byte(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        let rows = [
+            ("Tomcat01", USER_TIME, PAYLOAD_KIND, spread(10.0)),
+            ("Tomcat01", JVM_CPU, PAYLOAD_KIND, spread(12.5)),
+        ];
+        write_version(&pool, VERSION, &rows).await;
+        let tracker = Arc::new(Mutex::new(Tracker::default()));
+        read(&pool, &tracker, robust_z_run_of(RUN, FLOORED)).await;
+        let once = stored(&pool, RUN).await;
+        let again = read(&pool, &tracker, robust_z_run_of(RUN, FLOORED)).await;
+        assert_eq!((again.done, again.detections), (true, 1));
+        assert_eq!(stored(&pool, RUN).await, once);
+        assert_eq!(once.len(), 1);
+    }
+    }
+
+    database_test! {
+    async fn a_floored_run_of_a_version_not_written_is_in_error_and_writes_nothing(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        let tracker = Arc::new(Mutex::new(Tracker::default()));
+        let status = read(&pool, &tracker, robust_z_run_of(RUN, FLOORED)).await;
+        let error = status.error.unwrap_or_default();
+        assert!(
+            error.starts_with(&format!(
+                "the normal state could not be loaded: normal state version {VERSION} is not in"
+            )),
+            "{error}"
+        );
+        assert!(!status.done);
+        assert_eq!(status.detections, 0);
+        assert!(stored(&pool, RUN).await.is_empty());
     }
     }
 

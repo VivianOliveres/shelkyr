@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT component, series, payload_kind, payload::text AS \"payload!\"\n           FROM normal_state\n           WHERE version_id = $1\n             AND EXISTS (SELECT 1 FROM unnest($2::text[]) AS suffix\n                         WHERE right(series, length(suffix)) = suffix)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "component",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "series",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "payload_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "payload!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "10109a4181e8ec5fd03b0f0142bb98aa5e7acf04bc12f2879ce5a4d21026559f"
+}

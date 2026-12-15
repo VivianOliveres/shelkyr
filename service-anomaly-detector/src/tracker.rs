@@ -1,8 +1,8 @@
 //! The replay protocol (the `replay` skill): which run is current, what it has received,
 //! whether it is done, and what its detector decided.
 //!
-//! The tracker is a pure function of the messages it is given, in their order, and of the
-//! outcome of the writes it is told about: no clock, no I/O. The service's clock is the latest
+//! The tracker is a pure function of the messages it is given, in their order, of the outcome
+//! of the writes it is told about and of the normal state it is handed: no clock, no I/O. The service's clock is the latest
 //! `available_time` of the current run; the run's detector sees it after each telemetry row.
 //!
 //! The topic holds one replay run at a time: the replayer's reset deletes its records, and a
@@ -12,9 +12,10 @@
 //! read before any start) and one of the current run after its end marker. Neither happens in
 //! a correct replay, so the replayer's wait step fails a run whose `ignored` is not 0.
 //!
-//! A run is in error when its experiment configures no detector this service knows, or when
-//! a write of its detections failed. Its detector then stops, and it is never reported done:
-//! its rows are not all committed, or it detected nothing because it could not.
+//! A run is in error when its experiment configures no detector this service knows, when the
+//! normal state its detector needs was not read before its first row, or when a write of its
+//! detections failed. Its detector then stops, and it is never reported done: its rows are not
+//! all committed, or it detected nothing because it could not.
 
 use serde::Serialize;
 use serde_json::Value as Json;
@@ -23,6 +24,7 @@ use crate::detector::{Detector, parse_config};
 use crate::message::{
     Payload, ReplayEnd, ReplayMessage, ReplayStart, SCHEMA_SHA256, Signal, SignalCounts,
 };
+use crate::min_deviation::{NormalStateRequest, SeriesSpreads};
 
 /// One row of the `detection` table (`infra-local/migrations/000003_detection.up.sql`).
 #[derive(Clone, Debug, PartialEq)]
@@ -102,9 +104,17 @@ impl Run {
     }
 
     /// The detector's decision on the telemetry row `message`, at the current clock; nothing
-    /// once the run is in error, nor for a run read without writing.
+    /// once the run is in error, nor for a run read without writing. A detector still waiting
+    /// for its normal state puts the run in error: it would decide without it.
     fn detect(&mut self, message: &ReplayMessage) -> Option<Detection> {
         if self.error.is_some() || self.read_only {
+            return None;
+        }
+        if let Some(needed) = self.detector.normal_state_needed() {
+            self.error = Some(format!(
+                "normal state {} was not handed to the detector before the first row of the run",
+                needed.version
+            ));
             return None;
         }
         let fired = self
@@ -208,6 +218,22 @@ impl Tracker {
     pub fn record_read_only(&mut self, replay_run_id: &str) {
         if let Some(run) = self.current_mut(replay_run_id) {
             run.read_only = true;
+        }
+    }
+
+    /// The normal state the detector of run `replay_run_id` must be handed before its first
+    /// row, while it is the current run and has not been handed it.
+    pub fn normal_state_needed(&self, replay_run_id: &str) -> Option<NormalStateRequest> {
+        self.run
+            .as_ref()
+            .filter(|run| run.replay_run_id == replay_run_id)
+            .and_then(|run| run.detector.normal_state_needed())
+    }
+
+    /// The normal state of run `replay_run_id` was read: its detector holds it from now.
+    pub fn record_normal_state(&mut self, replay_run_id: &str, spreads: SeriesSpreads) {
+        if let Some(run) = self.current_mut(replay_run_id) {
+            run.detector.load_normal_state(spreads);
         }
     }
 
@@ -349,6 +375,7 @@ pub struct Status {
 mod tests {
     use super::*;
     use crate::message::{MetricContainer, Row, TraceSpan};
+    use crate::min_deviation::SeriesSpreads;
 
     const WINDOW_START: i64 = 1_614_823_200_000;
     const WINDOW_END: i64 = WINDOW_START + 300_000;
@@ -933,5 +960,67 @@ mod tests {
         assert_eq!(json["error"], "detection 1 not written: refused");
         assert_eq!(json["detections"], 1);
         assert_eq!(json["done"], false);
+    }
+
+    /// A robust z run with a floor on its memory family, from normal state
+    /// `series-spread-test-v1`.
+    const FLOORED: &str = r#"{"detector":{"agreeing_series":1,"agreement_minutes":3,"algorithm":"robust_z","families":{"memory":["MEMORY_MEMORY_MEMUsedMemPerc","MEMORY_MEMORY_CacheMem"]},"min_deviation":{"families":["memory"],"normal_state":"series-spread-test-v1","spreads":1.0},"min_history_minutes":0,"min_points":2,"quiet_minutes":15,"window_minutes":60,"z_min":10.0},"name":"x"}"#;
+
+    fn floored_request() -> NormalStateRequest {
+        NormalStateRequest {
+            version: "series-spread-test-v1".into(),
+            suffixes: vec![
+                "MEMORY_MEMORY_MEMUsedMemPerc".into(),
+                "MEMORY_MEMORY_CacheMem".into(),
+            ],
+        }
+    }
+
+    #[test]
+    fn a_run_whose_detector_needs_a_normal_state_names_it_until_it_is_recorded() {
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", FLOORED));
+        assert_eq!(
+            tracker.normal_state_needed("run-a"),
+            Some(floored_request())
+        );
+        assert_eq!(tracker.normal_state_needed("run-old"), None);
+        tracker.record_normal_state("run-old", SeriesSpreads::new());
+        assert_eq!(
+            tracker.normal_state_needed("run-a"),
+            Some(floored_request())
+        );
+        tracker.record_normal_state("run-a", SeriesSpreads::new());
+        assert_eq!(tracker.normal_state_needed("run-a"), None);
+        tracker.apply(1, &metric("run-a", WINDOW_START + 1_000));
+        tracker.apply(2, &end("run-a", 1, 0));
+        let status = tracker.status("v");
+        assert_eq!(status.error, None);
+        assert!(status.done);
+    }
+
+    #[test]
+    fn a_run_without_a_floor_needs_no_normal_state() {
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", EVERY_MINUTE));
+        assert_eq!(tracker.normal_state_needed("run-a"), None);
+    }
+
+    #[test]
+    fn a_row_before_the_normal_state_is_recorded_puts_the_run_in_error() {
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", FLOORED));
+        let row = tracker.apply(1, &metric("run-a", WINDOW_START + 1_000));
+        assert_eq!(detection_of(row), None);
+        tracker.apply(2, &end("run-a", 1, 0));
+        let status = tracker.status("v");
+        assert_eq!(
+            status.error.as_deref(),
+            Some(
+                "normal state series-spread-test-v1 was not handed to the detector before the \
+                 first row of the run"
+            )
+        );
+        assert!(!status.done);
     }
 }

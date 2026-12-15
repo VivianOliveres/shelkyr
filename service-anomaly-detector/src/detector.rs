@@ -40,15 +40,22 @@
 //! suffix = "_FSCapacity"
 //! rise_min = 5.0
 //! within_minutes = 5
+//!
+//! [detector.min_deviation]
+//! families = ["cpu"]
+//! spreads = 1.0
+//! normal_state = "series-spread-train-v2"
 //! ```
 //!
 //! An unknown algorithm, a missing or invalid parameter and an unknown key are errors of the
 //! run, never a default: a typo must not become another experiment silently. The one
 //! exception is `robust_z`'s `episode_key`, which means `component` when left out, so that the
 //! files replayed before it existed keep their behaviour (`robust_z.rs`); `[detector.rise]`
-//! is an optional table, not a default.
+//! and `[detector.min_deviation]` are optional tables, not defaults.
 //!
 //! Pure logic: the replay clock is passed in, nothing here reads the wall clock or does I/O.
+//! The normal state a detector needs is read by the consumer and handed to it
+//! (`Detector::normal_state_needed`).
 
 use std::num::NonZeroU32;
 
@@ -57,6 +64,7 @@ use serde_json::{Value as Json, json};
 
 use crate::consumer::rfc3339;
 use crate::message::ReplayMessage;
+use crate::min_deviation::{NormalStateRequest, SeriesSpreads};
 use crate::robust_z::{RobustZ, RobustZParams};
 use crate::static_threshold::{StaticThreshold, StaticThresholdParams};
 
@@ -183,6 +191,22 @@ impl Detector {
             Detector::FixedRate(_) => "fixed_rate",
             Detector::StaticThreshold(_) => "static_threshold",
             Detector::RobustZ(_) => "robust_z",
+        }
+    }
+
+    /// The normal state it must be handed before the first row of the run, until it is: the
+    /// version a `robust_z` minimum deviation names. None for every other algorithm.
+    pub fn normal_state_needed(&self) -> Option<NormalStateRequest> {
+        match self {
+            Detector::RobustZ(method) => method.normal_state_needed(),
+            _ => None,
+        }
+    }
+
+    /// The spreads of the version `normal_state_needed` named, read by the consumer.
+    pub fn load_normal_state(&mut self, spreads: SeriesSpreads) {
+        if let Detector::RobustZ(method) = self {
+            method.load_normal_state(spreads);
         }
     }
 
