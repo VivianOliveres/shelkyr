@@ -30,13 +30,23 @@
 //! min_history_minutes = 30
 //! min_points = 10
 //! quiet_minutes = 15
+//! episode_key = "component_family"
 //!
 //! [detector.families]
 //! cpu = ["CPU_CPU_CPUUserTime", "_JVM_CPULoad"]
+//!
+//! [detector.rise]
+//! family = "disk_space"
+//! suffix = "_FSCapacity"
+//! rise_min = 5.0
+//! within_minutes = 5
 //! ```
 //!
 //! An unknown algorithm, a missing or invalid parameter and an unknown key are errors of the
-//! run, never a default: a typo must not become another experiment silently.
+//! run, never a default: a typo must not become another experiment silently. The one
+//! exception is `robust_z`'s `episode_key`, which means `component` when left out, so that the
+//! files replayed before it existed keep their behaviour (`robust_z.rs`); `[detector.rise]`
+//! is an optional table, not a default.
 //!
 //! Pure logic: the replay clock is passed in, nothing here reads the wall clock or does I/O.
 

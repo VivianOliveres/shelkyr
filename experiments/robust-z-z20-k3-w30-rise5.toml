@@ -1,0 +1,29 @@
+# Step 2 of docs/anomaly-detector.md, with the two decisions of .claude/decisions/architecture.md
+# (2026-12-15): the robust z of robust-z-z20-k3-w30 (limit 20, 3 agreeing series of one family
+# within 3 minutes, 30-minute window) on CPU, memory and disk I/O, one episode per component and
+# family, and disk space read by the rise rule: a `_FSCapacity` reading at least 5 points above
+# the lowest of that series in the 5 minutes before it.
+# The parameters are explained in service-anomaly-detector/src/robust_z.rs and src/rise.rs.
+# A file that has replay runs is not edited: a changed value is a new file.
+
+[detector]
+algorithm = "robust_z"
+z_min = 20.0
+agreeing_series = 3
+agreement_minutes = 3
+window_minutes = 30
+min_history_minutes = 30
+min_points = 10
+quiet_minutes = 15
+episode_key = "component_family"
+
+[detector.families]
+cpu = ["CPU_CPU_CPUUserTime", "CPU_CPU_CPUCpuUtil", "CPU_CPU_CPULoad", "_JVM_CPULoad"]
+memory = ["MEMORY_MEMORY_UserMem", "MEMORY_MEMORY_NoCacheMemPerc", "MEMORY_MEMORY_CacheMem", "MEMORY_MEMORY_MEMUsedMemPerc"]
+disk_io = ["LOCALDISK-sdb_DSKReadWrite", "LOCALDISK-sdb_DSKPercentBusy", "LOCALDISK-sdb_DSKWTps", "LOCALDISK-sdb_DSKRead"]
+
+[detector.rise]
+family = "disk_space"
+suffix = "_FSCapacity"
+rise_min = 5.0
+within_minutes = 5

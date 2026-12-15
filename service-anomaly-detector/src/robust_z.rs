@@ -30,24 +30,37 @@
 //!   `agreeing_series` distinct series of that family on that component have a latest
 //!   deviation at or after `c - agreement_minutes`: the bound is included.
 //!
-//! The decisions go through the grouping layer (`grouping.rs`), one `Episodes` per component:
-//! a resource fault is local to its component, so two components open their own detections,
-//! and a fault sustained on one writes one row. The row names the component.
+//! - With a `[detector.rise]` table, the KPI names ending with its suffix are read by the
+//!   rise rule instead (`rise.rs`, `.claude/decisions/architecture.md`, 2026-12-15): one
+//!   reading rising far enough above the lowest of the minutes before it decides its
+//!   component faulty, under the rule's own family. The parameters refuse a suffix that
+//!   overlaps an entry of `families`, so a KPI name is read by one rule only.
+//!
+//! The decisions of both rules go through the grouping layer (`grouping.rs`), one `Episodes`
+//! per key of `episode_key` (`.claude/decisions/architecture.md`, 2026-12-15): per component,
+//! a resource fault being local to its component, or per component and family, so that a
+//! fault of another kind on a component already in an episode opens its own detection. Two
+//! components open their own detections, and a fault sustained in one family of one
+//! component writes one row. The row names the component; its evidence names the family,
+//! the rule and the key.
 //!
 //! A run starts with empty state: nothing is fitted offline, and nothing reads the wall clock.
 //! Every map is ordered: two replays of one window decide and write the same.
 
 use std::collections::{BTreeMap, VecDeque};
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value as Json, json};
 
 use crate::consumer::rfc3339;
 use crate::detector::Fired;
 use crate::grouping::Episodes;
 use crate::message::{MetricContainer, Payload, ReplayMessage, Row};
+use crate::rise::{RawRise, Rise, RiseParams};
 
-const MS_PER_MINUTE: i64 = 60_000;
+pub(crate) const MS_PER_MINUTE: i64 = 60_000;
+/// The rule of the z decisions, in their evidence.
+const RULE: &str = "robust_z";
 /// The factors that make the MAD and the mean absolute deviation estimate the standard
 /// deviation of normal data: the copies of `visibility.py`'s, held equal by
 /// `tests/contract.rs`.
@@ -70,10 +83,47 @@ pub struct RobustZParams {
     pub min_history_minutes: u32,
     /// Points of the reference, before it is scored; at least 2.
     pub min_points: u32,
-    /// Replay minutes without a decision on a component before its next is a new detection.
+    /// Replay minutes without a decision on an episode's key before its next is a new
+    /// detection.
     pub quiet_minutes: u32,
+    /// What one episode is kept for. Left out, it is `component`: the files replayed before
+    /// the key existed (the grid of 2026-12-11) have replay runs, are not edited, and must keep
+    /// configuring the grouping they were replayed with (`.claude/decisions/architecture.md`,
+    /// 2026-12-15). That is the one default of the section, and its only reason: new files
+    /// write the key.
+    pub episode_key: EpisodeKey,
     /// Family name to the KPI name suffixes of its series.
     pub families: BTreeMap<String, Vec<String>>,
+    /// The rise rule, `[detector.rise]`; None when the section has no such table.
+    pub rise: Option<RiseParams>,
+}
+
+/// What the decisions of the method are grouped by into episodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpisodeKey {
+    /// One episode per component, whatever the family deciding.
+    Component,
+    /// One episode per component and family.
+    ComponentFamily,
+}
+
+impl EpisodeKey {
+    const ALL: [EpisodeKey; 2] = [EpisodeKey::Component, EpisodeKey::ComponentFamily];
+
+    /// Its name in the experiment and in the evidence.
+    pub fn name(self) -> &'static str {
+        match self {
+            EpisodeKey::Component => "component",
+            EpisodeKey::ComponentFamily => "component_family",
+        }
+    }
+
+    /// The names accepted, quoted, for a refusal.
+    fn accepted() -> String {
+        Self::ALL
+            .map(|key| format!("\"{}\"", key.name()))
+            .join(" or ")
+    }
 }
 
 /// The section as written. The numbers are read as JSON values and checked by `TryFrom`, so
@@ -88,7 +138,21 @@ struct RawParams {
     min_history_minutes: Json,
     min_points: Json,
     quiet_minutes: Json,
+    #[serde(default, deserialize_with = "present")]
+    episode_key: Option<Json>,
     families: BTreeMap<String, Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    rise: Option<RawRise>,
+}
+
+/// An optional key that is written: its value, even `null`, which is then refused like any
+/// value of the wrong form instead of read as the key left out.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 /// A value the parameters cannot hold, named with the form expected.
@@ -125,6 +189,26 @@ pub enum ParamsError {
         other: String,
         suffix: String,
     },
+    #[error("episode_key = {0}: expected {accepted}", accepted = EpisodeKey::accepted())]
+    EpisodeKey(String),
+    #[error("rise.rise_min = {0}: expected a number above 0")]
+    RiseMin(String),
+    #[error("rise.{key} = {found}: expected a string, not empty")]
+    RiseName { key: &'static str, found: String },
+    #[error(
+        "rise.suffix = {suffix} and entry {entry} of family {family}: one ends with the other, \
+         so a KPI name would be read by both rules; expected neither to end with the other"
+    )]
+    RiseOverlap {
+        suffix: String,
+        family: String,
+        entry: String,
+    },
+    #[error(
+        "rise.family = {0} is the name of a family of families: expected another name, so that \
+         a detection's family says which rule decided it"
+    )]
+    RiseFamilyTaken(String),
 }
 
 impl TryFrom<RawParams> for RobustZParams {
@@ -139,7 +223,9 @@ impl TryFrom<RawParams> for RobustZParams {
             min_history_minutes: count(&raw.min_history_minutes, "min_history_minutes", 0)?,
             min_points: count(&raw.min_points, "min_points", 2)?,
             quiet_minutes: count(&raw.quiet_minutes, "quiet_minutes", 1)?,
+            episode_key: episode_key(raw.episode_key.as_ref())?,
             families: raw.families,
+            rise: raw.rise.map(RiseParams::try_from).transpose()?,
         };
         if params.min_history_minutes > params.window_minutes {
             return Err(ParamsError::HistoryLongerThanWindow {
@@ -148,8 +234,22 @@ impl TryFrom<RawParams> for RobustZParams {
             });
         }
         check_families(&params.families)?;
+        if let Some(rise) = &params.rise {
+            rise.check_against(&params.families)?;
+        }
         Ok(params)
     }
+}
+
+/// The key as written; `component` when it is left out (`RobustZParams::episode_key`).
+fn episode_key(value: Option<&Json>) -> Result<EpisodeKey, ParamsError> {
+    let Some(value) = value else {
+        return Ok(EpisodeKey::Component);
+    };
+    EpisodeKey::ALL
+        .into_iter()
+        .find(|key| value.as_str() == Some(key.name()))
+        .ok_or_else(|| ParamsError::EpisodeKey(value.to_string()))
 }
 
 /// JSON holds no NaN nor infinity (serde_json refuses `1e400`): a number is finite.
@@ -160,7 +260,7 @@ fn z_min(value: &Json) -> Result<f64, ParamsError> {
         .ok_or_else(|| ParamsError::ZMin(value.to_string()))
 }
 
-fn count(value: &Json, key: &'static str, min: u32) -> Result<u32, ParamsError> {
+pub(crate) fn count(value: &Json, key: &'static str, min: u32) -> Result<u32, ParamsError> {
     value
         .as_u64()
         .and_then(|number| u32::try_from(number).ok())
@@ -356,14 +456,14 @@ fn deviating_since(
 
 /// A point of a series, from one row, and the replay clock after it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Point {
-    event_ms: i64,
-    clock_ms: i64,
-    value: f64,
+pub(crate) struct Point {
+    pub(crate) event_ms: i64,
+    pub(crate) clock_ms: i64,
+    pub(crate) value: f64,
 }
 
-/// The method of the experiment: the point test per series, the agreement per component and
-/// family, then one episode per component.
+/// The method of the experiment: the point test per series and the agreement per component
+/// and family, or the rise rule, then one episode per key.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RobustZ {
     test: PointTest,
@@ -373,8 +473,11 @@ pub struct RobustZ {
     /// (name, entries), in name order: a family is its index here.
     families: Vec<(String, Vec<String>)>,
     components: BTreeMap<String, Component>,
-    /// The episodes of each component that has decided.
-    episodes: BTreeMap<String, Episodes>,
+    rise: Option<Rise>,
+    episode_key: EpisodeKey,
+    /// The episodes of each key that has decided: (component, None) under `component`,
+    /// (component, family name) under `component_family`.
+    episodes: BTreeMap<(String, Option<String>), Episodes>,
 }
 
 impl RobustZ {
@@ -393,12 +496,15 @@ impl RobustZ {
             quiet_ms: minutes(params.quiet_minutes),
             families: params.families.clone().into_iter().collect(),
             components: BTreeMap::new(),
+            rise: params.rise.as_ref().map(Rise::new),
+            episode_key: params.episode_key,
             episodes: BTreeMap::new(),
         }
     }
 
-    /// A detection at `clock_ms`, the replay clock after `message`, when its point deviates,
-    /// completes an agreement on its component and opens a new episode there.
+    /// A detection at `clock_ms`, the replay clock after `message`, when its point decides its
+    /// component faulty (a deviation completing an agreement, or a rise) and that decision
+    /// opens a new episode of its key.
     pub fn observe(&mut self, clock_ms: i64, message: &ReplayMessage) -> Option<Fired> {
         let Payload::Row(Row::MetricContainer(row)) = &message.payload else {
             return None;
@@ -406,33 +512,55 @@ impl RobustZ {
         if !row.value.is_finite() {
             return None;
         }
-        let family = self.family_of(&row.kpi_name)?;
         let point = Point {
             event_ms: message.event_time_ms,
             clock_ms,
             value: row.value,
         };
-        if !self.deviates(row, family, point) {
-            return None;
+        let watching = self
+            .rise
+            .as_mut()
+            .filter(|rise| rise.watches(&row.kpi_name));
+        let (family, mut evidence) = match watching {
+            Some(rise) => (rise.family().to_owned(), rise.decides(row, point)?),
+            None => self.agreement(row, point)?,
+        };
+        if let Some(fields) = evidence.as_object_mut() {
+            fields.insert("episode_key".into(), json!(self.episode_key.name()));
         }
-        let since_ms = clock_ms.saturating_sub(self.agreement_ms);
-        let agreeing = deviating_since(self.components.get(&row.cmdb_id)?, family, since_ms);
-        if agreeing.len() < self.agreeing {
-            return None;
-        }
-        let evidence = self.evidence(family, &agreeing);
-        self.opens(&row.cmdb_id, clock_ms).then(|| Fired {
+        self.opens(&row.cmdb_id, &family, clock_ms).then(|| Fired {
             detected_at_ms: clock_ms,
             component: Some(row.cmdb_id.clone()),
             evidence,
         })
     }
 
-    /// A decision on `cmdb_id` at `clock_ms`: true when it opens an episode of that component.
-    fn opens(&mut self, cmdb_id: &str, clock_ms: i64) -> bool {
+    /// The family and the evidence of a z decision, when the point of `row` deviates and
+    /// completes an agreement of its family on its component.
+    fn agreement(&mut self, row: &MetricContainer, point: Point) -> Option<(String, Json)> {
+        let family = self.family_of(&row.kpi_name)?;
+        if !self.deviates(row, family, point) {
+            return None;
+        }
+        let since_ms = point.clock_ms.saturating_sub(self.agreement_ms);
+        let agreeing = deviating_since(self.components.get(&row.cmdb_id)?, family, since_ms);
+        if agreeing.len() < self.agreeing {
+            return None;
+        }
+        let (name, _) = self.families.get(family)?;
+        Some((name.clone(), self.evidence(family, &agreeing)))
+    }
+
+    /// A decision of `family` on `cmdb_id` at `clock_ms`: true when it opens an episode of
+    /// its key.
+    fn opens(&mut self, cmdb_id: &str, family: &str, clock_ms: i64) -> bool {
+        let family = match self.episode_key {
+            EpisodeKey::Component => None,
+            EpisodeKey::ComponentFamily => Some(family.to_owned()),
+        };
         let quiet_ms = self.quiet_ms;
         self.episodes
-            .entry(cmdb_id.to_owned())
+            .entry((cmdb_id.to_owned(), family))
             .or_insert_with(|| Episodes::new(quiet_ms))
             .decide(clock_ms)
     }
@@ -474,6 +602,7 @@ impl RobustZ {
             .collect();
         json!({
             "family": self.families.get(family).map(|(name, _)| name.as_str()),
+            "rule": RULE,
             "series": series,
             "z_min": self.test.z_min,
             "agreeing_series": self.agreeing,
@@ -483,18 +612,18 @@ impl RobustZ {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::detector::{ConfigError, Detector, DetectorConfig, parse_config};
     use crate::message::TraceSpan;
 
-    const SECOND: i64 = 1_000;
-    const MINUTE: i64 = 60_000;
+    pub(crate) const SECOND: i64 = 1_000;
+    pub(crate) const MINUTE: i64 = 60_000;
     /// 2021-03-04T02:00:00Z.
-    const T: i64 = 1_614_823_200_000;
-    const TOMCAT: &str = "Tomcat01";
+    pub(crate) const T: i64 = 1_614_823_200_000;
+    pub(crate) const TOMCAT: &str = "Tomcat01";
     const MG: &str = "MG01";
-    const USER_TIME: &str = "OSLinux-CPU_CPU_CPUUserTime";
+    pub(crate) const USER_TIME: &str = "OSLinux-CPU_CPU_CPUUserTime";
     const JVM_CPU: &str = "JVM-Operating System_7779_JVM_JVM_CPULoad";
     const USED_MEM: &str = "OSLinux-OSLinux_MEMORY_MEMORY_MEMUsedMemPerc";
     const FS_USED: &str = "OSLinux-OSLinux_FILESYSTEM_-tomcat_FSUsedSpace";
@@ -506,9 +635,9 @@ mod tests {
     /// A baseline of 13 points from T ends 33 minutes after it: past the 30 of history.
     const BASELINE_POINTS: usize = 13;
     /// A minute after the last point of a baseline from T.
-    const AFTER: i64 = T + 34 * MINUTE;
+    pub(crate) const AFTER: i64 = T + 34 * MINUTE;
     /// Far from a baseline: z of about 124.
-    const SPIKE: f64 = 95.0;
+    pub(crate) const SPIKE: f64 = 95.0;
 
     fn families() -> BTreeMap<String, Vec<String>> {
         let family = |name: &str, entries: &[&str]| {
@@ -525,7 +654,7 @@ mod tests {
         ])
     }
 
-    fn params() -> RobustZParams {
+    pub(crate) fn params() -> RobustZParams {
         RobustZParams {
             z_min: 10.0,
             agreeing_series: 2,
@@ -534,13 +663,20 @@ mod tests {
             min_history_minutes: 30,
             min_points: 10,
             quiet_minutes: 15,
+            episode_key: EpisodeKey::Component,
             families: families(),
+            rise: None,
         }
     }
 
     /// A container metric row as the stream carries it: the source timestamp in seconds,
     /// available at its event time.
-    fn metric(component: &str, kpi_name: &str, event_ms: i64, value: f64) -> ReplayMessage {
+    pub(crate) fn metric(
+        component: &str,
+        kpi_name: &str,
+        event_ms: i64,
+        value: f64,
+    ) -> ReplayMessage {
         let row = MetricContainer {
             timestamp: event_ms / 1000,
             cmdb_id: component.into(),
@@ -580,7 +716,7 @@ mod tests {
     }
 
     /// What `method` fires on `messages`, the clock being each message's available time.
-    fn feed(method: &mut RobustZ, messages: &[ReplayMessage]) -> Vec<Fired> {
+    pub(crate) fn feed(method: &mut RobustZ, messages: &[ReplayMessage]) -> Vec<Fired> {
         messages
             .iter()
             .filter_map(|message| method.observe(message.available_time_ms, message))
@@ -588,7 +724,7 @@ mod tests {
     }
 
     /// A method of `params` that has read the baselines of `series`, firing nothing.
-    fn warmed_with(params: &RobustZParams, series: &[(&str, &str)]) -> RobustZ {
+    pub(crate) fn warmed_with(params: &RobustZParams, series: &[(&str, &str)]) -> RobustZ {
         let mut method = RobustZ::new(params);
         assert_eq!(feed(&mut method, &baselines(series)), []);
         method
@@ -606,7 +742,7 @@ mod tests {
             .collect()
     }
 
-    fn tomcat_at(at: i64) -> (i64, Option<String>) {
+    pub(crate) fn tomcat_at(at: i64) -> (i64, Option<String>) {
         (at, Some(TOMCAT.to_owned()))
     }
 
@@ -614,7 +750,7 @@ mod tests {
 
     /// The section of the experiment's canonical JSON, with `changes` applied: a value
     /// replaces a key's, None removes it.
-    fn section(changes: &[(&str, Option<Json>)]) -> Json {
+    pub(crate) fn section(changes: &[(&str, Option<Json>)]) -> Json {
         let mut section = json!({
             "algorithm": "robust_z", "z_min": 10.0, "agreeing_series": 2,
             "agreement_minutes": 3, "window_minutes": 60, "min_history_minutes": 30,
@@ -631,11 +767,11 @@ mod tests {
         section
     }
 
-    fn config_of(section: &Json) -> Result<Option<DetectorConfig>, ConfigError> {
+    pub(crate) fn config_of(section: &Json) -> Result<Option<DetectorConfig>, ConfigError> {
         parse_config(&json!({"name": "x", "detector": section}).to_string())
     }
 
-    fn refused(changes: &[(&str, Option<Json>)]) -> String {
+    pub(crate) fn refused(changes: &[(&str, Option<Json>)]) -> String {
         match config_of(&section(changes)) {
             Err(ConfigError::Invalid(message)) => message,
             other => panic!("{changes:?}: expected Invalid, got {other:?}"),
@@ -1169,5 +1305,132 @@ mod tests {
         let first = feed(&mut RobustZ::new(&params()), &messages);
         assert_eq!(first.len(), 2);
         assert_eq!(feed(&mut RobustZ::new(&params()), &messages), first);
+    }
+
+    // The episode key.
+
+    fn episode_key_of(changes: &[(&str, Option<Json>)]) -> EpisodeKey {
+        match config_of(&section(changes)) {
+            Ok(Some(DetectorConfig::RobustZ(read))) => read.episode_key,
+            other => panic!("{changes:?}: expected robust_z, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_episode_key_is_read_and_means_component_when_left_out() {
+        let written = |key: &str| episode_key_of(&[("episode_key", Some(json!(key)))]);
+        assert_eq!(written("component"), EpisodeKey::Component);
+        assert_eq!(written("component_family"), EpisodeKey::ComponentFamily);
+        assert_eq!(episode_key_of(&[]), EpisodeKey::Component);
+    }
+
+    #[test]
+    fn an_episode_key_of_another_value_is_refused_naming_the_key_and_both_values() {
+        let values = [
+            json!("component_familly"),
+            json!("Component"),
+            json!(1),
+            json!(null),
+        ];
+        for value in values {
+            let message = refused(&[("episode_key", Some(value.clone()))]);
+            let expected =
+                format!("episode_key = {value}: expected \"component\" or \"component_family\"");
+            assert_eq!(message, expected);
+        }
+    }
+
+    /// The test parameters with one agreeing series, grouped by `key`.
+    fn keyed(key: EpisodeKey) -> RobustZParams {
+        let mut params = params();
+        params.agreeing_series = 1;
+        params.episode_key = key;
+        params
+    }
+
+    /// What a memory spike at AFTER, then a CPU spike `later`, open on Tomcat01 under `key`.
+    fn memory_then_cpu(key: EpisodeKey, later: i64) -> Vec<(i64, Option<String>)> {
+        let mut method = warmed_with(&keyed(key), &[(TOMCAT, USED_MEM), (TOMCAT, USER_TIME)]);
+        let spikes = [
+            metric(TOMCAT, USED_MEM, AFTER, SPIKE),
+            metric(TOMCAT, USER_TIME, AFTER + later, SPIKE),
+        ];
+        fired(&mut method, &spikes)
+    }
+
+    #[test]
+    fn under_component_a_second_family_inside_the_quiet_period_writes_nothing() {
+        let opened = memory_then_cpu(EpisodeKey::Component, 5 * MINUTE);
+        assert_eq!(opened, [tomcat_at(AFTER)]);
+    }
+
+    #[test]
+    fn under_component_family_a_second_family_inside_the_quiet_period_writes_its_row() {
+        let opened = memory_then_cpu(EpisodeKey::ComponentFamily, 5 * MINUTE);
+        assert_eq!(opened, [tomcat_at(AFTER), tomcat_at(AFTER + 5 * MINUTE)]);
+    }
+
+    #[test]
+    fn two_families_faulty_together_write_two_rows_under_component_family_only() {
+        let together = 30 * SECOND;
+        let opened = memory_then_cpu(EpisodeKey::ComponentFamily, together);
+        assert_eq!(opened, [tomcat_at(AFTER), tomcat_at(AFTER + together)]);
+        let opened = memory_then_cpu(EpisodeKey::Component, together);
+        assert_eq!(opened, [tomcat_at(AFTER)]);
+    }
+
+    #[test]
+    fn a_sustained_fault_in_one_family_is_one_row_under_both_keys() {
+        for key in EpisodeKey::ALL {
+            let mut params = params();
+            params.episode_key = key;
+            let mut method = warmed_with(&params, &[(TOMCAT, USER_TIME), (TOMCAT, JVM_CPU)]);
+            let mut spikes = cpu_fault(TOMCAT, AFTER).to_vec();
+            spikes.extend(cpu_fault(TOMCAT, AFTER + 5 * MINUTE));
+            assert_eq!(fired(&mut method, &spikes), [tomcat_at(AFTER)], "{key:?}");
+        }
+    }
+
+    #[test]
+    fn z_evidence_names_its_rule_and_its_episode_key_beside_the_fields_it_had() {
+        let evidence = cpu_fault_evidence().evidence;
+        let keys: Vec<&String> = evidence.as_object().unwrap().keys().collect();
+        let expected = [
+            "agreeing_series",
+            "agreement_minutes",
+            "episode_key",
+            "family",
+            "rule",
+            "series",
+            "z_min",
+        ];
+        assert_eq!(keys, expected);
+        assert_eq!(
+            (&evidence["rule"], &evidence["episode_key"]),
+            (&json!("robust_z"), &json!("component"))
+        );
+        let mut method = warmed_with(&keyed(EpisodeKey::ComponentFamily), &[(TOMCAT, USER_TIME)]);
+        let fired = feed(&mut method, &[metric(TOMCAT, USER_TIME, AFTER, SPIKE)]);
+        assert_eq!(fired[0].evidence["episode_key"], "component_family");
+    }
+
+    #[test]
+    fn a_kpi_name_the_rise_rule_reads_is_not_fed_to_the_z_rule() {
+        // The parameters refuse a suffix that is also an entry of `families`; built by hand,
+        // the dispatch alone must still keep the name away from the z rule.
+        const FS_CAPACITY: &str = "OSLinux-OSLinux_FILESYSTEM_-tomcat_FSCapacity";
+        let mut params = keyed(EpisodeKey::ComponentFamily);
+        assert!(params.families["disk_space"].contains(&"_FSCapacity".to_owned()));
+        params.rise = Some(RiseParams {
+            family: "disk_fill".into(),
+            suffix: "_FSCapacity".into(),
+            rise_min: 5.0,
+            within_minutes: 5,
+        });
+        let mut method = warmed_with(&params, &[(TOMCAT, FS_CAPACITY)]);
+        let fired = feed(&mut method, &[metric(TOMCAT, FS_CAPACITY, AFTER, SPIKE)]);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].evidence["rule"], "rise");
+        assert!(method.components.is_empty(), "{:?}", method.components);
     }
 }
