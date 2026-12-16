@@ -845,6 +845,42 @@ mod tests {
         );
     }
 
+    /// A tracker of a log count drop run that has read two lines of apache01 in its first
+    /// minute and closed it: the second minute, open, has no line.
+    fn lines_then_silence() -> Tracker {
+        use crate::log_count_drop::tests::{APACHE01, LOG_COUNT_DROP_EXPERIMENT, written};
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", LOG_COUNT_DROP_EXPERIMENT));
+        let mut messages = written(WINDOW_START, 0, &[(APACHE01, 2)]);
+        messages.push(metric("run-a", WINDOW_START + 60_000));
+        for (offset, message) in (1..).zip(messages) {
+            assert_eq!(detection_of(tracker.apply(offset, &message)), None);
+        }
+        tracker
+    }
+
+    #[test]
+    fn the_end_marker_never_judges_a_minute_of_the_log_count_drop() {
+        let minute_end = WINDOW_START + 120_000;
+        let mut tracker = lines_then_silence();
+        let counts = SignalCounts {
+            metric_container: 1,
+            log_service: 2,
+            ..SignalCounts::default()
+        };
+        let marker = envelope("run-a", minute_end, Payload::End(ReplayEnd { counts }));
+        let ended = tracker.apply(100, &marker);
+        assert_eq!(ended, Outcome::Ended { mismatches: vec![] });
+        assert!(tracker.status("v").done);
+        // A row at the same instant would have closed the silent minute and named apache01.
+        let mut tracker = lines_then_silence();
+        let row = detection_of(tracker.apply(100, &metric("run-a", minute_end))).unwrap();
+        assert_eq!(
+            (row.detected_at_ms, row.component.as_deref(), row.sequence),
+            (minute_end, Some("apache01"), 0)
+        );
+    }
+
     #[test]
     fn several_detections_of_one_row_take_consecutive_sequences_in_their_order() {
         use crate::edge_gap::tests::{IG01, IG02};

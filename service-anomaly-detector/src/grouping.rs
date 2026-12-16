@@ -15,8 +15,9 @@
 //! of each decision, passed in: nothing here reads the wall clock, and the clock between two
 //! decisions does not matter, so the replay speed cannot change a result.
 //!
-//! One episode at a time for the whole system: the key of an episode (one per component,
-//! say) is the method's to add when one needs it.
+//! An `Episodes` is the episodes of one key. The key is the method's: `robust_z` keeps one
+//! per component, or per component and family, as its experiment's `episode_key` says
+//! (`robust_z.rs`); `static_threshold` keeps one for the whole system.
 
 /// The episodes of one run.
 #[derive(Clone, Debug, PartialEq, Eq)]

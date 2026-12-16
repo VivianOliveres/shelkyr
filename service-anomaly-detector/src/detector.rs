@@ -63,14 +63,23 @@
 //! [detector.tier_share.tiers]
 //! Tomcat = ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]
 //! MG = ["MG01", "MG02"]
+//!
+//! [detector.log_count_drop]
+//! family = "network"
+//! log_name = "apache_access_log"
+//! components = ["apache01", "apache02"]
+//! ratio = 0.3
+//! min_reference = 100.0
+//! window_minutes = 30
+//! min_points = 10
 //! ```
 //!
 //! An unknown algorithm, a missing or invalid parameter and an unknown key are errors of the
 //! run, never a default: a typo must not become another experiment silently. The one
 //! exception is `robust_z`'s `episode_key`, which means `component` when left out, so that the
 //! files replayed before it existed keep their behaviour (`robust_z.rs`); `[detector.rise]`,
-//! `[detector.min_deviation]`, `[detector.edge_gap]` and `[detector.tier_share]` are optional
-//! tables, not defaults.
+//! `[detector.min_deviation]`, `[detector.edge_gap]`, `[detector.tier_share]` and
+//! `[detector.log_count_drop]` are optional tables, not defaults.
 //!
 //! Pure logic: the replay clock is passed in, nothing here reads the wall clock or does I/O.
 //! The normal state a detector needs is read by the consumer and handed to it

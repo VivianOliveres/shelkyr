@@ -4,8 +4,8 @@
 //! component is decided faulty when several series of one family deviate together.
 //!
 //! What it reads, and how:
-//! - `metric_container` rows, and `trace_span` rows for the network rules below; every other
-//!   row only moves the replay clock. A series is (`cmdb_id`, `kpi_name`). It belongs to the
+//! - `metric_container` rows, and `trace_span` and `log_service` rows for the network rules
+//!   below; every other row only moves the replay clock. A series is (`cmdb_id`, `kpi_name`). It belongs to the
 //!   family one of whose entries its `kpi_name` ends with; a name that ends with no entry is
 //!   ignored and keeps no state. A name cannot end with entries of two families: the
 //!   parameters refuse an entry that ends with an entry of another family, since both are
@@ -46,13 +46,18 @@
 //!   decision is as without the table.
 //!
 //! - With a `[detector.edge_gap]` or a `[detector.tier_share]` table, the `trace_span` rows
-//!   are read too, by the network rules (`.claude/decisions/architecture.md`, 2026-12-16):
+//!   are read too, by two network rules (`.claude/decisions/architecture.md`, 2026-12-16):
 //!   the gap of the calls between two components (`edge_gap.rs`) and the share of the server
-//!   spans of a tier that each of its components serves (`tier_share.rs`). Each judges a UTC
-//!   minute when the replay clock reaches its end, so every row, of any signal, first closes
-//!   the minutes behind the clock: their decisions come before the decision of the row
-//!   itself, edge gap before tier share. Their families are neither one of `families` nor the
-//!   rise rule's; the two may share one. Without the tables, a span changes nothing.
+//!   spans of a tier that each of its components serves (`tier_share.rs`).
+//! - With a `[detector.log_count_drop]` table, the `log_service` rows are read too, by a third
+//!   network rule (`log_count_drop.rs`, `.claude/decisions/architecture.md`, 2026-12-16): the
+//!   number of lines of one log that each listed component writes in a minute, against the
+//!   median of its trailing window.
+//! - Each network rule judges a UTC minute when the replay clock reaches its end, so every
+//!   row, of any signal, first closes the minutes behind the clock: their decisions come
+//!   before the decision of the row itself, edge gap, then tier share, then log count drop.
+//!   Their families are neither one of `families` nor the rise rule's; the network rules may
+//!   share one. Without the tables, a span or a log line changes nothing.
 //!
 //! The decisions of every rule go through the grouping layer (`grouping.rs`), one `Episodes`
 //! per key of `episode_key` (`.claude/decisions/architecture.md`, 2026-12-15): per component,
@@ -60,7 +65,7 @@
 //! fault of another kind on a component already in an episode opens its own detection. Two
 //! components open their own detections, and a fault sustained in one family of one
 //! component writes one row. The row names the component; its evidence names the family,
-//! the rule and the key. One row can close a minute that decides several components: each
+//! the rule and the key. One row can close minutes that decide several components: each
 //! decision that opens an episode is a detection, in the order decided.
 //!
 //! A run starts with empty state. The one thing fitted offline is the minimum deviation's
@@ -78,7 +83,8 @@ use crate::consumer::rfc3339;
 use crate::detector::Fired;
 use crate::edge_gap::{EdgeGap, EdgeGapParams, RawEdgeGap};
 use crate::grouping::Episodes;
-use crate::message::{MetricContainer, Payload, ReplayMessage, Row, TraceSpan};
+use crate::log_count_drop::{LogCountDrop, LogCountDropParams, RawLogCountDrop};
+use crate::message::{LogService, MetricContainer, Payload, ReplayMessage, Row, TraceSpan};
 use crate::min_deviation::{
     Floor, MinDeviation, MinDeviationParams, NormalStateRequest, RawMinDeviation, SeriesSpreads,
 };
@@ -136,6 +142,9 @@ pub struct RobustZParams {
     pub edge_gap: Option<EdgeGapParams>,
     /// The tier share rule, `[detector.tier_share]`; None when the section has no such table.
     pub tier_share: Option<TierShareParams>,
+    /// The log count drop rule, `[detector.log_count_drop]`; None when the section has no
+    /// such table.
+    pub log_count_drop: Option<LogCountDropParams>,
 }
 
 /// What the decisions of the method are grouped by into episodes.
@@ -189,6 +198,8 @@ struct RawParams {
     edge_gap: Option<RawEdgeGap>,
     #[serde(default, deserialize_with = "present")]
     tier_share: Option<RawTierShare>,
+    #[serde(default, deserialize_with = "present")]
+    log_count_drop: Option<RawLogCountDrop>,
 }
 
 /// An optional key that is written: its value, even `null`, which is then refused like any
@@ -281,10 +292,14 @@ pub enum ParamsError {
         owner: &'static str,
     },
     #[error(
-        "tier_share.min_points = {points}: expected at most window_minutes ({window}), since a \
-         reference holds one share a minute"
+        "{key} = {points}: expected at most window_minutes ({window}), since a reference holds \
+         one value a minute"
     )]
-    TierPointsAboveWindow { points: u32, window: u32 },
+    PointsAboveWindow {
+        key: &'static str,
+        points: u32,
+        window: u32,
+    },
     #[error("tier_share.tiers = {0}: expected a table of tier names to lists of components")]
     TiersForm(String),
     #[error("tier_share.tiers is empty: expected at least one tier")]
@@ -311,6 +326,15 @@ pub enum ParamsError {
         first: String,
         second: String,
     },
+    #[error("log_count_drop.ratio = {0}: expected a number above 0 and under 1")]
+    Ratio(String),
+    #[error(
+        "log_count_drop.components = {0}: expected a non-empty list of component names, none \
+         empty"
+    )]
+    LogComponentsForm(String),
+    #[error("log_count_drop.components names {0} twice: expected each component once")]
+    LogComponentTwice(String),
 }
 
 impl TryFrom<RawParams> for RobustZParams {
@@ -334,6 +358,10 @@ impl TryFrom<RawParams> for RobustZParams {
                 .transpose()?,
             edge_gap: raw.edge_gap.map(EdgeGapParams::try_from).transpose()?,
             tier_share: raw.tier_share.map(TierShareParams::try_from).transpose()?,
+            log_count_drop: raw
+                .log_count_drop
+                .map(LogCountDropParams::try_from)
+                .transpose()?,
         };
         params.check()?;
         Ok(params)
@@ -364,6 +392,9 @@ impl RobustZParams {
             self.tier_share
                 .as_ref()
                 .map(|rule| ("tier_share.family", &rule.family)),
+            self.log_count_drop
+                .as_ref()
+                .map(|rule| ("log_count_drop.family", &rule.family)),
         ];
         network
             .into_iter()
@@ -372,7 +403,7 @@ impl RobustZParams {
     }
 
     /// The family of a network rule is neither a family of `families` nor the rise rule's;
-    /// the two network rules may share one.
+    /// the network rules may share one.
     fn check_network_family(&self, key: &'static str, family: &str) -> Result<(), ParamsError> {
         let owner = if self.families.contains_key(family) {
             "the name of a family of families"
@@ -477,7 +508,7 @@ fn check_no_overlap(families: &BTreeMap<String, Vec<String>>) -> Result<(), Para
 
 /// The median of `values`, reordered; None when there is none. Of an even count, the mean of
 /// the two middle values, as Polars computes it.
-fn median(values: &mut [f64]) -> Option<f64> {
+pub(crate) fn median(values: &mut [f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
@@ -512,6 +543,18 @@ struct PointTest {
     window_ms: i64,
     min_history_ms: i64,
     min_points: usize,
+}
+
+impl PointTest {
+    fn of(params: &RobustZParams) -> Self {
+        Self {
+            z_min: params.z_min,
+            window_ms: i64::from(params.window_minutes) * MS_PER_MINUTE,
+            min_history_ms: i64::from(params.min_history_minutes) * MS_PER_MINUTE,
+            // A u32 fits a usize on every target this service builds for.
+            min_points: usize::try_from(params.min_points).unwrap_or(usize::MAX),
+        }
+    }
 }
 
 /// A point scored against its reference.
@@ -677,6 +720,7 @@ pub struct RobustZ {
     /// Boxed for the same reason.
     edge_gap: Option<Box<EdgeGap>>,
     tier_share: Option<Box<TierShare>>,
+    log_count_drop: Option<Box<LogCountDrop>>,
     episode_key: EpisodeKey,
     /// The episodes of each key that has decided: (component, None) under `component`,
     /// (component, family name) under `component_family`.
@@ -688,13 +732,7 @@ impl RobustZ {
         let minutes = |count: u32| i64::from(count) * MS_PER_MINUTE;
         let families: Vec<(String, Vec<String>)> = params.families.clone().into_iter().collect();
         Self {
-            test: PointTest {
-                z_min: params.z_min,
-                window_ms: minutes(params.window_minutes),
-                min_history_ms: minutes(params.min_history_minutes),
-                // A u32 fits a usize on every target this service builds for.
-                min_points: usize::try_from(params.min_points).unwrap_or(usize::MAX),
-            },
+            test: PointTest::of(params),
             agreeing: usize::try_from(params.agreeing_series).unwrap_or(usize::MAX),
             agreement_ms: minutes(params.agreement_minutes),
             quiet_ms: minutes(params.quiet_minutes),
@@ -713,6 +751,10 @@ impl RobustZ {
                 .tier_share
                 .as_ref()
                 .map(|rule| Box::new(TierShare::new(rule))),
+            log_count_drop: params
+                .log_count_drop
+                .as_ref()
+                .map(|rule| Box::new(LogCountDrop::new(rule))),
             episode_key: params.episode_key,
             episodes: BTreeMap::new(),
         }
@@ -733,9 +775,9 @@ impl RobustZ {
 
     /// The detections at `clock_ms`, the replay clock after `message`: each decision of the
     /// method that opens a new episode of its key, in the order decided. The minutes the clock
-    /// closes are judged first, edge gap then tier share, before `message` is read: it belongs
-    /// to a later minute. Then its point, for a container metric row, may decide its component
-    /// faulty (a deviation completing an agreement, or a rise).
+    /// closes are judged first, edge gap, then tier share, then log count drop, before
+    /// `message` is read: it belongs to a later minute. Then its point, for a container metric
+    /// row, may decide its component faulty (a deviation completing an agreement, or a rise).
     pub fn observe(&mut self, clock_ms: i64, message: &ReplayMessage) -> Vec<Fired> {
         let mut decisions = self.network_decisions(clock_ms, message);
         decisions.extend(self.metric_decision(clock_ms, message));
@@ -751,12 +793,8 @@ impl RobustZ {
     }
 
     /// The decisions of the network rules on the minutes `clock_ms` closes; then `message`,
-    /// when it is a span, is read into the minute open at `clock_ms`.
+    /// when it is a span or a log line, is read into the minute open at `clock_ms`.
     fn network_decisions(&mut self, clock_ms: i64, message: &ReplayMessage) -> Vec<Decision> {
-        let span = match &message.payload {
-            Payload::Row(Row::TraceSpan(span)) => Some(span),
-            _ => None,
-        };
         let mut decisions: Vec<Decision> = self
             .edge_gap
             .as_deref_mut()
@@ -766,19 +804,31 @@ impl RobustZ {
         if let Some(rule) = self.tier_share.as_deref_mut() {
             decisions.extend(rule.advance(clock_ms));
         }
-        if let Some(span) = span {
-            self.read_span(span, clock_ms);
+        if let Some(rule) = self.log_count_drop.as_deref_mut() {
+            decisions.extend(rule.advance(clock_ms));
+        }
+        match &message.payload {
+            Payload::Row(Row::TraceSpan(span)) => self.read_span(span, clock_ms),
+            Payload::Row(Row::LogService(line)) => self.read_line(line),
+            _ => {}
         }
         decisions
     }
 
-    /// `span`, read by the network rules into the minute open at `clock_ms`.
+    /// `span`, read by the network rules on spans into the minute open at `clock_ms`.
     fn read_span(&mut self, span: &TraceSpan, clock_ms: i64) {
         if let Some(rule) = self.edge_gap.as_deref_mut() {
             rule.read(span, clock_ms);
         }
         if let Some(rule) = self.tier_share.as_deref_mut() {
             rule.read(span, clock_ms);
+        }
+    }
+
+    /// `line`, read by the log count drop into its open minute.
+    fn read_line(&mut self, line: &LogService) {
+        if let Some(rule) = self.log_count_drop.as_deref_mut() {
+            rule.read(line);
         }
     }
 
@@ -986,6 +1036,7 @@ pub(crate) mod tests {
             min_deviation: None,
             edge_gap: None,
             tier_share: None,
+            log_count_drop: None,
         }
     }
 
@@ -1333,6 +1384,36 @@ pub(crate) mod tests {
         let mut series = series_of(&points);
         assert_eq!(series.add(&point_test(), T + 30 * MINUTE - 1, 40.0), None);
         assert!(series.add(&point_test(), T + 30 * MINUTE, 40.0).is_some());
+    }
+
+    /// What a method of `params` fires on two CPU series of Tomcat01, a point a minute from T
+    /// for 20 minutes, then both far off at minute 20.
+    fn fired_after_twenty_minutes(params: &RobustZParams) -> Vec<Fired> {
+        let mut rows: Vec<ReplayMessage> = (0..20)
+            .flat_map(|i| {
+                let value = LEVELS[i % LEVELS.len()];
+                let at = T + i as i64 * MINUTE;
+                [
+                    metric(TOMCAT, USER_TIME, at, value),
+                    metric(TOMCAT, JVM_CPU, at, value),
+                ]
+            })
+            .collect();
+        rows.push(metric(TOMCAT, USER_TIME, T + 20 * MINUTE, SPIKE));
+        rows.push(metric(TOMCAT, JVM_CPU, T + 20 * MINUTE, SPIKE));
+        feed(&mut RobustZ::new(params), &rows)
+    }
+
+    #[test]
+    fn the_method_counts_the_history_in_minutes() {
+        assert_eq!(
+            fired_after_twenty_minutes(&params()),
+            [],
+            "20 of 30 minutes"
+        );
+        let mut twenty = params();
+        twenty.min_history_minutes = 20;
+        assert_eq!(fired_after_twenty_minutes(&twenty).len(), 1);
     }
 
     #[test]

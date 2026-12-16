@@ -89,7 +89,8 @@ impl TryFrom<RawTierShare> for TierShareParams {
             tiers: tiers(&raw.tiers)?,
         };
         if params.min_points > params.window_minutes {
-            return Err(ParamsError::TierPointsAboveWindow {
+            return Err(ParamsError::PointsAboveWindow {
+                key: "tier_share.min_points",
                 points: params.min_points,
                 window: params.window_minutes,
             });
@@ -400,7 +401,7 @@ pub(crate) mod tests {
     };
     use crate::robust_z::{EpisodeKey, MAD_TO_SIGMA, RobustZ, RobustZParams};
 
-    fn tier_share_params() -> TierShareParams {
+    pub(crate) fn tier_share_params() -> TierShareParams {
         TierShareParams {
             family: "network".into(),
             z_min: 10.0,
@@ -950,12 +951,12 @@ pub(crate) mod tests {
         ),
     ];
 
-    fn detector_section(text: &str) -> Json {
+    pub(crate) fn detector_section(text: &str) -> Json {
         let table: toml::Table = text.parse().unwrap();
         serde_json::to_value(table).unwrap()["detector"].clone()
     }
 
-    fn parsed(text: &str) -> RobustZParams {
+    pub(crate) fn parsed(text: &str) -> RobustZParams {
         let config = json!({"name": "x", "detector": detector_section(text)});
         match crate::detector::parse_config(&config.to_string()) {
             Ok(Some(DetectorConfig::RobustZ(params))) => *params,

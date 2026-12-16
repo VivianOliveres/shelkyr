@@ -6,8 +6,9 @@
 //! threshold on the business KPIs (`static_threshold.rs`) and a robust z-score on the
 //! resource KPIs of each component (`robust_z.rs`, with its rise rule in `rise.rs`, its
 //! minimum deviation in `min_deviation.rs`, whose spreads are a normal state read from
-//! Postgres, and its two network rules on the trace spans, the gap of a call in `edge_gap.rs`
-//! and the share of a tier in `tier_share.rs`), grouped into one detection per episode
+//! Postgres, and its three network rules: on the trace spans, the gap of a call in
+//! `edge_gap.rs` and the share of a tier in `tier_share.rs`; on the log lines, the drop of a
+//! component's line count in `log_count_drop.rs`), grouped into one detection per episode
 //! (`grouping.rs`).
 
 pub mod api;
@@ -17,6 +18,7 @@ pub mod detector;
 pub mod edge_gap;
 pub mod grouping;
 pub mod isolation;
+pub mod log_count_drop;
 pub mod message;
 pub mod min_deviation;
 pub mod rise;

@@ -1,0 +1,69 @@
+# The Apache rule of .claude/decisions/architecture.md, 2026-12-16 ("The Apaches are detected by
+# a drop of their access-log line count"): robust-z-floor1-gap1000-share20, with the log count
+# drop on the two Apaches, which have no spans.
+# - log_count_drop: the lines of apache_access_log of apache01 and of apache02, counted per
+#   minute of available time (a minute without a line counts 0); when the replay clock passes a
+#   minute's end, an Apache whose median count over the covered minutes of the 30 before it (10
+#   at least) is 100 lines or more, and whose count is 30% of that median or less, is named.
+# It writes detections of the family network, in the episodes of the other network rules. The
+# tuning days decide between ratio 0.3 and 0.5; the values rest on the 2 Apache network
+# incidents of the train days.
+# The parameters are explained in service-anomaly-detector/src/log_count_drop.rs.
+# A file that has replay runs is not edited: a changed value is a new file.
+
+[detector]
+algorithm = "robust_z"
+z_min = 20.0
+agreeing_series = 3
+agreement_minutes = 3
+window_minutes = 30
+min_history_minutes = 30
+min_points = 10
+quiet_minutes = 15
+episode_key = "component_family"
+
+[detector.families]
+cpu = ["CPU_CPU_CPUUserTime", "CPU_CPU_CPUCpuUtil", "CPU_CPU_CPULoad", "_JVM_CPULoad"]
+memory = ["MEMORY_MEMORY_UserMem", "MEMORY_MEMORY_NoCacheMemPerc", "MEMORY_MEMORY_CacheMem", "MEMORY_MEMORY_MEMUsedMemPerc"]
+disk_io = ["LOCALDISK-sdb_DSKReadWrite", "LOCALDISK-sdb_DSKPercentBusy", "LOCALDISK-sdb_DSKWTps", "LOCALDISK-sdb_DSKRead"]
+
+[detector.rise]
+family = "disk_space"
+suffix = "_FSCapacity"
+rise_min = 5.0
+within_minutes = 5
+
+[detector.min_deviation]
+families = ["memory"]
+spreads = 1.0
+normal_state = "series-spread-train-v2"
+
+[detector.edge_gap]
+family = "network"
+limit_ms = 1000.0
+min_calls = 10
+min_edges = 2
+pairing_minutes = 10
+
+[detector.tier_share]
+family = "network"
+z_min = 20.0
+window_minutes = 30
+min_points = 10
+min_tier_spans = 20
+
+[detector.tier_share.tiers]
+IG = ["IG01", "IG02"]
+MG = ["MG01", "MG02"]
+Tomcat = ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]
+dockerA = ["dockerA1", "dockerA2"]
+dockerB = ["dockerB1", "dockerB2"]
+
+[detector.log_count_drop]
+family = "network"
+log_name = "apache_access_log"
+components = ["apache01", "apache02"]
+ratio = 0.3
+min_reference = 100.0
+window_minutes = 30
+min_points = 10
