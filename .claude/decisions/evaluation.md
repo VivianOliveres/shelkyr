@@ -438,3 +438,24 @@ form below is Claude's reading of that approval.
 - Leaving the matching and reporting the mix-ups by hand: every reading would redo it.
 **Open**: the family of a detection is not read: it names the wrong reason for some faults
 (an out-of-memory seen through CPU), and the reason is the explainer's to give.
+
+## 2026-12-16: The eval days are scored once, on the frozen detector `robust-z-floor1-gap1000-share20-apache03-rw50k-gate`
+
+**Problem**: the detector was built on the train days and chosen on the tuning days over
+some forty experiments; several choices were made on the tuning days themselves (which
+variant to keep) and the log gate was designed after reading them. The tuning score
+(75.2) is therefore optimistic by an unknown amount.
+**Decided** (the owner, 2026-12-16: "run the detector on the eval days to get the score
+and we will decide if we need to keep tuning or not"): the configuration
+`experiments/robust-z-floor1-gap1000-share20-apache03-rw50k-gate.toml` is frozen and
+replayed on the three eval days with `--eval-days-granted-by-owner`, then aggregated once
+with the same flag. This grant covers that experiment, those replays and that aggregate,
+nothing else. The train and tuning days are replayed again with the same build, after the
+bronze correction of the docker span clock, so the three numbers come from one code and
+one data.
+**Rejected**:
+- Scoring several candidates on the eval days and keeping the best: that would choose on
+  the eval days.
+**Open**: the owner will decide from this score whether to keep tuning. If tuning goes on
+after it, the eval days have served a decision: any later number on them is a tuning
+number, to be tagged as such (`ml-experiments`, rule 2), and no untouched day remains.
