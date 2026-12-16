@@ -666,3 +666,38 @@ with a reference of at least 100 lines a minute.
 - Apache request duration from the log (p95): 0 of the incidents for 58 quiet episodes.
 **Open**: a log collection that stops (03-04 at 19:06) fires once, as a drop to zero. The
 values rest on 2 incidents.
+
+## 2026-12-16: Disk I/O is detected by a rise of the read-plus-write volume, not by the robust z
+
+**Problem**: of the 12 "high disk I/O read usage" incidents of the train and tuning days,
+the `disk_io` z family finds 2; 4 more are found through memory, 6 are missed. A profile
+(2026-12-16, offline, `~/.local/state/shelkyr/scratch/disk-io-profile/`) shows that
+`LOCALDISK-sdb_DSKReadWrite` jumps by a factor of 380 to 23,000 within 6 minutes on all
+12, and that the agreement of 3 series is what fails every time: the other `sdb` series
+report every 4 minutes on Tomcats and MGs (7 to 9 points in a 30-minute window that needs
+10), `DSKRead` has a constant zero reference, and 5 of the 12 are write-dominated. On the
+train days the family finds no incident and writes 9 false positives.
+**Decided** (proposed by Claude, approved by the owner on 2026-12-16): new experiments drop
+`disk_io` from `[detector.families]` and detect it with a second rise rule, the mechanism
+of disk space (entry of 2026-12-15): family `disk_io`, suffix
+`LOCALDISK-sdb_DSKReadWrite`, a rise of at least `rise_min` within 5 minutes, one reading
+enough. The detector accepts several rise rules, each with its own family and suffix; a
+file with the single `[detector.rise]` table keeps its meaning. Replayed on the base
+`robust-z-floor1-gap1000-share20-apache03` at `rise_min` 20,000 (about 7 times the largest
+normal 99th percentile, under the smallest fault peak, 57,000) and 50,000 (above the
+nightly Tomcat write at 01:00, 22,000 to 32,000).
+**Rejected**:
+- Widening the z family (ReadWrite, Busy, WTps, Tps, Bps, CPUWio; 3 agreeing): no code
+  change, but it finds 3 of the 4 train incidents through disk series and its false
+  positives include moves that are not fault-shaped.
+- A longer window or fewer points for the same four series: 3 of 4 on the train days and
+  more false positives; nothing fixes the constant zero reference of `DSKRead`.
+- A z or a level on `CPU_CPU_CPUWio`: 89 episodes a day on the Tomcats for the z; the
+  level fires 43 times on the Apaches and 46 on Mysql and Redis in four days.
+- No disk I/O rule at all, which scores best on the train days (estimate 35.7 against
+  28.8): the false positives of the rise rule have the shape of the labelled faults (5 of
+  them on 03-05) and are very probably unlabelled faults; a detector that ignores them to
+  please the score is not what an on-duty engineer needs. The owner's call, made with
+  that number in view.
+**Open**: a fault on another device (`sdc` on Mysql), or one that grows slowly, is unseen.
+The values rest on 4 train incidents.
