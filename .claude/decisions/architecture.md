@@ -810,3 +810,41 @@ detector is aiming at") and in `docs/anomaly-detector.md`, section 8.
 **Open**: a false positive is a detection that neither the labels nor the exclusions
 explain, and the readings of 2026-12-16 show many are real unlabelled faults; whether
 "no false positive" is reached by rules or by a longer exclusion list is not decided.
+
+## 2026-12-16: The detector becomes a rule table per component type, its levels fitted on the normal period of the train days
+
+**Problem**: the per-component search (2026-12-16, scratch `per-component-search/`) tried
+121,412 rules (metric, algorithm, threshold) on cells of 0 to 3 train incidents: chosen on
+train they score 94.9 there and 38.0 on tuning; a random 17-minute normal window already
+triggers about 200 rules. Rules cannot be chosen from the incidents. No measured property
+(level, size, duration, rise speed, series together, time of day, business KPIs) separates
+labelled incidents from fault-shaped false positives in a way that holds on tuning.
+**Decided** (proposed by Claude, approved by the owner on 2026-12-16): the rules are the
+ones an on-duty engineer would write, per source and component type, with levels placed at
+a high quantile of the series' own normal period on the train days, never on incidents:
+- CPU, all types: CPU use above its level for 3 readings; JVM CPU load likewise on MG, IG.
+- Network, Tomcat and MG: inbound client-minus-server gap above its level for 3 readings;
+  share of the tier's server spans under its level for 3 readings. Apache: the frozen log
+  count drop with its gate.
+- Disk I/O and disk space: the frozen rises (50,000 and 5 points in 5 minutes).
+- Memory, all types: non-cache memory percentage rising faster than its normal 5-minute
+  rise. JVM OOM on MG and IG: non-heap memory rising faster than its normal rise.
+- Mysql memory: no rule (the two train incidents move no memory series).
+In Rust: a rule table in the experiment's `[detector]` section and the levels as a normal
+state written by a pipeline step on train days, as `series_spread.v1` is. Offline estimate
+of the composition without the new memory rules: 47.3 on train (31/43, 20 FP), 71.5 on
+tuning (41/50, 9 FP), against 36.4 and 75.2 for the frozen detector whose thresholds were
+tuned on the tuning days. The replay on train and tuning days gives the reported numbers;
+the eval days need the owner's grant.
+**Rejected**:
+- Rules chosen per component or per type by the search: 38.0 and 36.3 on tuning.
+- A static level on filesystem capacity: about 900 false positives, the disks fill across
+  days. A rise at the normal 99.9th percentile for disk I/O: 59 and 68 false positives.
+- Heap near its limit for OOM: 0 of 7. GC log lines on Tomcat: 1 of 5 for 20 FP.
+- Excluding the unlabelled technical faults (the owner, 2026-12-16): they stay false
+  positives.
+**Open**: the memory rules also fire without a label about once per component every 2.5
+days on train; the tuning days hold 4 memory and OOM incidents and cannot confirm them.
+Alerts come later (median 180 s against 60 s). The target "every incident found, no false
+positive" is not reached by any method measured: about 41 to 43 of 50 and 10 false
+positives on tuning.
