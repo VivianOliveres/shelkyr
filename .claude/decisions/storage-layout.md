@@ -94,3 +94,35 @@ Partitions and order follow the new time, as the 2026-11-27 entry says.
   every other consumer would have to know.
 - Leaving the eval days on the old rule: two rules in one dataset.
 **Open**: MySQL slow-log lines carry `SET timestamp=` (the query's start); not checked.
+
+## 2026-12-16: A span of a component whose clock ran behind is available later by the measured offset
+
+*Amends, in the entry of 2026-11-27 on the availability time, the row "`trace_span`:
+`event_time` + `duration`" for the components and days listed in code. The rest stands.*
+
+**Problem**: on 03-04 the span timestamps of the docker hosts run about 5 minutes 20
+seconds behind those of their MG callers (measured on 2026-12-16 from the calls
+themselves: MG01 321.0 s, MG02 318.4 s; IG, Tomcat and MG agree with each other within
+0.1 to 2.5 s, and the six other train and tuning days are within milliseconds). With
+`available_time` = `event_time` + `duration`, a replay of that day shows a docker span
+about 5 minutes before the call it belongs to: pollution for any reader of those spans.
+**Decided** (the owner asked for the fix on 2026-12-16; the method is Claude's):
+- `available_time` of a span = `event_time` + `duration` + the clock offset of its
+  component on its day, zero unless listed. The offsets are a small table beside the one
+  rule (`bank_availability_delay`), each entry a component, a day and an offset in
+  milliseconds.
+- An offset is measured from the data alone, no label: over the calls from a component
+  whose clock agrees with the others to the skewed one, the median of client start minus
+  server start, rounded up to the next second (at worst late, never early). It is listed
+  only when it is stable over the day; a clock that drifts is reported, not corrected.
+- Every dataset day is measured, the eval days included (a measure of timestamps only),
+  and every day with an entry is normalised again for `trace_span`.
+- `event_time` stays what the source says: the correction is on when the row can be
+  known, not on what it claims.
+**Rejected**:
+- Correcting `event_time`: it would rewrite what the source says, and nothing reads a
+  span's event time to decide.
+- Leaving it: no current rule depends on it (a call's gap is a difference of durations,
+  and both docker twins shift together in the share), but the next reader of docker spans
+  would see the future.
+- Dropping 03-04's docker spans: loses real telemetry.
