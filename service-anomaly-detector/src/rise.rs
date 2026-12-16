@@ -27,7 +27,7 @@ use serde_json::{Value as Json, json};
 
 use crate::consumer::rfc3339;
 use crate::message::MetricContainer;
-use crate::robust_z::{MS_PER_MINUTE, ParamsError, Point, count};
+use crate::robust_z::{MS_PER_MINUTE, ParamsError, Point, count, name, positive};
 
 /// The rule of the rise decisions, in their evidence.
 const RULE: &str = "rise";
@@ -63,28 +63,12 @@ impl TryFrom<RawRise> for RiseParams {
 
     fn try_from(raw: RawRise) -> Result<Self, ParamsError> {
         Ok(Self {
-            family: name(&raw.family, "family")?,
-            suffix: name(&raw.suffix, "suffix")?,
-            // JSON holds no NaN nor infinity: a number read is finite.
-            rise_min: raw
-                .rise_min
-                .as_f64()
-                .filter(|rise_min| *rise_min > 0.0)
-                .ok_or_else(|| ParamsError::RiseMin(raw.rise_min.to_string()))?,
+            family: name(&raw.family, "rise.family")?,
+            suffix: name(&raw.suffix, "rise.suffix")?,
+            rise_min: positive(&raw.rise_min, "rise.rise_min")?,
             within_minutes: count(&raw.within_minutes, "rise.within_minutes", 1)?,
         })
     }
-}
-
-fn name(value: &Json, key: &'static str) -> Result<String, ParamsError> {
-    value
-        .as_str()
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| ParamsError::RiseName {
-            key,
-            found: value.to_string(),
-        })
 }
 
 impl RiseParams {
@@ -578,7 +562,7 @@ mod tests {
         ];
         let fired: Vec<Fired> = rows
             .iter()
-            .filter_map(|row| method.observe(row.event_time_ms + 250, row))
+            .flat_map(|row| method.observe(row.event_time_ms + 250, row))
             .collect();
         let expected = json!({
             "family": "disk_space",
@@ -629,7 +613,7 @@ mod tests {
         let config =
             json!({"name": "robust-z-z20-k3-w30-rise5", "detector": detector_section(RISE5)});
         match parse_config(&config.to_string()) {
-            Ok(Some(DetectorConfig::RobustZ(params))) => params,
+            Ok(Some(DetectorConfig::RobustZ(params))) => *params,
             other => panic!("expected robust_z, got {other:?}"),
         }
     }

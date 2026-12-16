@@ -4,14 +4,17 @@
 //! which detects nothing (`.claude/decisions/architecture.md`, 2026-11-27, delivery C), the
 //! fixed-rate detector, a clock that reads no telemetry (`docs/scoring.md`), and a static
 //! threshold on the business KPIs (`static_threshold.rs`) and a robust z-score on the
-//! resource KPIs of each component (`robust_z.rs`, with its rise rule in `rise.rs` and its
+//! resource KPIs of each component (`robust_z.rs`, with its rise rule in `rise.rs`, its
 //! minimum deviation in `min_deviation.rs`, whose spreads are a normal state read from
-//! Postgres), grouped into one detection per episode (`grouping.rs`).
+//! Postgres, and its two network rules on the trace spans, the gap of a call in `edge_gap.rs`
+//! and the share of a tier in `tier_share.rs`), grouped into one detection per episode
+//! (`grouping.rs`).
 
 pub mod api;
 pub mod config;
 pub mod consumer;
 pub mod detector;
+pub mod edge_gap;
 pub mod grouping;
 pub mod isolation;
 pub mod message;
@@ -20,6 +23,7 @@ pub mod rise;
 pub mod robust_z;
 pub mod static_threshold;
 pub mod store;
+pub mod tier_share;
 pub mod tracker;
 
 /// Crate version and the git commit it was built from (`build.rs`): `0.1.0+<commit>`, with

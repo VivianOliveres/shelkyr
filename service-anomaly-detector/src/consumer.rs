@@ -335,8 +335,8 @@ impl Reader {
         match &outcome {
             Outcome::Started(started) => self.start(started, &message.replay_run_id, at),
             Outcome::Counted {
-                total, detection, ..
-            } => self.counted(*total, detection.as_ref()),
+                total, detections, ..
+            } => self.counted(*total, detections),
             Outcome::Ended { mismatches } => {
                 let seconds = self.run_started.map(|start| start.elapsed().as_secs_f64());
                 log_end(mismatches, &lock(&self.tracker), seconds);
@@ -345,10 +345,10 @@ impl Reader {
         }
     }
 
-    /// A row of the current run: what its detector decided is committed before the next
-    /// message is processed.
-    fn counted(&self, total: u64, detection: Option<&Detection>) {
-        if let Some(detection) = detection {
+    /// A row of the current run: what its detector decided is committed, in order, before the
+    /// next message is processed.
+    fn counted(&self, total: u64, detections: &[Detection]) {
+        for detection in detections {
             self.write(detection);
         }
         if total % PROGRESS_EVERY == 0 {
@@ -568,6 +568,7 @@ fn log_end(mismatches: &[Mismatch], tracker: &Tracker, seconds: Option<f64>) {
         error = run.error.as_deref(),
         decode_errors = tracker.decode_errors(),
         ignored = tracker.ignored(),
+        unpaired_spans = run.detector.unpaired_spans(),
         latest_available_time = %rfc3339(run.latest_available_time_ms),
         wall_seconds = seconds,
         messages_per_second = per_second,
@@ -884,6 +885,53 @@ mod tests {
             (rate * seconds - 4.0).abs() < 1e-6,
             "{rate} per s over {seconds} s"
         );
+    }
+
+    /// A run of the edge gap rule: a client span left alone for 11 minutes, then another one,
+    /// then the end marker.
+    fn run_leaving_one_span_unpaired() -> [ReplayMessage; 4] {
+        use crate::edge_gap::tests::{EDGE_GAP_EXPERIMENT, IG01, client};
+        use crate::message::{ReplayEnd, ReplayStart, SignalCounts};
+        const T: i64 = 1_614_823_200_000;
+        let span = client(IG01, 1, T + 1_000, 640);
+        let envelope = |available_time_ms: i64, payload: Payload| ReplayMessage {
+            available_time_ms,
+            event_time_ms: available_time_ms,
+            payload,
+            ..span.clone()
+        };
+        let start = ReplayStart {
+            experiment_name: "x".into(),
+            experiment_config: EDGE_GAP_EXPERIMENT.into(),
+            window_start_ms: T,
+        };
+        let counts = SignalCounts {
+            trace_span: 2,
+            ..SignalCounts::default()
+        };
+        [
+            envelope(T, Payload::Start(start)),
+            span.clone(),
+            client(IG01, 2, T + 11 * 60_000, 640),
+            envelope(T + 12 * 60_000, Payload::End(ReplayEnd { counts })),
+        ]
+    }
+
+    #[test]
+    fn the_end_of_a_run_logs_the_spans_the_edge_gap_rule_left_unpaired() {
+        let messages = run_leaving_one_span_unpaired();
+        let harness = Harness::new();
+        let mut reader = harness.reader();
+        let logs = captured(Level::INFO, || {
+            (0..)
+                .zip(&messages)
+                .for_each(|(offset, message)| reader.process(message, (offset, 7)));
+        });
+        let end = lines(&logs, "replay run done");
+        assert_eq!(end[0]["unpaired_spans"], 1, "{end:?}");
+        let skeleton = whole_fixture_run_logs();
+        let end = lines(&skeleton, "replay run done");
+        assert_eq!(end[0].get("unpaired_spans"), None, "no edge gap rule");
     }
 
     #[test]

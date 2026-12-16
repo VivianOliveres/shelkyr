@@ -182,6 +182,40 @@ pub struct TraceSpan {
     pub duration: i64,
 }
 
+/// The role of a span in a call, told from the formats of its ids as the train-day profile
+/// of 2026-12-15 told them (`.claude/decisions/architecture.md`, 2026-12-16): a component
+/// numbers the spans it emits, except the client span it opens to call another component,
+/// whose id is a string such as `369-bcou-st-...`. The callee's span of that call names it as
+/// its parent; an entry span of the system (the IG's root) is its own parent.
+impl TraceSpan {
+    /// The caller's side of a call: its `span_id` is not a number.
+    pub fn is_client(&self) -> bool {
+        !is_number(&self.span_id)
+    }
+
+    /// An entry span of the system: its `parent_id` is its own `span_id`.
+    pub fn is_root(&self) -> bool {
+        self.parent_id == self.span_id
+    }
+
+    /// The callee's side of a call: its parent is a client span (its `parent_id` is not a
+    /// number), and it is not a root.
+    pub fn is_callee(&self) -> bool {
+        !is_number(&self.parent_id) && !self.is_root()
+    }
+
+    /// A server span: a request its component serves, the callee's side of a call or a root.
+    pub fn is_server(&self) -> bool {
+        self.is_root() || !is_number(&self.parent_id)
+    }
+}
+
+/// An id made of ASCII digits only, at least one: the profile's `^\d+$` also takes the other
+/// Unicode digits, which the ids seen in the profile's outputs do not hold.
+fn is_number(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReplayStart {
     pub experiment_name: String,
@@ -487,6 +521,56 @@ fn shape(field: &'static str, expected: &'static str, found: &Value) -> DecodeEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A span of `component` with these ids, in the formats of the dataset.
+    fn span(component: &str, span_id: &str, parent_id: &str) -> TraceSpan {
+        TraceSpan {
+            timestamp: 1_614_996_000_011,
+            cmdb_id: component.into(),
+            parent_id: parent_id.into(),
+            span_id: span_id.into(),
+            trace_id: "gw0120210306095959238824".into(),
+            duration: 24,
+        }
+    }
+
+    /// (client, root, callee, server) of `span`.
+    fn roles(span: &TraceSpan) -> (bool, bool, bool, bool) {
+        (
+            span.is_client(),
+            span.is_root(),
+            span.is_callee(),
+            span.is_server(),
+        )
+    }
+
+    const CLIENT_ID: &str = "369-bcou-st-c514cf3b-18730@2721";
+
+    #[test]
+    fn the_role_of_a_span_is_told_from_the_formats_of_its_ids() {
+        let root = span("IG01", "21030600016288654739", "21030600016288654739");
+        assert_eq!(roles(&root), (false, true, false, true), "IG root");
+        let client = span("Tomcat04", CLIENT_ID, "21030600016288654732");
+        assert_eq!(roles(&client), (true, false, false, false), "client span");
+        let callee = span("MG02", "21030600016288623667", CLIENT_ID);
+        assert_eq!(roles(&callee), (false, false, true, true), "callee's span");
+        let internal = span("MG02", "21030600016288623668", "21030600016288623667");
+        assert_eq!(roles(&internal), (false, false, false, false), "inner span");
+    }
+
+    #[test]
+    fn a_number_is_ascii_digits_only_and_not_empty() {
+        for id in ["", "2103060001628865473x", "-21030600", "２１"] {
+            assert!(span("MG02", id, "21").is_client(), "{id:?}");
+            assert!(span("MG02", "21", id).is_callee(), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn a_client_span_of_its_own_parent_is_a_root_not_a_callee() {
+        let looped = span("IG01", CLIENT_ID, CLIENT_ID);
+        assert_eq!(roles(&looped), (true, true, false, true));
+    }
 
     fn framed(schema_id: u32, body: &[u8]) -> Vec<u8> {
         let mut value = vec![MAGIC_BYTE];

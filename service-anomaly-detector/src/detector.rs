@@ -45,13 +45,32 @@
 //! families = ["cpu"]
 //! spreads = 1.0
 //! normal_state = "series-spread-train-v2"
+//!
+//! [detector.edge_gap]
+//! family = "network"
+//! limit_ms = 500.0
+//! min_calls = 10
+//! min_edges = 2
+//! pairing_minutes = 10
+//!
+//! [detector.tier_share]
+//! family = "network"
+//! z_min = 10.0
+//! window_minutes = 30
+//! min_points = 10
+//! min_tier_spans = 20
+//!
+//! [detector.tier_share.tiers]
+//! Tomcat = ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]
+//! MG = ["MG01", "MG02"]
 //! ```
 //!
 //! An unknown algorithm, a missing or invalid parameter and an unknown key are errors of the
 //! run, never a default: a typo must not become another experiment silently. The one
 //! exception is `robust_z`'s `episode_key`, which means `component` when left out, so that the
-//! files replayed before it existed keep their behaviour (`robust_z.rs`); `[detector.rise]`
-//! and `[detector.min_deviation]` are optional tables, not defaults.
+//! files replayed before it existed keep their behaviour (`robust_z.rs`); `[detector.rise]`,
+//! `[detector.min_deviation]`, `[detector.edge_gap]` and `[detector.tier_share]` are optional
+//! tables, not defaults.
 //!
 //! Pure logic: the replay clock is passed in, nothing here reads the wall clock or does I/O.
 //! The normal state a detector needs is read by the consumer and handed to it
@@ -85,8 +104,9 @@ pub enum DetectorConfig {
     FixedRate(FixedRateParams),
     /// A static threshold on the business KPIs (`static_threshold.rs`).
     StaticThreshold(StaticThresholdParams),
-    /// A robust z-score on the resource KPIs of each component (`robust_z.rs`).
-    RobustZ(RobustZParams),
+    /// A robust z-score on the resource KPIs of each component (`robust_z.rs`). Boxed: its
+    /// parameters are far larger than the other algorithms'.
+    RobustZ(Box<RobustZParams>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -152,7 +172,8 @@ fn json_kind(value: &Json) -> &'static str {
 /// What an algorithm decided on one message: a detection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fired {
-    /// The replay clock when it fired: the available time of the message, epoch ms UTC.
+    /// The replay clock when it fired, epoch ms UTC: the latest available time read, which is
+    /// the message's in a replay.
     pub detected_at_ms: i64,
     /// The component it names (a `cmdb_id`); None for a system-level detection.
     pub component: Option<String>,
@@ -210,13 +231,26 @@ impl Detector {
         }
     }
 
-    /// Called once per telemetry row of the run, `message`, with the replay clock after it;
-    /// never on the start message nor on the end marker.
-    pub fn observe(&mut self, clock_ms: i64, message: &ReplayMessage) -> Option<Fired> {
+    /// The spans the detector dropped without their pair in this run: `robust_z`'s edge gap
+    /// rule; None for every other detector.
+    pub fn unpaired_spans(&self) -> Option<u64> {
         match self {
-            Detector::Silent => None,
-            Detector::FixedRate(fixed_rate) => fixed_rate.observe(clock_ms),
-            Detector::StaticThreshold(method) => method.observe(clock_ms, message),
+            Detector::RobustZ(method) => method.unpaired_spans(),
+            _ => None,
+        }
+    }
+
+    /// Called once per telemetry row of the run, `message`, with the replay clock after it;
+    /// never on the start message nor on the end marker. Its detections, in the order they
+    /// are written: several when the clock it brings closes a minute that names several
+    /// components (`robust_z`'s network rules), none most of the time.
+    pub fn observe(&mut self, clock_ms: i64, message: &ReplayMessage) -> Vec<Fired> {
+        match self {
+            Detector::Silent => Vec::new(),
+            Detector::FixedRate(fixed_rate) => fixed_rate.observe(clock_ms).into_iter().collect(),
+            Detector::StaticThreshold(method) => {
+                method.observe(clock_ms, message).into_iter().collect()
+            }
             Detector::RobustZ(method) => method.observe(clock_ms, message),
         }
     }
@@ -305,7 +339,7 @@ mod tests {
     fn fired_at(detector: &mut Detector, clocks: &[i64]) -> Vec<i64> {
         clocks
             .iter()
-            .filter_map(|clock| detector.observe(*clock, &any_row()))
+            .flat_map(|clock| detector.observe(*clock, &any_row()))
             .map(|fired| fired.detected_at_ms)
             .collect()
     }
@@ -325,6 +359,13 @@ mod tests {
             available_time_ms: QUARTER,
             payload: crate::message::Payload::Row(crate::message::Row::MetricContainer(row)),
         }
+    }
+
+    /// The one detection of `detector` at `clock`.
+    fn one(detector: &mut Detector, clock: i64) -> Fired {
+        let mut fired = detector.observe(clock, &any_row());
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        fired.remove(0)
     }
 
     fn config_of(section: &str) -> Result<Option<DetectorConfig>, ConfigError> {
@@ -538,25 +579,25 @@ mod tests {
     fn several_ticks_passed_between_two_messages_fire_once_for_the_latest() {
         let mut detector = fixed_rate(900, Anchor::Epoch, QUARTER - MINUTE);
         let late = QUARTER + 47 * MINUTE;
-        let fired = detector.observe(late, &any_row()).unwrap();
+        let fired = one(&mut detector, late);
         assert_eq!(fired.detected_at_ms, late);
         assert_eq!(fired.evidence["tick"], "2021-03-04T02:45:00.000Z");
         // The next tick is the first one after the late message, not one of those skipped.
-        assert_eq!(detector.observe(QUARTER + 59 * MINUTE, &any_row()), None);
-        let next = detector.observe(QUARTER + 60 * MINUTE, &any_row()).unwrap();
+        assert_eq!(detector.observe(QUARTER + 59 * MINUTE, &any_row()), []);
+        let next = one(&mut detector, QUARTER + 60 * MINUTE);
         assert_eq!(next.evidence["tick"], "2021-03-04T03:00:00.000Z");
     }
 
     #[test]
     fn evidence_names_the_tick_the_period_and_the_anchor() {
         let mut detector = fixed_rate(3600, Anchor::Epoch, QUARTER - MINUTE);
-        let fired = detector.observe(QUARTER + 250, &any_row()).unwrap();
+        let fired = one(&mut detector, QUARTER + 250);
         assert_eq!(
             fired.evidence,
             json!({"tick": "2021-03-04T02:00:00.000Z", "period_s": 3600, "anchor": "epoch"})
         );
         let mut detector = fixed_rate(1800, Anchor::Start, QUARTER);
-        let fired = detector.observe(QUARTER + 30 * MINUTE, &any_row()).unwrap();
+        let fired = one(&mut detector, QUARTER + 30 * MINUTE);
         assert_eq!(fired.evidence["anchor"], "start");
         assert_eq!(detector.stage(), "fixed_rate");
     }

@@ -4,11 +4,12 @@
 //! component is decided faulty when several series of one family deviate together.
 //!
 //! What it reads, and how:
-//! - `metric_container` rows only; every other row only moves the replay clock. A series is
-//!   (`cmdb_id`, `kpi_name`). It belongs to the family one of whose entries its `kpi_name`
-//!   ends with; a name that ends with no entry is ignored and keeps no state. A name cannot
-//!   end with entries of two families: the parameters refuse an entry that ends with an
-//!   entry of another family, since both are then suffixes of one name.
+//! - `metric_container` rows, and `trace_span` rows for the network rules below; every other
+//!   row only moves the replay clock. A series is (`cmdb_id`, `kpi_name`). It belongs to the
+//!   family one of whose entries its `kpi_name` ends with; a name that ends with no entry is
+//!   ignored and keeps no state. A name cannot end with entries of two families: the
+//!   parameters refuse an entry that ends with an entry of another family, since both are
+//!   then suffixes of one name.
 //! - A point's time is the envelope's event time, never the row's source `timestamp`, whose
 //!   unit is the file's. A point whose event time is not after its series' last point is
 //!   ignored, neither scored nor stored: the stream is in available-time order, which for a
@@ -44,13 +45,23 @@
 //!   its series carries its `spread` and its `min_deviation`; the evidence of every other
 //!   decision is as without the table.
 //!
-//! The decisions of both rules go through the grouping layer (`grouping.rs`), one `Episodes`
+//! - With a `[detector.edge_gap]` or a `[detector.tier_share]` table, the `trace_span` rows
+//!   are read too, by the network rules (`.claude/decisions/architecture.md`, 2026-12-16):
+//!   the gap of the calls between two components (`edge_gap.rs`) and the share of the server
+//!   spans of a tier that each of its components serves (`tier_share.rs`). Each judges a UTC
+//!   minute when the replay clock reaches its end, so every row, of any signal, first closes
+//!   the minutes behind the clock: their decisions come before the decision of the row
+//!   itself, edge gap before tier share. Their families are neither one of `families` nor the
+//!   rise rule's; the two may share one. Without the tables, a span changes nothing.
+//!
+//! The decisions of every rule go through the grouping layer (`grouping.rs`), one `Episodes`
 //! per key of `episode_key` (`.claude/decisions/architecture.md`, 2026-12-15): per component,
 //! a resource fault being local to its component, or per component and family, so that a
 //! fault of another kind on a component already in an episode opens its own detection. Two
 //! components open their own detections, and a fault sustained in one family of one
 //! component writes one row. The row names the component; its evidence names the family,
-//! the rule and the key.
+//! the rule and the key. One row can close a minute that decides several components: each
+//! decision that opens an episode is a detection, in the order decided.
 //!
 //! A run starts with empty state. The one thing fitted offline is the minimum deviation's
 //! spread of each series, read from Postgres by the consumer at the start of the run and
@@ -65,14 +76,22 @@ use serde_json::{Value as Json, json};
 
 use crate::consumer::rfc3339;
 use crate::detector::Fired;
+use crate::edge_gap::{EdgeGap, EdgeGapParams, RawEdgeGap};
 use crate::grouping::Episodes;
-use crate::message::{MetricContainer, Payload, ReplayMessage, Row};
+use crate::message::{MetricContainer, Payload, ReplayMessage, Row, TraceSpan};
 use crate::min_deviation::{
     Floor, MinDeviation, MinDeviationParams, NormalStateRequest, RawMinDeviation, SeriesSpreads,
 };
 use crate::rise::{RawRise, Rise, RiseParams};
+use crate::tier_share::{RawTierShare, TierShare, TierShareParams};
 
 pub(crate) const MS_PER_MINUTE: i64 = 60_000;
+
+/// The start of the UTC minute holding `ms`.
+pub(crate) fn minute_of(ms: i64) -> i64 {
+    ms.div_euclid(MS_PER_MINUTE) * MS_PER_MINUTE
+}
+
 /// The rule of the z decisions, in their evidence.
 const RULE: &str = "robust_z";
 /// The factors that make the MAD and the mean absolute deviation estimate the standard
@@ -113,6 +132,10 @@ pub struct RobustZParams {
     /// The minimum deviation, `[detector.min_deviation]`; None when the section has no such
     /// table.
     pub min_deviation: Option<MinDeviationParams>,
+    /// The edge gap rule, `[detector.edge_gap]`; None when the section has no such table.
+    pub edge_gap: Option<EdgeGapParams>,
+    /// The tier share rule, `[detector.tier_share]`; None when the section has no such table.
+    pub tier_share: Option<TierShareParams>,
 }
 
 /// What the decisions of the method are grouped by into episodes.
@@ -162,6 +185,10 @@ struct RawParams {
     rise: Option<RawRise>,
     #[serde(default, deserialize_with = "present")]
     min_deviation: Option<RawMinDeviation>,
+    #[serde(default, deserialize_with = "present")]
+    edge_gap: Option<RawEdgeGap>,
+    #[serde(default, deserialize_with = "present")]
+    tier_share: Option<RawTierShare>,
 }
 
 /// An optional key that is written: its value, even `null`, which is then refused like any
@@ -177,8 +204,6 @@ where
 /// A value the parameters cannot hold, named with the form expected.
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum ParamsError {
-    #[error("z_min = {0}: expected a number above 0")]
-    ZMin(String),
     #[error("{key} = {found}: expected a whole number, at least {min}")]
     Count {
         key: &'static str,
@@ -210,10 +235,10 @@ pub enum ParamsError {
     },
     #[error("episode_key = {0}: expected {accepted}", accepted = EpisodeKey::accepted())]
     EpisodeKey(String),
-    #[error("rise.rise_min = {0}: expected a number above 0")]
-    RiseMin(String),
-    #[error("rise.{key} = {found}: expected a string, not empty")]
-    RiseName { key: &'static str, found: String },
+    #[error("{key} = {found}: expected a number above 0")]
+    Positive { key: &'static str, found: String },
+    #[error("{key} = {found}: expected a string, not empty")]
+    Name { key: &'static str, found: String },
     #[error(
         "rise.suffix = {suffix} and entry {entry} of family {family}: one ends with the other, \
          so a KPI name would be read by both rules; expected neither to end with the other"
@@ -246,6 +271,46 @@ pub enum ParamsError {
     MinDeviationSpreads(String),
     #[error("min_deviation.normal_state = {0}: expected a normal state version id, not empty")]
     MinDeviationNormalState(String),
+    #[error(
+        "{key} = {name} is {owner}: expected another name, so that a detection's family says \
+         which rule decided it"
+    )]
+    FamilyTaken {
+        key: &'static str,
+        name: String,
+        owner: &'static str,
+    },
+    #[error(
+        "tier_share.min_points = {points}: expected at most window_minutes ({window}), since a \
+         reference holds one share a minute"
+    )]
+    TierPointsAboveWindow { points: u32, window: u32 },
+    #[error("tier_share.tiers = {0}: expected a table of tier names to lists of components")]
+    TiersForm(String),
+    #[error("tier_share.tiers is empty: expected at least one tier")]
+    NoTier,
+    #[error("tier_share.tiers has a tier named \"\": expected a name")]
+    UnnamedTier,
+    #[error("tier_share.tiers.{tier} = {found}: expected a list of component names, none empty")]
+    TierForm { tier: String, found: String },
+    #[error("tier_share.tiers.{0} is empty: expected at least two components")]
+    EmptyTier(String),
+    #[error(
+        "tier_share.tiers.{tier} holds one component, {component}: its share of the tier would \
+         always be 1; expected at least two"
+    )]
+    OneMemberTier { tier: String, component: String },
+    #[error("component {component} is listed twice in tier {tier}: expected it once")]
+    ComponentTwice { component: String, tier: String },
+    #[error(
+        "component {component} is in tiers {first} and {second}: expected each component in one \
+         tier"
+    )]
+    ComponentInTwoTiers {
+        component: String,
+        first: String,
+        second: String,
+    },
 }
 
 impl TryFrom<RawParams> for RobustZParams {
@@ -253,7 +318,7 @@ impl TryFrom<RawParams> for RobustZParams {
 
     fn try_from(raw: RawParams) -> Result<Self, ParamsError> {
         let params = Self {
-            z_min: z_min(&raw.z_min)?,
+            z_min: positive(&raw.z_min, "z_min")?,
             agreeing_series: count(&raw.agreeing_series, "agreeing_series", 1)?,
             agreement_minutes: count(&raw.agreement_minutes, "agreement_minutes", 1)?,
             window_minutes: count(&raw.window_minutes, "window_minutes", 1)?,
@@ -267,21 +332,60 @@ impl TryFrom<RawParams> for RobustZParams {
                 .min_deviation
                 .map(MinDeviationParams::try_from)
                 .transpose()?,
+            edge_gap: raw.edge_gap.map(EdgeGapParams::try_from).transpose()?,
+            tier_share: raw.tier_share.map(TierShareParams::try_from).transpose()?,
         };
-        if params.min_history_minutes > params.window_minutes {
+        params.check()?;
+        Ok(params)
+    }
+}
+
+impl RobustZParams {
+    /// What no single value says: the history against the window, the families, and each
+    /// optional rule against the others.
+    fn check(&self) -> Result<(), ParamsError> {
+        if self.min_history_minutes > self.window_minutes {
             return Err(ParamsError::HistoryLongerThanWindow {
-                history: params.min_history_minutes,
-                window: params.window_minutes,
+                history: self.min_history_minutes,
+                window: self.window_minutes,
             });
         }
-        check_families(&params.families)?;
-        if let Some(rise) = &params.rise {
-            rise.check_against(&params.families)?;
+        check_families(&self.families)?;
+        if let Some(rise) = &self.rise {
+            rise.check_against(&self.families)?;
         }
-        if let Some(rule) = &params.min_deviation {
-            rule.check_against(&params.families, params.rise.as_ref())?;
+        if let Some(rule) = &self.min_deviation {
+            rule.check_against(&self.families, self.rise.as_ref())?;
         }
-        Ok(params)
+        let network = [
+            self.edge_gap
+                .as_ref()
+                .map(|rule| ("edge_gap.family", &rule.family)),
+            self.tier_share
+                .as_ref()
+                .map(|rule| ("tier_share.family", &rule.family)),
+        ];
+        network
+            .into_iter()
+            .flatten()
+            .try_for_each(|(key, family)| self.check_network_family(key, family))
+    }
+
+    /// The family of a network rule is neither a family of `families` nor the rise rule's;
+    /// the two network rules may share one.
+    fn check_network_family(&self, key: &'static str, family: &str) -> Result<(), ParamsError> {
+        let owner = if self.families.contains_key(family) {
+            "the name of a family of families"
+        } else if self.rise.as_ref().is_some_and(|rise| rise.family == family) {
+            "the family of the rise rule"
+        } else {
+            return Ok(());
+        };
+        Err(ParamsError::FamilyTaken {
+            key,
+            name: family.to_owned(),
+            owner,
+        })
     }
 }
 
@@ -296,12 +400,28 @@ fn episode_key(value: Option<&Json>) -> Result<EpisodeKey, ParamsError> {
         .ok_or_else(|| ParamsError::EpisodeKey(value.to_string()))
 }
 
-/// JSON holds no NaN nor infinity (serde_json refuses `1e400`): a number is finite.
-fn z_min(value: &Json) -> Result<f64, ParamsError> {
+/// A number above 0 at `key`. JSON holds no NaN nor infinity (serde_json refuses `1e400`): a
+/// number read is finite.
+pub(crate) fn positive(value: &Json, key: &'static str) -> Result<f64, ParamsError> {
     value
         .as_f64()
-        .filter(|z| *z > 0.0)
-        .ok_or_else(|| ParamsError::ZMin(value.to_string()))
+        .filter(|number| *number > 0.0)
+        .ok_or_else(|| ParamsError::Positive {
+            key,
+            found: value.to_string(),
+        })
+}
+
+/// A string at `key`, not empty.
+pub(crate) fn name(value: &Json, key: &'static str) -> Result<String, ParamsError> {
+    value
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| ParamsError::Name {
+            key,
+            found: value.to_string(),
+        })
 }
 
 pub(crate) fn count(value: &Json, key: &'static str, min: u32) -> Result<u32, ParamsError> {
@@ -372,7 +492,7 @@ fn median(values: &mut [f64]) -> Option<f64> {
 
 /// The centre and the scale of a reference, as `visibility.py`'s `_reference_stats`; None
 /// when the reference is empty or constant.
-fn centre_and_scale(reference: impl Iterator<Item = f64>) -> Option<(f64, f64)> {
+pub(crate) fn centre_and_scale(reference: impl Iterator<Item = f64>) -> Option<(f64, f64)> {
     let mut values: Vec<f64> = reference.collect();
     let centre = median(&mut values)?;
     let mut spread: Vec<f64> = values.iter().map(|value| (value - centre).abs()).collect();
@@ -396,10 +516,10 @@ struct PointTest {
 
 /// A point scored against its reference.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Robust {
-    median: f64,
-    scale: f64,
-    z: f64,
+pub(crate) struct Robust {
+    pub(crate) median: f64,
+    pub(crate) scale: f64,
+    pub(crate) z: f64,
 }
 
 /// The latest deviating point of a series.
@@ -523,6 +643,15 @@ fn floor_test(
     }
 }
 
+/// A decision of one rule of the method: `component` is faulty in `family`, for the reasons
+/// of `evidence`. It becomes a detection when it opens an episode of its key.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Decision {
+    pub(crate) component: String,
+    pub(crate) family: String,
+    pub(crate) evidence: Json,
+}
+
 /// A point of a series, from one row, and the replay clock after it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Point {
@@ -545,6 +674,9 @@ pub struct RobustZ {
     rise: Option<Rise>,
     /// Boxed: its state would make the method much larger than the other algorithms.
     min_deviation: Option<Box<MinDeviation>>,
+    /// Boxed for the same reason.
+    edge_gap: Option<Box<EdgeGap>>,
+    tier_share: Option<Box<TierShare>>,
     episode_key: EpisodeKey,
     /// The episodes of each key that has decided: (component, None) under `component`,
     /// (component, family name) under `component_family`.
@@ -573,6 +705,14 @@ impl RobustZ {
             families,
             components: BTreeMap::new(),
             rise: params.rise.as_ref().map(Rise::new),
+            edge_gap: params
+                .edge_gap
+                .as_ref()
+                .map(|rule| Box::new(EdgeGap::new(rule))),
+            tier_share: params
+                .tier_share
+                .as_ref()
+                .map(|rule| Box::new(TierShare::new(rule))),
             episode_key: params.episode_key,
             episodes: BTreeMap::new(),
         }
@@ -591,10 +731,77 @@ impl RobustZ {
         }
     }
 
-    /// A detection at `clock_ms`, the replay clock after `message`, when its point decides its
-    /// component faulty (a deviation completing an agreement, or a rise) and that decision
-    /// opens a new episode of its key.
-    pub fn observe(&mut self, clock_ms: i64, message: &ReplayMessage) -> Option<Fired> {
+    /// The detections at `clock_ms`, the replay clock after `message`: each decision of the
+    /// method that opens a new episode of its key, in the order decided. The minutes the clock
+    /// closes are judged first, edge gap then tier share, before `message` is read: it belongs
+    /// to a later minute. Then its point, for a container metric row, may decide its component
+    /// faulty (a deviation completing an agreement, or a rise).
+    pub fn observe(&mut self, clock_ms: i64, message: &ReplayMessage) -> Vec<Fired> {
+        let mut decisions = self.network_decisions(clock_ms, message);
+        decisions.extend(self.metric_decision(clock_ms, message));
+        decisions
+            .into_iter()
+            .filter_map(|decision| self.fired(decision, clock_ms))
+            .collect()
+    }
+
+    /// The spans dropped without a pair by the edge gap rule in this run; None without it.
+    pub fn unpaired_spans(&self) -> Option<u64> {
+        self.edge_gap.as_ref().map(|rule| rule.unpaired_spans())
+    }
+
+    /// The decisions of the network rules on the minutes `clock_ms` closes; then `message`,
+    /// when it is a span, is read into the minute open at `clock_ms`.
+    fn network_decisions(&mut self, clock_ms: i64, message: &ReplayMessage) -> Vec<Decision> {
+        let span = match &message.payload {
+            Payload::Row(Row::TraceSpan(span)) => Some(span),
+            _ => None,
+        };
+        let mut decisions: Vec<Decision> = self
+            .edge_gap
+            .as_deref_mut()
+            .and_then(|rule| rule.advance(clock_ms))
+            .into_iter()
+            .collect();
+        if let Some(rule) = self.tier_share.as_deref_mut() {
+            decisions.extend(rule.advance(clock_ms));
+        }
+        if let Some(span) = span {
+            self.read_span(span, clock_ms);
+        }
+        decisions
+    }
+
+    /// `span`, read by the network rules into the minute open at `clock_ms`.
+    fn read_span(&mut self, span: &TraceSpan, clock_ms: i64) {
+        if let Some(rule) = self.edge_gap.as_deref_mut() {
+            rule.read(span, clock_ms);
+        }
+        if let Some(rule) = self.tier_share.as_deref_mut() {
+            rule.read(span, clock_ms);
+        }
+    }
+
+    /// The detection of `decision` at `clock_ms`, when it opens an episode of its key.
+    fn fired(&mut self, decision: Decision, clock_ms: i64) -> Option<Fired> {
+        let Decision {
+            component,
+            family,
+            mut evidence,
+        } = decision;
+        if let Some(fields) = evidence.as_object_mut() {
+            fields.insert("episode_key".into(), json!(self.episode_key.name()));
+        }
+        self.opens(&component, &family, clock_ms).then_some(Fired {
+            detected_at_ms: clock_ms,
+            component: Some(component),
+            evidence,
+        })
+    }
+
+    /// The decision of the point of `message`, a container metric row, when it decides its
+    /// component faulty.
+    fn metric_decision(&mut self, clock_ms: i64, message: &ReplayMessage) -> Option<Decision> {
         let Payload::Row(Row::MetricContainer(row)) = &message.payload else {
             return None;
         };
@@ -610,16 +817,13 @@ impl RobustZ {
             .rise
             .as_mut()
             .filter(|rise| rise.watches(&row.kpi_name));
-        let (family, mut evidence) = match watching {
+        let (family, evidence) = match watching {
             Some(rise) => (rise.family().to_owned(), rise.decides(row, point)?),
             None => self.agreement(row, point)?,
         };
-        if let Some(fields) = evidence.as_object_mut() {
-            fields.insert("episode_key".into(), json!(self.episode_key.name()));
-        }
-        self.opens(&row.cmdb_id, &family, clock_ms).then(|| Fired {
-            detected_at_ms: clock_ms,
-            component: Some(row.cmdb_id.clone()),
+        Some(Decision {
+            component: row.cmdb_id.clone(),
+            family,
             evidence,
         })
     }
@@ -780,6 +984,8 @@ pub(crate) mod tests {
             families: families(),
             rise: None,
             min_deviation: None,
+            edge_gap: None,
+            tier_share: None,
         }
     }
 
@@ -833,7 +1039,7 @@ pub(crate) mod tests {
     pub(crate) fn feed(method: &mut RobustZ, messages: &[ReplayMessage]) -> Vec<Fired> {
         messages
             .iter()
-            .filter_map(|message| method.observe(message.available_time_ms, message))
+            .flat_map(|message| method.observe(message.available_time_ms, message))
             .collect()
     }
 
@@ -1202,7 +1408,7 @@ pub(crate) mod tests {
         let mut message = metric(TOMCAT, USER_TIME, T, 40.0);
         message.payload = Payload::Row(Row::TraceSpan(span));
         let mut method = RobustZ::new(&params());
-        assert_eq!(method.observe(T, &message), None);
+        assert_eq!(method.observe(T, &message), []);
         assert!(method.components.is_empty());
     }
 
@@ -1372,7 +1578,7 @@ pub(crate) mod tests {
         ];
         let mut fired: Vec<Fired> = rows
             .iter()
-            .filter_map(|row| method.observe(row.event_time_ms + 250, row))
+            .flat_map(|row| method.observe(row.event_time_ms + 250, row))
             .collect();
         assert_eq!(fired.len(), 1, "{fired:?}");
         fired.remove(0)

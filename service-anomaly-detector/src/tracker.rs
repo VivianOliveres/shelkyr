@@ -103,35 +103,40 @@ impl Run {
             self.latest_available_time_ms.max(message.available_time_ms);
     }
 
-    /// The detector's decision on the telemetry row `message`, at the current clock; nothing
-    /// once the run is in error, nor for a run read without writing. A detector still waiting
-    /// for its normal state puts the run in error: it would decide without it.
-    fn detect(&mut self, message: &ReplayMessage) -> Option<Detection> {
+    /// The detector's decisions on the telemetry row `message`, at the current clock, in their
+    /// order; none once the run is in error, nor for a run read without writing. A detector
+    /// still waiting for its normal state puts the run in error: it would decide without it.
+    fn detect(&mut self, message: &ReplayMessage) -> Vec<Detection> {
         if self.error.is_some() || self.read_only {
-            return None;
+            return Vec::new();
         }
         if let Some(needed) = self.detector.normal_state_needed() {
             self.error = Some(format!(
                 "normal state {} was not handed to the detector before the first row of the run",
                 needed.version
             ));
-            return None;
+            return Vec::new();
         }
         let fired = self
             .detector
-            .observe(self.latest_available_time_ms, message)?;
-        let sequence = self.next_sequence;
-        self.next_sequence += 1;
-        Some(Detection {
-            replay_run_id: self.replay_run_id.clone(),
-            experiment_id: self.experiment_id.clone(),
-            sequence,
-            stage: self.detector.stage(),
-            detected_at_ms: fired.detected_at_ms,
-            component: fired.component,
-            score: None,
-            evidence: fired.evidence,
-        })
+            .observe(self.latest_available_time_ms, message);
+        fired
+            .into_iter()
+            .map(|fired| {
+                let sequence = self.next_sequence;
+                self.next_sequence += 1;
+                Detection {
+                    replay_run_id: self.replay_run_id.clone(),
+                    experiment_id: self.experiment_id.clone(),
+                    sequence,
+                    stage: self.detector.stage(),
+                    detected_at_ms: fired.detected_at_ms,
+                    component: fired.component,
+                    score: None,
+                    evidence: fired.evidence,
+                }
+            })
+            .collect()
     }
 }
 
@@ -169,8 +174,8 @@ pub enum Outcome {
         signal: Signal,
         /// Rows of the current run so far, every signal.
         total: u64,
-        /// To write before the next message is processed.
-        detection: Option<Detection>,
+        /// To write, in this order, before the next message is processed.
+        detections: Vec<Detection>,
     },
     Ended {
         mismatches: Vec<Mismatch>,
@@ -197,7 +202,7 @@ impl Tracker {
                 Outcome::Counted {
                     signal: row.signal(),
                     total: run.counts.total(),
-                    detection: run.detect(message),
+                    detections: run.detect(message),
                 }
             }),
             Payload::End(end) => self.on_current_run(message, |run| Outcome::Ended {
@@ -496,7 +501,7 @@ mod tests {
             Outcome::Counted {
                 signal: Signal::MetricContainer,
                 total: 1,
-                detection: None,
+                detections: vec![],
             }
         );
         tracker.apply(0, &span("run-a", WINDOW_START + 2_000));
@@ -506,7 +511,7 @@ mod tests {
             Outcome::Counted {
                 signal: Signal::TraceSpan,
                 total: 3,
-                detection: None,
+                detections: vec![],
             }
         );
         let status = tracker.status("v");
@@ -738,9 +743,13 @@ mod tests {
         envelope(run, WINDOW_START, Payload::Start(start))
     }
 
+    /// The one detection of `outcome`, None when it has none.
     fn detection_of(outcome: Outcome) -> Option<Detection> {
         match outcome {
-            Outcome::Counted { detection, .. } => detection,
+            Outcome::Counted { mut detections, .. } => {
+                assert!(detections.len() <= 1, "{detections:?}");
+                detections.pop()
+            }
             other => panic!("expected Counted, got {other:?}"),
         }
     }
@@ -799,6 +808,73 @@ mod tests {
         let ended = tracker.apply(1, &end("run-a", 0, 0));
         assert_eq!(ended, Outcome::Ended { mismatches: vec![] });
         assert_eq!(tracker.status("v").detections, 0);
+    }
+
+    /// A run of the edge gap rule that has read a minute of slow calls into Tomcat01 on two
+    /// edges, the minute from the window's start, detecting nothing yet.
+    fn slow_minute_read() -> Tracker {
+        use crate::edge_gap::tests::{EDGE_GAP_EXPERIMENT, IG01, IG02, calls, in_order};
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", EDGE_GAP_EXPERIMENT));
+        let mut spans = calls((IG01, "Tomcat01"), WINDOW_START, (0, 10), 600);
+        spans.extend(calls((IG02, "Tomcat01"), WINDOW_START, (100, 10), 600));
+        for (offset, message) in (1..).zip(in_order(spans)) {
+            assert_eq!(detection_of(tracker.apply(offset, &message)), None);
+        }
+        tracker
+    }
+
+    #[test]
+    fn the_end_marker_never_judges_the_minute_still_open() {
+        let minute_end = WINDOW_START + 60_000;
+        let mut tracker = slow_minute_read();
+        let counts = SignalCounts {
+            trace_span: 40,
+            ..SignalCounts::default()
+        };
+        let marker = envelope("run-a", minute_end, Payload::End(ReplayEnd { counts }));
+        let ended = tracker.apply(100, &marker);
+        assert_eq!(ended, Outcome::Ended { mismatches: vec![] });
+        assert!(tracker.status("v").done);
+        // A row at the same instant would have closed the minute and named Tomcat01.
+        let mut tracker = slow_minute_read();
+        let row = detection_of(tracker.apply(100, &metric("run-a", minute_end))).unwrap();
+        assert_eq!(
+            (row.detected_at_ms, row.component.as_deref(), row.sequence),
+            (minute_end, Some("Tomcat01"), 0)
+        );
+    }
+
+    #[test]
+    fn several_detections_of_one_row_take_consecutive_sequences_in_their_order() {
+        use crate::edge_gap::tests::{IG01, IG02};
+        use crate::tier_share::tests::served;
+        let config = r#"{"detector":{"agreeing_series":2,"agreement_minutes":3,"algorithm":"robust_z","episode_key":"component_family","families":{"cpu":["_JVM_CPULoad"]},"min_history_minutes":30,"min_points":10,"quiet_minutes":15,"tier_share":{"family":"network","min_points":2,"min_tier_spans":2,"tiers":{"ig":["IG01","IG02"],"tomcat":["Tomcat01","Tomcat02"]},"window_minutes":2,"z_min":1.0},"window_minutes":60,"z_min":10.0},"name":"x"}"#;
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", config));
+        // Server spans per minute: shares of 1/2 then of 2/3 and 1/3, then IG02 and Tomcat01
+        // serve nothing.
+        let minutes: [[(&str, u32); 4]; 3] = [
+            [(IG01, 1), (IG02, 1), ("Tomcat01", 1), ("Tomcat02", 1)],
+            [(IG01, 1), (IG02, 2), ("Tomcat01", 2), ("Tomcat02", 1)],
+            [(IG01, 3), (IG02, 0), ("Tomcat01", 0), ("Tomcat02", 3)],
+        ];
+        let spans = (0..3).zip(minutes).flat_map(|(minute, counts)| {
+            let start = WINDOW_START + i64::from(minute) * 60_000;
+            served(start, usize::try_from(minute).unwrap() * 100, &counts)
+        });
+        for (offset, message) in (1..).zip(spans) {
+            assert_eq!(detection_of(tracker.apply(offset, &message)), None);
+        }
+        let closing = tracker.apply(100, &metric("run-a", WINDOW_START + 180_000));
+        let Outcome::Counted { detections, .. } = closing else {
+            panic!("expected Counted, got {closing:?}");
+        };
+        let written: Vec<(i64, Option<&str>)> = detections
+            .iter()
+            .map(|detection| (detection.sequence, detection.component.as_deref()))
+            .collect();
+        assert_eq!(written, [(0, Some(IG02)), (1, Some("Tomcat01"))]);
     }
 
     #[test]

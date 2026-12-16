@@ -1,0 +1,64 @@
+# Step 5 of docs/anomaly-detector.md (.claude/decisions/architecture.md, 2026-12-16, "Step 5 detects
+# network faults from the traces"): robust-z-z20-k3-w30-rise5-floor1, with both network rules, stricter.
+# - edge_gap: a call's gap is its client span's duration minus its server span's, on the edge
+#   caller > callee; an edge crosses in a minute when its 10 calls or more have a mean gap of
+#   1000 ms or more, and a component shared by 2 crossing edges or more, more than any other,
+#   is named. A span waits 10 minutes for its pair.
+# - tier_share: a component's share of the server spans of its tier in a minute (a tier of 20
+#   spans or more), against the valid minutes of the 30 before it (10 at least); a drop to a
+#   robust z of -20 or under names it. The tiers are those of the profile.
+# Both write detections of the family network, one episode per component and family, and judge
+# a minute (by available time) when the replay clock passes its end. The tuning days decide
+# between the five files of step 5; every value here was chosen looking at the 12 network
+# incidents of the train days (profile of 2026-12-15).
+# The parameters are explained in service-anomaly-detector/src/edge_gap.rs and
+# src/tier_share.rs.
+# A file that has replay runs is not edited: a changed value is a new file.
+
+[detector]
+algorithm = "robust_z"
+z_min = 20.0
+agreeing_series = 3
+agreement_minutes = 3
+window_minutes = 30
+min_history_minutes = 30
+min_points = 10
+quiet_minutes = 15
+episode_key = "component_family"
+
+[detector.families]
+cpu = ["CPU_CPU_CPUUserTime", "CPU_CPU_CPUCpuUtil", "CPU_CPU_CPULoad", "_JVM_CPULoad"]
+memory = ["MEMORY_MEMORY_UserMem", "MEMORY_MEMORY_NoCacheMemPerc", "MEMORY_MEMORY_CacheMem", "MEMORY_MEMORY_MEMUsedMemPerc"]
+disk_io = ["LOCALDISK-sdb_DSKReadWrite", "LOCALDISK-sdb_DSKPercentBusy", "LOCALDISK-sdb_DSKWTps", "LOCALDISK-sdb_DSKRead"]
+
+[detector.rise]
+family = "disk_space"
+suffix = "_FSCapacity"
+rise_min = 5.0
+within_minutes = 5
+
+[detector.min_deviation]
+families = ["memory"]
+spreads = 1.0
+normal_state = "series-spread-train-v2"
+
+[detector.edge_gap]
+family = "network"
+limit_ms = 1000.0
+min_calls = 10
+min_edges = 2
+pairing_minutes = 10
+
+[detector.tier_share]
+family = "network"
+z_min = 20.0
+window_minutes = 30
+min_points = 10
+min_tier_spans = 20
+
+[detector.tier_share.tiers]
+IG = ["IG01", "IG02"]
+MG = ["MG01", "MG02"]
+Tomcat = ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]
+dockerA = ["dockerA1", "dockerA2"]
+dockerB = ["dockerB1", "dockerB2"]
