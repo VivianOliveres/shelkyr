@@ -4,7 +4,7 @@ A projection change updates the spec in the same commit as the code that writes 
 """
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from enum import StrEnum
 
 import polars as pl
@@ -57,22 +57,60 @@ BANK_AVAILABLE_TIME = "available_time"
 BANK_EVENT_TIME_TYPE = pl.Datetime("ms", "UTC")
 
 
+BANK_LOG_SERVICE = "bronze_bank_log_service"
+# The `log_name` of the Apache access-log lines of `bronze_bank_log_service`.
+APACHE_ACCESS_LOG = "apache_access_log"
+# A line ends with its request's duration in microseconds, then in whole seconds: the second
+# number is the first divided by 10^6 on every line of the train days.
+_APACHE_DURATION = r" (\d+) \d+$"
+# Longer is a clock artefact, not a request: the train days stop at 60.3 s, a 60 s timeout.
+APACHE_DURATION_LIMIT = timedelta(minutes=10)
+_MICROSECONDS_PER_MS = 1000
+
+
+def _apache_duration_ms() -> pl.Expr:
+    """The duration an Apache access-log line states, in milliseconds rounded up.
+
+    Null on any other log line, and on an Apache line whose duration cannot be read, is
+    negative or is above `APACHE_DURATION_LIMIT`.
+    """
+    limit_us = APACHE_DURATION_LIMIT // timedelta(microseconds=1)
+    # Not strict: a number beyond 64 bits is unreadable, not a failure of the step.
+    micros = pl.col("value").str.extract(_APACHE_DURATION).cast(pl.Int64, strict=False)
+    readable = (pl.col("log_name") == APACHE_ACCESS_LOG) & (micros <= limit_us)
+    # Rounded up: the part below the millisecond never makes a line known early.
+    return pl.when(readable).then((micros + _MICROSECONDS_PER_MS - 1) // _MICROSECONDS_PER_MS)
+
+
 def bank_availability_delay(dataset: str) -> pl.Expr | None:
     """How long after its event time a row of `dataset` becomes available; None: no such time.
 
-    The one definition of the rules (`.claude/decisions/storage-layout.md`, 2026-11-27). A
-    span is known when it ends; a business KPI row describes a minute, assumed to start at
-    its timestamp: at worst it is seen a minute late, never early. The labels have none.
+    The one definition of the rules (`.claude/decisions/storage-layout.md`, 2026-11-27 and
+    2026-12-16). A span is known when it ends; a business KPI row describes a minute,
+    assumed to start at its timestamp: at worst it is seen a minute late, never early. An
+    Apache access-log line is stamped with its request's start and written at its end; a
+    line whose duration cannot be read keeps its event time (`bank_unread_delay`). Every
+    other log line and container metric is known at its event time. The labels have none.
     """
     # Added to an instant, a duration takes the instant's unit: no `time_unit` is needed.
     zero = pl.duration()
     delays = {
         "bronze_bank_metric_app": pl.duration(minutes=1),
         "bronze_bank_metric_container": zero,
-        "bronze_bank_log_service": zero,
+        BANK_LOG_SERVICE: pl.duration(milliseconds=_apache_duration_ms().fill_null(0)),
         "bronze_bank_trace_span": pl.duration(milliseconds=pl.col("duration")),
     }
     return delays.get(dataset)
+
+
+def bank_unread_delay(dataset: str) -> pl.Expr | None:
+    """True on a row whose delay is read from its line and cannot be: it keeps its event time.
+
+    None for a dataset whose delay is never read from a line.
+    """
+    if dataset != BANK_LOG_SERVICE:
+        return None
+    return (pl.col("log_name") == APACHE_ACCESS_LOG) & _apache_duration_ms().is_null()
 
 
 def bank_available_time(dataset: str, event: pl.Expr) -> pl.Expr:
@@ -136,7 +174,7 @@ _BANK_SPECS = (
         ("timestamp", "cmdb_id", "kpi_name"),
     ),
     _bank_spec(
-        "bronze_bank_log_service",
+        BANK_LOG_SERVICE,
         "Bank/log_service",
         {
             "log_id": pl.String,

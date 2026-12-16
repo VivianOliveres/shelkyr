@@ -107,7 +107,8 @@ reason: the last one of 03-04 is at 22:25 and the first one of 03-06 at 00:53.
   irregular**: most series step every 60 or 120 seconds, others every 3 to 60 minutes, and a
   few KPIs have a single point in a day. The 18 components are the 14 above plus the hosts
   `dockerA1-2` and `dockerB1-2`.
-- `log_service`: `log_name` is one of `gc` (Tomcat), `localhost_access_log` (Tomcat),
+- `log_service`: `log_name` is one of `gc`, `localhost_access_log`, `catalina` and
+  `localhost` (Tomcat; the last two on some days only, measured on 2026-12-16),
   `apache_access_log`, `slow` and `error` (MySQL). `value` is the raw line. Not every
   component logs: Redis, IG, MG and the docker hosts have no log.
 - `trace_span`: `cmdb_id` is the component that emitted the span; the root span's
@@ -135,7 +136,9 @@ No key repeats across directories, and no column of any file holds a null. Row t
 by `available_time`, so small span partitions exist on days without a directory (03-03,
 03-08, 03-11, 03-22: from 16 to 303 spans). The business KPI rows at 23:59 become available
 at midnight and sit in the next day. Measured on 2026-11-27: 943 spans and 99 business KPI
-rows sit in a later day than their event time; no row lands after 03-25.
+rows sit in a later day than their event time; no row lands after 03-25. Since 2026-12-16
+an Apache access-log line is available at the end of its request (below); no log line
+changed day for it, every log file ending by 23:55.
 
 ## Traps
 
@@ -150,6 +153,20 @@ rows sit in a later day than their event time; no row lands after 03-25.
   most children after their parent's end. The parent links are not clean: on 03-04, 8% of
   the children start before their parent. The longest span, in the directory of 03-09,
   has a duration of 46,705,593 (13 hours).
+- An Apache access-log line (`apache_access_log`) is stamped with the start of its request
+  and a Tomcat access-log line (`localhost_access_log`) with its end (2026-12-15, train
+  days, requests of 5 s or more matched to IG root spans: 1,132 Apache lines on the
+  request's start second and 44 on its end; 3,057 of 3,067 Tomcat lines on the end). An
+  Apache line ends with the request's duration in microseconds, then in whole seconds
+  (measured on 2026-12-16, train days: the second number is the first divided by 10^6 on
+  every line; the first divided by 1,000 has the quantiles of the IG root span durations in
+  milliseconds, 42.3 against 41.0 at the median and 5,330 against 5,252 at the 99th
+  percentile on 03-06 10:00 to 11:00). Durations stop at 60.3 s, a 60 s timeout; one line
+  of 03-05 states -351 s. Bronze makes the line available at its timestamp plus that
+  duration, rounded up to the millisecond; a line whose duration cannot be read, is
+  negative or exceeds 10 minutes keeps its timestamp and is counted by the step (that one
+  line over the ten days). Like every timestamp of the logs, the start is cut to the
+  second: the line can be known up to a second before it was written.
 - Whether a business KPI timestamp marks the start or the end of its minute cannot be read
   from the data: the traces are a small sample of the requests (about 5,500 root spans for
   640,000 counted requests on 03-04) and do not line up with the counts at any shift.

@@ -5,6 +5,7 @@ import polars as pl
 import pytest
 
 from storage.datasets import (
+    APACHE_DURATION_LIMIT,
     DATASETS,
     SCHEMAS,
     DatasetContractError,
@@ -13,6 +14,7 @@ from storage.datasets import (
     _bank_spec,
     bank_availability_delay,
     bank_available_time,
+    bank_unread_delay,
     build_frame,
     get_spec,
     registry_problems,
@@ -268,15 +270,134 @@ EVENT = datetime(2021, 3, 4, 2, 0, tzinfo=UTC)
     ],
 )
 def test_bank_available_time_adds_each_dataset_delay_to_the_event_time(dataset, delay):
+    # The columns every rule reads; the log row is a gc line, which keeps its event time.
     events = pl.DataFrame(
-        {"event_time": [EVENT], "duration": [4321]},
-        schema={"event_time": pl.Datetime("ms", "UTC"), "duration": pl.Int64},
+        {"event_time": [EVENT], "duration": [4321], "log_name": ["gc"], "value": ["12.5: [GC]"]},
+        schema={
+            "event_time": pl.Datetime("ms", "UTC"),
+            "duration": pl.Int64,
+            "log_name": pl.String,
+            "value": pl.String,
+        },
     )
 
     found = events.select(bank_available_time(dataset, pl.col("event_time")))
 
     assert found.schema == pl.Schema({"available_time": pl.Datetime("ms", "UTC")})
     assert found["available_time"].to_list() == [EVENT + delay]
+
+
+# Invented lines in the shapes of the dataset (masked client, then the request): an Apache
+# access-log line ends with the request's duration in microseconds, then in whole seconds.
+def apache_line(tail: str) -> str:
+    return f'IPAddress "POST /svc/api/op1.do HTTP/1.1" 200 64 "-" "Client2/1.2.3 (api_url {tail}'
+
+
+TOMCAT_LINE = "host7 POST /svc/api/op1.do HTTP/1.1 200 64 - Client2/1.2.3 (api_url 42 0.042"
+GC_LINE = "12.5: [GC (Allocation Failure) 2021-03-04T10:00:00.000+0800: 12.5: [ParNew: 9K->1K(9K)]"
+
+
+def available_after(log_name: str, line: str) -> timedelta:
+    """`available_time - event_time` of one `log_service` row."""
+    rows = pl.DataFrame(
+        {"log_name": [log_name], "value": [line], "event_time": [EVENT]},
+        schema={"log_name": pl.String, "value": pl.String, "event_time": pl.Datetime("ms", "UTC")},
+    )
+    found = rows.select(bank_available_time("bronze_bank_log_service", pl.col("event_time")))
+    assert found.schema == pl.Schema({"available_time": pl.Datetime("ms", "UTC")})
+    return found["available_time"][0] - EVENT
+
+
+@pytest.mark.parametrize(
+    ("tail", "delay"),
+    [
+        pytest.param("42317 0", timedelta(milliseconds=43), id="rounded up to the millisecond"),
+        pytest.param("5138000 5", timedelta(milliseconds=5138), id="a whole number of ms"),
+        pytest.param("5138001 5", timedelta(milliseconds=5139), id="one microsecond past a ms"),
+        pytest.param("0 0", timedelta(0), id="zero"),
+        pytest.param("60325463 60", timedelta(milliseconds=60326), id="the longest of the train"),
+    ],
+)
+def test_bank_available_time_of_an_apache_access_log_line_adds_its_duration(tail, delay):
+    assert available_after("apache_access_log", apache_line(tail)) == delay
+
+
+def test_bank_available_time_of_an_apache_line_without_the_client_form_reads_its_last_integers():
+    line = (
+        'IPAddress "GET /svc/a.do HTTP/1.1" 200 64 "-" "Browser/5.0 (X11; Linux) Gecko/1.0" 2500 0'
+    )
+
+    assert available_after("apache_access_log", line) == timedelta(milliseconds=3)
+
+
+@pytest.mark.parametrize(
+    ("log_name", "line"),
+    [
+        pytest.param("localhost_access_log", TOMCAT_LINE, id="Tomcat access log"),
+        pytest.param("localhost_access_log", f"{TOMCAT_LINE[:-6]} 42317 0", id="Tomcat, 2 ints"),
+        pytest.param("gc", GC_LINE, id="gc"),
+        pytest.param("slow", apache_line("42317 0"), id="a MySQL log ending as an Apache line"),
+    ],
+)
+def test_bank_available_time_of_any_other_log_line_is_its_event_time(log_name, line):
+    assert available_after(log_name, line) == timedelta(0)
+
+
+UNREADABLE = [
+    pytest.param("42317", id="one integer"),
+    pytest.param("-351082860 -351", id="negative"),
+    pytest.param("42317 0 ", id="trailing space"),
+    pytest.param("4.2 0", id="not an integer"),
+    pytest.param("600000001 600", id="above the limit"),
+    pytest.param("99999999999999999999 0", id="beyond a 64-bit integer"),
+]
+
+
+@pytest.mark.parametrize("tail", UNREADABLE)
+def test_bank_available_time_of_an_apache_line_without_a_readable_duration_is_its_event_time(
+    tail,
+):
+    assert available_after("apache_access_log", apache_line(tail)) == timedelta(0)
+
+
+def test_bank_available_time_of_an_apache_line_at_the_duration_limit_adds_the_limit():
+    limit_us = APACHE_DURATION_LIMIT // timedelta(microseconds=1)
+
+    delay = available_after("apache_access_log", apache_line(f"{limit_us} 600"))
+
+    assert delay == APACHE_DURATION_LIMIT == timedelta(minutes=10)
+
+
+def unread(log_names: list[str], lines: list[str]) -> list[bool]:
+    flag = bank_unread_delay("bronze_bank_log_service")
+    assert flag is not None
+    rows = pl.DataFrame({"log_name": log_names, "value": lines})
+    return rows.select(flag.alias("unread"))["unread"].to_list()
+
+
+@pytest.mark.parametrize("tail", UNREADABLE)
+def test_bank_unread_delay_flags_an_apache_line_without_a_readable_duration(tail):
+    assert unread(["apache_access_log"], [apache_line(tail)]) == [True]
+
+
+def test_bank_unread_delay_leaves_readable_apache_lines_and_other_logs_unflagged():
+    names = ["apache_access_log", "localhost_access_log", "gc", "slow"]
+    lines = [apache_line("42317 0"), TOMCAT_LINE, GC_LINE, apache_line("-1 -1")]
+
+    assert unread(names, lines) == [False] * 4
+
+
+@pytest.mark.parametrize(
+    "dataset",
+    [
+        "bronze_bank_metric_app",
+        "bronze_bank_metric_container",
+        "bronze_bank_trace_span",
+        "bronze_labels_bank_incident",
+    ],
+)
+def test_bank_unread_delay_of_a_dataset_whose_delay_is_never_read_from_a_line_is_none(dataset):
+    assert bank_unread_delay(dataset) is None
 
 
 def test_bank_availability_delay_of_the_labels_is_none():

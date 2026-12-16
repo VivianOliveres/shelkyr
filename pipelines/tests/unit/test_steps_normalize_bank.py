@@ -76,6 +76,18 @@ def log_row(ts: int, log_id: str = "log-1") -> dict:
     }
 
 
+def apache_row(ts: int, log_id: str, tail: str) -> dict:
+    """An Apache access-log line; `tail` is its duration in microseconds then in seconds."""
+    line = f'IPAddress "POST /svc/api/op1.do HTTP/1.1" 200 64 "-" "Client2/1.2.3 (api_url {tail}'
+    return {
+        "log_id": log_id,
+        "timestamp": ts,
+        "cmdb_id": "apache01",
+        "log_name": "apache_access_log",
+        "value": line,
+    }
+
+
 def span_row(ts: int, span_id: str = "span-1", **overrides) -> dict:
     base = {
         "timestamp": ts,
@@ -292,6 +304,94 @@ def test_run_with_span_crossing_midnight_writes_it_to_the_day_it_ends(root, s3):
     assert day5["available_time"][0] == at(D05, 0).astimezone(UTC) + timedelta(milliseconds=500)
 
 
+def test_run_writes_an_apache_line_available_at_its_event_time_plus_its_duration(root, s3):
+    write_directory(root, D04, **{LOG: [apache_row(epoch_s(EVENT), "a", "4321500 4")]})
+
+    run(s3, D04, D04, dry_run=False)
+
+    df = written(s3, LOG, D04)
+    assert df["event_time"].to_list() == [EVENT.astimezone(UTC)]
+    assert df["available_time"].to_list() == [EVENT.astimezone(UTC) + timedelta(seconds=4.322)]
+
+
+def test_run_with_apache_line_whose_request_passes_midnight_writes_it_to_the_next_day(root, s3):
+    start = at(D04, 23, 59, 30)
+    rows = [apache_row(epoch_s(start), "late", "45000000 45"), log_row(epoch_s(start), "gc")]
+    write_directory(root, D04, **{LOG: rows})
+    write_directory(root, D05)
+
+    run(s3, D04, D05, dry_run=False)
+
+    assert written(s3, LOG, D04)["log_id"].to_list() == ["gc"]
+    day5 = written(s3, LOG, D05)
+    assert day5["log_id"].to_list() == ["late", "log-2021-03-05"]
+    assert day5["event_time"][0] == start.astimezone(UTC)  # the event time is not moved
+    assert day5["available_time"][0] == at(D05, 0, 0, 15).astimezone(UTC)
+    assert day5.drop("event_time", "available_time").row(0, named=True) == rows[0]
+
+
+def test_run_writes_apache_lines_sorted_by_available_time_then_log_id(root, s3):
+    # z starts first and ends last; y ends when the gc line is written: the key breaks the tie.
+    rows = [
+        apache_row(epoch_s(at(D04, 10, 0, 0)), "z", "3000000 3"),
+        apache_row(epoch_s(at(D04, 10, 0, 1)), "b", "500000 0"),
+        apache_row(epoch_s(at(D04, 10, 0, 1)), "y", "1000000 1"),
+        log_row(epoch_s(at(D04, 10, 0, 2)), "x"),
+    ]
+    write_directory(root, D04, **{LOG: rows})
+
+    run(s3, D04, D04, dry_run=False)
+
+    assert written(s3, LOG, D04)["log_id"].to_list() == ["b", "x", "y", "z"]
+
+
+def test_run_with_apache_line_without_a_readable_duration_writes_it_at_its_event_time(root, s3):
+    write_directory(root, D04, **{LOG: [apache_row(epoch_s(EVENT), "a", "-351082860 -351")]})
+
+    run(s3, D04, D04, dry_run=False)
+
+    df = written(s3, LOG, D04)
+    assert df["available_time"].to_list() == df["event_time"].to_list() == [EVENT.astimezone(UTC)]
+
+
+def test_run_logs_the_rows_and_the_unreadable_durations_of_each_log_name_per_day(
+    root, s3, step_log
+):
+    d04 = [
+        apache_row(epoch_s(at(D04, 9)), "a", "42317 0"),
+        apache_row(epoch_s(at(D04, 10)), "b", "-351082860 -351"),
+        apache_row(epoch_s(at(D04, 11)), "c", "42317"),
+        apache_row(epoch_s(at(D04, 23, 59, 59)), "d", "2000000 2"),  # read, and written on 03-05
+        log_row(epoch_s(at(D04, 12)), "g"),
+    ]
+    write_directory(root, D04, **{LOG: d04})
+    write_directory(root, D05, **{LOG: [apache_row(epoch_s(at(D05, 8)), "e", "1 0")]})
+
+    run(s3, D04, D05, dry_run=False)
+
+    assert_logged(step_log, f"{LOG} {D04}", "apache_access_log", 3, 2)
+    assert_logged(step_log, f"{LOG} {D04}", "gc", 1, 0)
+    assert_logged(step_log, f"{LOG} {D05}", "apache_access_log", 2, 0)
+    assert not [r.args for r in step_log if r.args[:2] == (f"{LOG} {D05}", "gc")]
+
+
+def test_run_with_dry_run_logs_the_unreadable_durations_it_would_write(root, s3, step_log):
+    write_directory(root, D04, **{LOG: [apache_row(epoch_s(at(D04, 9)), "a", "x 0")]})
+
+    run(s3, D04, D04, dry_run=True)
+
+    assert_logged(step_log, f"{LOG} {D04}", "apache_access_log", 1, 1)
+
+
+def test_run_on_a_dataset_without_a_duration_to_read_logs_no_unreadable_count(root, s3, step_log):
+    write_directory(root, D04)
+
+    run(s3, D04, D04, dry_run=False)
+
+    unread_counts = [r.args for r in step_log if "unreadable" in r.msg]
+    assert unread_counts == [(f"{LOG} {D04}", "gc", 1, 0)]
+
+
 def test_run_with_business_kpi_row_at_2359_writes_it_to_the_next_day_at_midnight(root, s3):
     late = at(D04, 23, 59)  # in directory 2021_03_05, as metric_app has in production
     write_directory(root, D04)
@@ -329,6 +429,11 @@ def conservation_rows() -> dict[date, dict[str, list[dict]]]:
                 span_row(epoch_ms(at(D05, 0, 0, 10)), "both"),  # also in the next directory
             ],
             APP: [app_row(epoch_s(at(D03, 23, 59))), app_row(epoch_s(at(D04, 23, 58)))],
+            LOG: [
+                apache_row(epoch_s(at(D04, 23, 59, 30)), "crosses", "45000000 45"),
+                apache_row(epoch_s(at(D04, 23, 59, 59)), "unread", "-1 -1"),  # stays on 03-04
+                log_row(epoch_s(at(D04, 23, 59, 59)), "gc"),
+            ],
         },
         D05: {
             TRACE: [
@@ -340,6 +445,7 @@ def conservation_rows() -> dict[date, dict[str, list[dict]]]:
         D06: {
             TRACE: [span_row(epoch_ms(at(D06, 23, 59)), "last", duration=120_000)],
             APP: [app_row(epoch_s(at(D06, 23, 59)))],  # lands on 03-07, a day without directory
+            LOG: [apache_row(epoch_s(at(D06, 23, 59, 50)), "last", "60325463 60")],
         },
     }
 
@@ -382,6 +488,10 @@ def test_run_over_every_day_writes_each_row_to_the_day_of_its_available_time(roo
     assert written(s3, APP, D05)["timestamp"].to_list() == [epoch_s(at(D04, 23, 59))]
     assert written(s3, APP, D06)["timestamp"].to_list() == [epoch_s(at(D05, 23, 59))]
     assert written(s3, APP, date(2021, 3, 7))["timestamp"].to_list() == [epoch_s(at(D06, 23, 59))]
+    assert written(s3, LOG, D04)["log_id"].to_list() == ["gc", "unread"]
+    assert written(s3, LOG, D05)["log_id"].to_list() == ["crosses", "log-2021-03-05"]
+    assert partition_files(s3, LOG, D06) == []  # its one line ends on 03-07
+    assert written(s3, LOG, date(2021, 3, 7))["log_id"].to_list() == ["last"]
 
 
 # --- which directories a day reads ----------------------------------------------------------
@@ -877,6 +987,38 @@ def test_main_with_dates_normalises_only_those_days(root, s3, monkeypatch, dry_r
     assert configs == [get_config()]
     assert (root / output_key(APP, D04)).exists() is not dry_run
     assert not (root / output_key(APP, D05)).exists()
+
+
+def test_run_with_datasets_normalises_only_those_and_totals_only_them(root, s3):
+    write_directory(root, D04)
+
+    totals = run(s3, D04, D04, dry_run=False, datasets=(LOG,))
+
+    assert list(totals) == [LOG]
+    assert totals[LOG].rows_written == 1
+    assert written(s3, LOG, D04)["log_id"].to_list() == ["log-2021-03-04"]
+    assert not (root / "bronze" / "Bank" / "trace_span").exists()
+    assert not (root / "bronze" / "labels").exists()
+
+
+def test_main_with_dataset_normalises_only_that_dataset(root, s3, monkeypatch):
+    monkeypatch.setattr(normalize_bank.S3Client, "from_config", lambda config: s3)
+    write_directory(root, D04)
+    argv = ["--start-date", "2021-03-04", "--end-date", "2021-03-04", "--dataset", LOG]
+
+    assert normalize_bank.main(argv) == 0
+
+    assert (root / output_key(LOG, D04)).exists()
+    assert not any(partition_files(s3, d, D04) for d in (*TELEMETRY_FILES, LABELS) if d != LOG)
+
+
+def test_main_with_an_unknown_dataset_refuses_naming_the_choices(capsys):
+    argv = ["--start-date", "2021-03-04", "--end-date", "2021-03-04", "--dataset", "bronze_nope"]
+
+    with pytest.raises(SystemExit):
+        normalize_bank.main(argv)
+
+    assert LOG in capsys.readouterr().err
 
 
 def test_main_help_describes_the_step_with_its_docstring(capsys):

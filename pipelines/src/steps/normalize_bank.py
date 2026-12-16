@@ -7,7 +7,9 @@ under `bronze/labels/Bank/incident/` (`query.csv` is not ingested).
   unit (seconds or milliseconds) is detected per file from the magnitude of its values.
   Telemetry also gets `available_time`, the instant the row could first be known (rules:
   `storage.datasets.bank_availability_delay`); a row without one, or known before its
-  event time (a null or negative `duration`), fails the step.
+  event time (a null or negative `duration`), fails the step. An Apache access-log line
+  whose duration cannot be read keeps its event time: the step logs their count per day and
+  per log name.
 - A partition holds the rows whose AVAILABLE TIME falls in its day (partition timezone; the
   event time for the labels), sorted by it then by the natural key, whatever source
   directory they come from: day D reads the directories D-1, D and D+1 that exist. A file
@@ -18,10 +20,12 @@ under `bronze/labels/Bank/incident/` (`query.csv` is not ingested).
   deleted and it gets its `_SUCCESS` marker and no file. A failed read raises before the
   partition is touched.
 
-Run: `just step normalize_bank --start-date 2021-03-03 --end-date 2021-03-26`
+Run: `just step normalize_bank --start-date 2021-03-03 --end-date 2021-03-26`; one dataset
+only: `... --dataset bronze_bank_log_service`.
 """
 
 import argparse
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
@@ -38,6 +42,7 @@ from storage.datasets import (
     DatasetContractError,
     bank_availability_delay,
     bank_available_time,
+    bank_unread_delay,
     get_spec,
 )
 from storage.frames import check_control_total
@@ -68,6 +73,10 @@ TELEMETRY_FILES: dict[str, str] = {
     "bronze_bank_trace_span": "trace/trace_span.csv",
 }
 LABELS = "bronze_labels_bank_incident"
+# Every dataset the step writes, in the order a run writes them for each day.
+STEP_DATASETS: tuple[str, ...] = (*TELEMETRY_FILES, LABELS)
+# The column of `bronze_bank_log_service` naming the log file a line comes from.
+LOG_NAME = "log_name"
 OUTPUT_FILENAME = backfill_filename("bank")
 # Every instant of the dataset falls in March 2021. Bounds a month wide still keep the
 # seconds and the milliseconds ranges a thousand times apart, so a magnitude is one unit.
@@ -285,7 +294,8 @@ def _available_range(
 
 
 def _delay_source(delay: pl.Expr) -> str:
-    """The source column of a delay that can be null or negative: no rule reads more than one."""
+    """The source column of a delay that can be null or negative: only the span rule can be,
+    and it reads one column (the log rule reads two, and falls back to zero)."""
     (column,) = delay.meta.root_names()
     return column
 
@@ -441,6 +451,23 @@ def _verify_written(s3: S3Client, dataset: str, day: date, *, expected_rows: int
     )
 
 
+def _log_unread_delays(df: pl.DataFrame, dataset: str, label: str) -> None:
+    """Per log name, the rows of the partition and those whose delay could not be read."""
+    unread = bank_unread_delay(dataset)
+    if unread is None:
+        return
+    counts = (pl.len().alias("rows"), unread.sum().alias("unread"))
+    per_name = df.group_by(LOG_NAME).agg(*counts).sort(LOG_NAME)
+    for log_name, rows, n_unread in per_name.iter_rows():
+        logger.info(
+            "%s %s: %d rows, %d with an unreadable duration, kept at their event time",
+            label,
+            log_name,
+            rows,
+            n_unread,
+        )
+
+
 def normalize_day(raw: RawBank, dataset: str, day: date, *, dry_run: bool) -> DayCounts:
     """Build one partition from the raw copy, then replace it. Returns its counts."""
     label = f"{dataset} {day}"
@@ -448,6 +475,7 @@ def normalize_day(raw: RawBank, dataset: str, day: date, *, dry_run: bool) -> Da
         read_labels_day(raw, day) if dataset == LABELS else read_telemetry_day(raw, dataset, day)
     )
     df, n_duplicates = drop_exact_duplicates(in_day, dataset, label)
+    _log_unread_delays(df, dataset, label)
     counts = DayCounts(rows_in_day=len(in_day), duplicates=n_duplicates, rows_written=len(df))
     if dry_run:
         n_prior = len(raw.s3.glob(get_spec(dataset).glob(day, BACKFILL_GLOB)))
@@ -468,10 +496,17 @@ def normalize_day(raw: RawBank, dataset: str, day: date, *, dry_run: bool) -> Da
     return counts
 
 
-def run(s3: S3Client, start: date, end: date, *, dry_run: bool) -> dict[str, DayCounts]:
-    """Normalise every day of the range, dataset by dataset. Returns the totals per dataset."""
+def run(  # noqa: PLR0913 - the options are keyword-only
+    s3: S3Client,
+    start: date,
+    end: date,
+    *,
+    dry_run: bool,
+    datasets: Sequence[str] = STEP_DATASETS,
+) -> dict[str, DayCounts]:
+    """Normalise every day of the range for each of `datasets`. Returns the totals per dataset."""
     raw = RawBank(s3)
-    totals = {dataset: DayCounts(0, 0, 0) for dataset in (*TELEMETRY_FILES, LABELS)}
+    totals = {dataset: DayCounts(0, 0, 0) for dataset in datasets}
     for day in iter_days(start, end):
         for dataset, total in totals.items():
             counts = normalize_day(raw, dataset, day, dry_run=dry_run)
@@ -502,9 +537,17 @@ def _date_range(args: argparse.Namespace) -> tuple[date, date]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_step_parser(__doc__ or STEP).parse_args(argv)
+    parser = build_step_parser(__doc__ or STEP)
+    parser.add_argument(
+        "--dataset",
+        action="append",
+        choices=STEP_DATASETS,
+        help="Normalise only this dataset (repeatable); default: every one",
+    )
+    args = parser.parse_args(argv)
     start, end = _date_range(args)
-    run(S3Client.from_config(get_config()), start, end, dry_run=args.dry_run)
+    datasets = tuple(args.dataset or STEP_DATASETS)
+    run(S3Client.from_config(get_config()), start, end, dry_run=args.dry_run, datasets=datasets)
     return 0
 
 
