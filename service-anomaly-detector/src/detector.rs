@@ -72,6 +72,11 @@
 //! min_reference = 100.0
 //! window_minutes = 30
 //! min_points = 10
+//!
+//! [detector.log_count_drop.gate]
+//! log_name = "localhost_access_log"
+//! components = ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]
+//! ratio = 0.5
 //! ```
 //!
 //! An unknown algorithm, a missing or invalid parameter and an unknown key are errors of the
@@ -79,8 +84,9 @@
 //! exception is `robust_z`'s `episode_key`, which means `component` when left out, so that the
 //! files replayed before it existed keep their behaviour (`robust_z.rs`); `[detector.rise]`,
 //! `[detector.min_deviation]`, `[detector.edge_gap]`, `[detector.tier_share]` and
-//! `[detector.log_count_drop]` are optional tables, not defaults. `rise` may also be an array
-//! of such tables, `[[detector.rise]]`, one rule each (`rise.rs`).
+//! `[detector.log_count_drop]` are optional tables, not defaults, and so is the latter's
+//! `[detector.log_count_drop.gate]`. `rise` may also be an array of such tables,
+//! `[[detector.rise]]`, one rule each (`rise.rs`).
 //!
 //! Pure logic: the replay clock is passed in, nothing here reads the wall clock or does I/O.
 //! The normal state a detector needs is read by the consumer and handed to it

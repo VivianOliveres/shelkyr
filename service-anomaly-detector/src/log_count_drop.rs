@@ -25,6 +25,19 @@
 //!   under `min_reference`: one episode, its decisions a minute apart. The end marker judges
 //!   nothing (the replay contract): the minute still open at the end of a run is
 //!   never judged.
+//! - With a `gate` table (`.claude/decisions/architecture.md`, 2026-12-16, "The log count drop
+//!   is gated on the Tomcat logs having stopped while the traces go on"), a minute is judged
+//!   only when the log collection does not look stopped. The gate counts in the open minute,
+//!   over its `components` together, the lines of its `log_name` and the server spans
+//!   (`TraceSpan::is_server`); its components need not be the rule's. Each of its two counts
+//!   has a quotient: the minute's count over the median of its counts in the same covered
+//!   minutes as the rule's reference, with no value short of `min_points` of them or on a
+//!   median of 0. When both have a value and the lines' quotient is under the gate's `ratio`
+//!   times the spans', the minute decides nothing for any component; its counts, the rule's
+//!   and the gate's, join their references all the same. A minute without a line or a span of
+//!   the gate (both quotients 0) is judged. The evidence of a decision then adds the two
+//!   quotients, `gate_log_quotient` and `gate_span_quotient` (null without a value), and
+//!   `gate_ratio`. Without the table, a span changes nothing and the evidence is as before.
 //!
 //! The decisions go through the episodes of the method (`robust_z.rs`). Nothing here reads the
 //! wall clock; the maps are ordered.
@@ -35,9 +48,9 @@ use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
 use crate::consumer::rfc3339;
-use crate::message::LogService;
+use crate::message::{LogService, TraceSpan};
 use crate::robust_z::{
-    Decision, MS_PER_MINUTE, ParamsError, count, median, minute_of, name, positive,
+    Decision, MS_PER_MINUTE, ParamsError, count, median, minute_of, name, positive, present,
 };
 
 /// The rule of the log count drop decisions, in their evidence.
@@ -61,6 +74,44 @@ pub struct LogCountDropParams {
     /// Covered minutes in the reference before a count is tested; at least 1, at most
     /// `window_minutes`.
     pub min_points: u32,
+    /// The gate, `[detector.log_count_drop.gate]`; None when the table has no such table.
+    pub gate: Option<LogCountDropGate>,
+}
+
+/// The `[detector.log_count_drop.gate]` table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogCountDropGate {
+    /// The `log_name` of the lines the gate counts.
+    pub log_name: String,
+    /// The components whose lines and server spans the gate counts, together, each once.
+    pub components: Vec<String>,
+    /// A minute is not judged when its lines quotient is under this times its spans
+    /// quotient; above 0, under 1.
+    pub ratio: f64,
+}
+
+/// The gate as written, every value checked by `TryFrom` so that a refusal names its key.
+#[derive(Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "log_count_drop.gate as a table of log_name, components and ratio"
+)]
+pub(crate) struct RawGate {
+    log_name: Json,
+    components: Json,
+    ratio: Json,
+}
+
+impl TryFrom<RawGate> for LogCountDropGate {
+    type Error = ParamsError;
+
+    fn try_from(raw: RawGate) -> Result<Self, ParamsError> {
+        Ok(Self {
+            log_name: name(&raw.log_name, "log_count_drop.gate.log_name")?,
+            components: components(&raw.components, "log_count_drop.gate.components")?,
+            ratio: ratio(&raw.ratio, "log_count_drop.gate.ratio")?,
+        })
+    }
 }
 
 /// The table as written, every value checked by `TryFrom` so that a refusal names its key.
@@ -68,7 +119,7 @@ pub struct LogCountDropParams {
 #[serde(
     deny_unknown_fields,
     expecting = "log_count_drop as a table of family, log_name, components, ratio, \
-                 min_reference, window_minutes and min_points"
+                 min_reference, window_minutes and min_points, and an optional gate"
 )]
 pub(crate) struct RawLogCountDrop {
     family: Json,
@@ -78,6 +129,8 @@ pub(crate) struct RawLogCountDrop {
     min_reference: Json,
     window_minutes: Json,
     min_points: Json,
+    #[serde(default, deserialize_with = "present")]
+    gate: Option<RawGate>,
 }
 
 impl TryFrom<RawLogCountDrop> for LogCountDropParams {
@@ -87,11 +140,12 @@ impl TryFrom<RawLogCountDrop> for LogCountDropParams {
         let params = Self {
             family: name(&raw.family, "log_count_drop.family")?,
             log_name: name(&raw.log_name, "log_count_drop.log_name")?,
-            components: components(&raw.components)?,
-            ratio: ratio(&raw.ratio)?,
+            components: components(&raw.components, "log_count_drop.components")?,
+            ratio: ratio(&raw.ratio, "log_count_drop.ratio")?,
             min_reference: positive(&raw.min_reference, "log_count_drop.min_reference")?,
             window_minutes: count(&raw.window_minutes, "log_count_drop.window_minutes", 1)?,
             min_points: count(&raw.min_points, "log_count_drop.min_points", 1)?,
+            gate: raw.gate.map(LogCountDropGate::try_from).transpose()?,
         };
         if params.min_points > params.window_minutes {
             return Err(ParamsError::PointsAboveWindow {
@@ -104,18 +158,25 @@ impl TryFrom<RawLogCountDrop> for LogCountDropParams {
     }
 }
 
-/// A number above 0 and under 1: a ratio of 1 or more would name a component at its usual
-/// count.
-fn ratio(value: &Json) -> Result<f64, ParamsError> {
+/// A number above 0 and under 1, at `key`: the rule's ratio at 1 or more would name a
+/// component at its usual count, the gate's would hold minutes whose lines keep pace with the
+/// spans.
+fn ratio(value: &Json, key: &'static str) -> Result<f64, ParamsError> {
     value
         .as_f64()
         .filter(|ratio| *ratio > 0.0 && *ratio < 1.0)
-        .ok_or_else(|| ParamsError::Ratio(value.to_string()))
+        .ok_or_else(|| ParamsError::Ratio {
+            key,
+            found: value.to_string(),
+        })
 }
 
-/// The components as written: a list of names, not empty, none empty nor twice.
-fn components(value: &Json) -> Result<Vec<String>, ParamsError> {
-    let form = || ParamsError::LogComponentsForm(value.to_string());
+/// The components as written at `key`: a list of names, not empty, none empty nor twice.
+fn components(value: &Json, key: &'static str) -> Result<Vec<String>, ParamsError> {
+    let form = || ParamsError::LogComponentsForm {
+        key,
+        found: value.to_string(),
+    };
     let names = value
         .as_array()
         .filter(|names| !names.is_empty())
@@ -127,7 +188,10 @@ fn components(value: &Json) -> Result<Vec<String>, ParamsError> {
         .ok_or_else(form)?;
     let mut seen = BTreeSet::new();
     if let Some(twice) = names.iter().find(|name| !seen.insert(name.as_str())) {
-        return Err(ParamsError::LogComponentTwice(twice.clone()));
+        return Err(ParamsError::LogComponentTwice {
+            key,
+            component: twice.clone(),
+        });
     }
     Ok(names)
 }
@@ -151,6 +215,117 @@ struct LowCount {
     reference_minutes: usize,
 }
 
+/// The trailing window of a reference in milliseconds, and the minutes it needs.
+type Window = (i64, usize);
+
+/// The median of the counts of `history` in the window before `minute`, when there are at
+/// least the window's minimum of them, and their number; `count` then joins `history` as the
+/// count of `minute`, the counts older than the window dropped.
+fn joined(
+    history: &mut VecDeque<(i64, u32)>,
+    minute: i64,
+    count: u32,
+    (window_ms, min_points): Window,
+) -> (Option<f64>, usize) {
+    let oldest = minute.saturating_sub(window_ms);
+    while history.front().is_some_and(|(at, _)| *at < oldest) {
+        history.pop_front();
+    }
+    let mut reference: Vec<f64> = history.iter().map(|(_, count)| f64::from(*count)).collect();
+    history.push_back((minute, count));
+    let points = reference.len();
+    (
+        median(&mut reference).filter(|_| points >= min_points),
+        points,
+    )
+}
+
+/// `count` over `median`; None without a median or on a median of 0, where it says nothing.
+fn quotient(count: u32, median: Option<f64>) -> Option<f64> {
+    median
+        .filter(|median| *median > 0.0)
+        .map(|median| f64::from(count) / median)
+}
+
+/// The gate: the lines of its log and the server spans of its components, together, in the
+/// open minute and in the judged ones.
+#[derive(Clone, Debug, PartialEq)]
+struct Gate {
+    params: LogCountDropGate,
+    lines: u32,
+    spans: u32,
+    /// (minute start, count) of the judged minutes, as a component's history.
+    line_history: VecDeque<(i64, u32)>,
+    span_history: VecDeque<(i64, u32)>,
+}
+
+/// The gate's quotients in a judged minute, each the minute's count over the median of its
+/// reference, and its ratio.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GateReading {
+    lines: Option<f64>,
+    spans: Option<f64>,
+    ratio: f64,
+}
+
+impl Gate {
+    fn new(params: &LogCountDropGate) -> Self {
+        Self {
+            params: params.clone(),
+            lines: 0,
+            spans: 0,
+            line_history: VecDeque::new(),
+            span_history: VecDeque::new(),
+        }
+    }
+
+    fn read_line(&mut self, line: &LogService) {
+        if line.log_name == self.params.log_name && self.params.components.contains(&line.cmdb_id) {
+            self.lines = self.lines.saturating_add(1);
+        }
+    }
+
+    fn read_span(&mut self, span: &TraceSpan) {
+        if span.is_server() && self.params.components.contains(&span.cmdb_id) {
+            self.spans = self.spans.saturating_add(1);
+        }
+    }
+
+    /// The reading of `minute`; its counts then join their references.
+    fn reading(&mut self, minute: i64, window: Window) -> GateReading {
+        let (lines, spans) = (
+            std::mem::take(&mut self.lines),
+            std::mem::take(&mut self.spans),
+        );
+        let (lines_median, _) = joined(&mut self.line_history, minute, lines, window);
+        let (spans_median, _) = joined(&mut self.span_history, minute, spans, window);
+        GateReading {
+            lines: quotient(lines, lines_median),
+            spans: quotient(spans, spans_median),
+            ratio: self.params.ratio,
+        }
+    }
+}
+
+impl GateReading {
+    /// The log collection looks stopped: the lines fall under `ratio` times the spans.
+    fn stopped(self) -> bool {
+        match (self.lines, self.spans) {
+            (Some(lines), Some(spans)) => lines < self.ratio * spans,
+            _ => false,
+        }
+    }
+
+    /// The reading in `evidence`, a quotient without a value as null.
+    fn write_to(self, evidence: &mut Json) {
+        if let Some(fields) = evidence.as_object_mut() {
+            fields.insert("gate_log_quotient".into(), json!(self.lines));
+            fields.insert("gate_span_quotient".into(), json!(self.spans));
+            fields.insert("gate_ratio".into(), json!(self.ratio));
+        }
+    }
+}
+
 /// The rule, with the lines of the open minute and the counts of each component.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LogCountDrop {
@@ -162,6 +337,7 @@ pub(crate) struct LogCountDrop {
     index_of: BTreeMap<String, usize>,
     /// The start of the minute the lines are counted in; None before the run's first message.
     open: Option<i64>,
+    gate: Option<Gate>,
 }
 
 impl LogCountDrop {
@@ -188,6 +364,7 @@ impl LogCountDrop {
             components,
             index_of,
             open: None,
+            gate: params.gate.as_ref().map(Gate::new),
         }
     }
 
@@ -209,10 +386,11 @@ impl LogCountDrop {
     }
 
     /// The minute to judge after `judged`, the clock at `clock_ms`, `first` being the minute
-    /// the lines were read in. The minutes after it are silent: past its window, a silent
-    /// minute's reference holds only zeros, under any `min_reference`, so it decides nothing.
-    /// Of those, only the window before the last one is judged, for its zeros to be the
-    /// reference of the next minute: a clock that jumps far costs the window, not the jump.
+    /// the lines (and the gate's spans) were read in. The minutes after it are silent: past
+    /// its window, a silent minute's reference holds only zeros, under any `min_reference`,
+    /// so it decides nothing, and a gate only holds a minute back. Of those, only the window
+    /// before the last one is judged, for its zeros to be the reference of the next minute,
+    /// the gate's included: a clock that jumps far costs the window, not the jump.
     fn after(&self, first: i64, judged: i64, clock_ms: i64) -> i64 {
         let next = judged.saturating_add(MS_PER_MINUTE);
         if next <= first.saturating_add(self.window_ms) {
@@ -223,8 +401,11 @@ impl LogCountDrop {
     }
 
     /// `line`, read into the open minute: counted when it is of the log and of a listed
-    /// component.
+    /// component, and by the gate when it is of its log and of one of its components.
     pub(crate) fn read(&mut self, line: &LogService) {
+        if let Some(gate) = &mut self.gate {
+            gate.read_line(line);
+        }
         if line.log_name != self.params.log_name {
             return;
         }
@@ -237,39 +418,43 @@ impl LogCountDrop {
         }
     }
 
-    /// The decisions on `minute`, in the order of the components.
+    /// `span`, read into the open minute: counted by the gate when it is a server span of one
+    /// of its components; without a gate, it changes nothing.
+    pub(crate) fn read_span(&mut self, span: &TraceSpan) {
+        if let Some(gate) = &mut self.gate {
+            gate.read_span(span);
+        }
+    }
+
+    /// The decisions on `minute`, in the order of the components: none when the gate finds
+    /// the log collection stopped, every count joining its reference all the same.
     fn judge(&mut self, minute: i64) -> Vec<Decision> {
+        let window = (self.window_ms, self.min_points);
+        let reading = self.gate.as_mut().map(|gate| gate.reading(minute, window));
         let low: Vec<(usize, LowCount)> = (0..self.components.len())
             .filter_map(|index| self.test(index, minute).map(|low| (index, low)))
             .collect();
+        if reading.is_some_and(GateReading::stopped) {
+            return Vec::new();
+        }
         low.into_iter()
-            .map(|(index, low)| self.decision(index, minute, low))
+            .map(|(index, low)| {
+                let mut decision = self.decision(index, minute, low);
+                reading.inspect(|reading| reading.write_to(&mut decision.evidence));
+                decision
+            })
             .collect()
     }
 
     /// The count of component `index` in `minute`, when it deviates; it then joins the
     /// component's reference, deviating or not.
     fn test(&mut self, index: usize, minute: i64) -> Option<LowCount> {
-        let (window_ms, min_points) = (self.window_ms, self.min_points);
+        let window = (self.window_ms, self.min_points);
         let (ratio, min_reference) = (self.params.ratio, self.params.min_reference);
         let component = self.components.get_mut(index)?;
         let count = std::mem::take(&mut component.lines);
-        let oldest = minute.saturating_sub(window_ms);
-        while component
-            .history
-            .front()
-            .is_some_and(|(at, _)| *at < oldest)
-        {
-            component.history.pop_front();
-        }
-        let mut reference: Vec<f64> = component
-            .history
-            .iter()
-            .map(|(_, count)| f64::from(*count))
-            .collect();
-        component.history.push_back((minute, count));
-        let reference_minutes = reference.len();
-        let median = median(&mut reference).filter(|_| reference_minutes >= min_points)?;
+        let (median, reference_minutes) = joined(&mut component.history, minute, count, window);
+        let median = median?;
         (median >= min_reference && f64::from(count) <= ratio * median).then_some(LowCount {
             count,
             median,
@@ -307,6 +492,33 @@ impl LogCountDrop {
             .get(component)
             .map(|index| self.components[*index].history.iter().copied().collect())
             .unwrap_or_default()
+    }
+
+    /// The gate's (lines, server spans) in the open minute; None without a gate.
+    #[cfg(test)]
+    fn gate_open(&self) -> Option<(u32, u32)> {
+        self.gate.as_ref().map(|gate| (gate.lines, gate.spans))
+    }
+
+    /// The gate's (lines, server spans) histories, in order; empty without a gate.
+    #[cfg(test)]
+    fn gate_history(&self) -> [Vec<(i64, u32)>; 2] {
+        self.gate
+            .as_ref()
+            .map(|gate| {
+                [&gate.line_history, &gate.span_history]
+                    .map(|history| history.iter().copied().collect())
+            })
+            .unwrap_or_default()
+    }
+
+    /// The gate's (lines, spans) quotients of the open minute, read on a copy so that nothing
+    /// is judged; None without a gate or before the run's first message.
+    #[cfg(test)]
+    fn gate_reading(&self) -> Option<(Option<f64>, Option<f64>)> {
+        let mut gate = self.gate.clone()?;
+        let reading = gate.reading(self.open?, (self.window_ms, self.min_points));
+        Some((reading.lines, reading.spans))
     }
 
     /// The open minute and the lines each component holds in it, components with none left
@@ -356,6 +568,20 @@ pub(crate) mod tests {
             min_reference: 10.0,
             window_minutes: 30,
             min_points: 10,
+            gate: None,
+        }
+    }
+
+    /// The rule of `log_count_drop_params` gated on the access log and the server spans of
+    /// Tomcat01 and Tomcat02, at 0.5.
+    fn gated_params() -> LogCountDropParams {
+        LogCountDropParams {
+            gate: Some(LogCountDropGate {
+                log_name: TOMCAT_LOG.into(),
+                components: vec![TOMCAT.into(), TOMCAT02.into()],
+                ratio: 0.5,
+            }),
+            ..log_count_drop_params()
         }
     }
 
@@ -489,7 +715,119 @@ pub(crate) mod tests {
         for table in [json!(null), json!(["network"])] {
             let message = refused_table(table);
             let expected = "expected log_count_drop as a table of family, log_name, components, \
-                            ratio, min_reference, window_minutes and min_points";
+                            ratio, min_reference, window_minutes and min_points, and an \
+                            optional gate";
+            assert!(message.ends_with(expected), "{message}");
+        }
+    }
+
+    // The gate's table.
+
+    fn gate_table() -> Json {
+        json!({"log_name": TOMCAT_LOG, "components": [TOMCAT, TOMCAT02], "ratio": 0.5})
+    }
+
+    /// The rule's table with `gate`.
+    fn gated_table(gate: Json) -> Json {
+        with_key("gate", Some(gate))
+    }
+
+    fn with_gate_key(key: &str, value: Option<Json>) -> Json {
+        let mut gate = gate_table();
+        match value {
+            Some(value) => gate[key] = value,
+            None => drop(gate.as_object_mut().unwrap().remove(key)),
+        }
+        gated_table(gate)
+    }
+
+    #[test]
+    fn the_gate_is_read_with_its_values_and_its_components_need_not_be_the_rule_s() {
+        let section = section(&[("log_count_drop", Some(gated_table(gate_table())))]);
+        assert_eq!(read_rule(&section), Some(gated_params()));
+        assert_eq!(
+            read_rule(&section).unwrap().components,
+            [APACHE01, APACHE02]
+        );
+        assert_eq!(
+            read_rule(&crate::robust_z::tests::section(&[(
+                "log_count_drop",
+                Some(table())
+            )]))
+            .unwrap()
+            .gate,
+            None
+        );
+    }
+
+    #[test]
+    fn each_invalid_gate_value_is_refused_naming_its_key() {
+        let invalid = [
+            ("log_name", vec![json!(""), json!(3), json!([TOMCAT_LOG])]),
+            (
+                "ratio",
+                vec![json!(0), json!(1), json!(1.5), json!(-0.5), json!("0.5")],
+            ),
+            (
+                "components",
+                vec![
+                    json!([]),
+                    json!(TOMCAT),
+                    json!([TOMCAT, ""]),
+                    json!([TOMCAT, 2]),
+                ],
+            ),
+        ];
+        let cases = invalid
+            .into_iter()
+            .flat_map(|(key, values)| values.into_iter().map(move |value| (key, value)));
+        for (key, value) in cases {
+            let message = refused_table(with_gate_key(key, Some(value.clone())));
+            let expected = format!("log_count_drop.gate.{key} = {value}: expected");
+            assert!(message.starts_with(&expected), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_gate_component_listed_twice_is_refused_naming_it() {
+        let twice = with_gate_key("components", Some(json!([TOMCAT, TOMCAT02, TOMCAT])));
+        let message = refused_table(twice);
+        assert!(
+            message.starts_with(
+                "log_count_drop.gate.components names Tomcat01 twice: expected each component \
+                 once"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn the_extreme_gate_ratios_allowed_are_accepted() {
+        for ratio in [0.001, 0.999] {
+            let gate = with_gate_key("ratio", Some(json!(ratio)));
+            let read = read_rule(&section(&[("log_count_drop", Some(gate))]));
+            assert_eq!(
+                read.and_then(|rule| rule.gate).map(|gate| gate.ratio),
+                Some(ratio)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_or_missing_gate_key_or_a_gate_of_another_form_is_refused() {
+        let message = refused_table(with_gate_key("min_points", Some(json!(10))));
+        assert!(message.contains("unknown field `min_points`"), "{message}");
+        for key in ["log_name", "components", "ratio"] {
+            let message = refused_table(with_gate_key(key, None));
+            assert!(
+                message.contains(&format!("missing field `{key}`")),
+                "{message}"
+            );
+        }
+        for gate in [json!(null), json!([TOMCAT]), json!(0.5)] {
+            let message = refused_table(gated_table(gate));
+            let expected = "expected log_count_drop.gate as a table of log_name, components and \
+                            ratio";
             assert!(message.ends_with(expected), "{message}");
         }
     }
@@ -624,24 +962,24 @@ pub(crate) mod tests {
         LogCountDrop::new(&log_count_drop_params())
     }
 
-    /// The log line `message` carries, if any.
-    fn line_of(message: &ReplayMessage) -> Option<&LogService> {
-        match &message.payload {
-            Payload::Row(Row::LogService(line)) => Some(line),
-            _ => None,
-        }
-    }
-
-    /// What `rule` decides on `messages`, each read at its available time.
+    /// What `rule` decides on `messages`, each read at its available time, as the method
+    /// hands it a log line or a span.
     fn drive(rule: &mut LogCountDrop, messages: &[ReplayMessage]) -> Vec<Decision> {
         let mut decisions = Vec::new();
         for message in messages {
             decisions.extend(rule.advance(message.available_time_ms));
-            line_of(message)
-                .into_iter()
-                .for_each(|line| rule.read(line));
+            hand(rule, message);
         }
         decisions
+    }
+
+    /// `message`, read by `rule` when it is a log line or a span.
+    fn hand(rule: &mut LogCountDrop, message: &ReplayMessage) {
+        match &message.payload {
+            Payload::Row(Row::LogService(line)) => rule.read(line),
+            Payload::Row(Row::TraceSpan(span)) => rule.read_span(span),
+            _ => {}
+        }
     }
 
     /// (minute, component) of each of `decisions`.
@@ -838,9 +1176,18 @@ pub(crate) mod tests {
     fn a_silence_longer_than_the_window_is_judged_as_minute_by_minute() {
         let mut short = log_count_drop_params();
         (short.window_minutes, short.min_points) = (1, 1);
-        for params in [log_count_drop_params(), short] {
+        let mut gated_short = gated_params();
+        (gated_short.window_minutes, gated_short.min_points) = (1, 1);
+        let gated_baseline = gated_minutes(0..12, (20, (10, 10), (10, 10)));
+        let runs = [
+            (log_count_drop_params(), baseline(12)),
+            (short, baseline(12)),
+            (gated_params(), gated_baseline.clone()),
+            (gated_short, gated_baseline),
+        ];
+        for (params, baseline) in runs {
             let mut stepped = LogCountDrop::new(&params);
-            drive(&mut stepped, &baseline(12));
+            drive(&mut stepped, &baseline);
             let drop = written(after(12), 10_000, &[(APACHE01, 2), (APACHE02, 20)]);
             drive(&mut stepped, &drop);
             let mut jumped = stepped.clone();
@@ -872,6 +1219,227 @@ pub(crate) mod tests {
         assert_eq!(of_one[15].evidence["minute"], "2021-03-04T02:45:00.000Z");
         assert_eq!(of_one[15].evidence["median"], json!(10.0));
         assert_eq!(decisions.len(), 32);
+    }
+
+    // The gate.
+
+    /// The counts of a minute for the gated rule: the lines of each Apache's access log, the
+    /// Tomcat access-log lines of Tomcat01 and Tomcat02, their server spans.
+    type GatedCounts = (u32, (u32, u32), (u32, u32));
+
+    /// Minute `index` from T with `counts`, in the order available: the Apache lines from its
+    /// first second, the server spans from the same second, the Tomcat lines from its 30th.
+    fn gated_minute(index: usize, counts: GatedCounts) -> Vec<ReplayMessage> {
+        let (apaches, (lines01, lines02), (spans01, spans02)) = counts;
+        let minute = after(index);
+        let first = index * 1_000;
+        let mut messages = written(minute, first, &[(APACHE01, apaches), (APACHE02, apaches)]);
+        messages.extend(served(
+            minute,
+            first,
+            &[(TOMCAT, spans01), (TOMCAT02, spans02)],
+        ));
+        let tomcats = std::iter::repeat_n(TOMCAT, lines01 as usize)
+            .chain(std::iter::repeat_n(TOMCAT02, lines02 as usize));
+        let start = minute + 30 * SECOND;
+        messages.extend((0..).zip(tomcats).map(|(n, component)| {
+            line(
+                component,
+                TOMCAT_LOG,
+                first + 500 + n,
+                start + n as i64 * 100,
+            )
+        }));
+        in_order(messages)
+    }
+
+    /// The minutes of `indices` from T, each with `counts`.
+    fn gated_minutes(indices: std::ops::Range<usize>, counts: GatedCounts) -> Vec<ReplayMessage> {
+        indices
+            .flat_map(|index| gated_minute(index, counts))
+            .collect()
+    }
+
+    /// Twelve minutes of 20 lines from each Apache, 10 Tomcat lines and 10 server spans from
+    /// each of Tomcat01 and Tomcat02 (20 lines and 20 spans for the gate), then minute 12 with
+    /// `counts`.
+    fn after_gated_baseline(counts: GatedCounts) -> Vec<ReplayMessage> {
+        let mut messages = gated_minutes(0..12, (20, (10, 10), (10, 10)));
+        messages.extend(gated_minute(12, counts));
+        messages
+    }
+
+    /// The components the rule of `params` decides on `messages`, the clock then at the end
+    /// of minute 12.
+    fn decided_with(params: &LogCountDropParams, messages: &[ReplayMessage]) -> Vec<String> {
+        let mut rule = LogCountDrop::new(params);
+        let mut decisions = drive(&mut rule, messages);
+        decisions.extend(rule.advance(after(13)));
+        decisions
+            .into_iter()
+            .map(|decision| decision.component)
+            .collect()
+    }
+
+    const BOTH: [&str; 2] = [APACHE01, APACHE02];
+
+    #[test]
+    fn the_gate_counts_its_log_s_lines_and_the_server_spans_of_its_components_only() {
+        use crate::edge_gap::tests::{numbered, span_message};
+        let mut rule = LogCountDrop::new(&gated_params());
+        let messages = [
+            line(TOMCAT, TOMCAT_LOG, 1, T + SECOND),
+            line(TOMCAT02, TOMCAT_LOG, 2, T + SECOND),
+            line(TOMCAT, "gc", 3, T + SECOND),
+            line(APACHE01, TOMCAT_LOG, 4, T + SECOND),
+            // A server span (a callee's), a root, a span inside a component, another
+            // component's server span.
+            served(T + SECOND, 5, &[(TOMCAT02, 1)]).remove(0),
+            span_message(TOMCAT, (&numbered(6), &numbered(6)), T + 2 * SECOND, 5),
+            span_message(TOMCAT, (&numbered(7), &numbered(8)), T + 2 * SECOND, 5),
+            served(T + 3 * SECOND, 9, &[(MG01, 1)]).remove(0),
+        ];
+        drive(&mut rule, &messages);
+        assert_eq!(rule.gate_open(), Some((2, 2)));
+        assert_eq!(
+            rule.open_lines(),
+            (Some(T), vec![]),
+            "the rule counts its own log"
+        );
+        assert_eq!(
+            LogCountDrop::new(&log_count_drop_params()).gate_open(),
+            None
+        );
+    }
+
+    #[test]
+    fn every_log_stopping_while_the_spans_go_on_decides_nothing() {
+        // Every day's 23:55 and 03-04 19:06: the Apache and the Tomcat lines stop, the spans
+        // go on.
+        let messages = after_gated_baseline((0, (0, 0), (10, 10)));
+        assert_eq!(
+            decided_with(&gated_params(), &messages),
+            Vec::<String>::new()
+        );
+        assert_eq!(decided_with(&log_count_drop_params(), &messages), BOTH);
+    }
+
+    #[test]
+    fn every_log_stopping_decides_nothing_through_the_whole_stop() {
+        let mut rule = LogCountDrop::new(&gated_params());
+        let mut messages = gated_minutes(0..30, (20, (10, 10), (10, 10)));
+        messages.extend(gated_minutes(30..120, (0, (0, 0), (10, 10))));
+        let mut decisions = drive(&mut rule, &messages);
+        decisions.extend(rule.advance(after(120)));
+        assert_eq!(decided(&decisions), []);
+    }
+
+    #[test]
+    fn an_apache_drop_while_the_tomcat_lines_and_spans_go_on_is_decided() {
+        let messages = after_gated_baseline((2, (10, 10), (10, 10)));
+        assert_eq!(decided_with(&gated_params(), &messages), BOTH);
+    }
+
+    #[test]
+    fn a_system_wide_drop_of_the_tomcat_lines_and_spans_together_is_decided() {
+        // Lines and spans at a tenth of their medians: both quotients 0.1.
+        let messages = after_gated_baseline((2, (1, 1), (1, 1)));
+        assert_eq!(decided_with(&gated_params(), &messages), BOTH);
+    }
+
+    #[test]
+    fn a_lines_quotient_exactly_at_ratio_times_the_spans_one_judges_and_one_under_does_not() {
+        // 10 lines against a median of 20: 0.5, against 20 spans out of 20: 0.5 times 1.
+        let at = after_gated_baseline((0, (5, 5), (10, 10)));
+        assert_eq!(decided_with(&gated_params(), &at), BOTH);
+        let under = after_gated_baseline((0, (5, 4), (10, 10)));
+        assert_eq!(decided_with(&gated_params(), &under), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_zero_median_of_the_lines_or_of_the_spans_does_not_hold_the_rule_back() {
+        // No Tomcat line in the reference: the lines quotient has no value.
+        let mut messages = gated_minutes(0..12, (20, (0, 0), (10, 10)));
+        messages.extend(gated_minute(12, (0, (0, 0), (10, 10))));
+        assert_eq!(decided_with(&gated_params(), &messages), BOTH);
+        // No span in the reference: the spans quotient has no value, the spans of the minute
+        // nothing to compare with.
+        let mut messages = gated_minutes(0..12, (20, (10, 10), (0, 0)));
+        messages.extend(gated_minute(12, (0, (0, 0), (1, 0))));
+        assert_eq!(decided_with(&gated_params(), &messages), BOTH);
+    }
+
+    #[test]
+    fn a_minute_without_line_or_span_is_judged() {
+        // Every telemetry of the gate stops: both quotients 0, not under 0.5 times 0.
+        let messages = after_gated_baseline((0, (0, 0), (0, 0)));
+        assert_eq!(decided_with(&gated_params(), &messages), BOTH);
+    }
+
+    #[test]
+    fn the_gate_s_reference_has_the_rule_s_minutes_and_no_quotient_short_of_min_points() {
+        let mut rule = LogCountDrop::new(&gated_params());
+        drive(&mut rule, &gated_minutes(0..9, (20, (10, 10), (10, 10))));
+        drive(&mut rule, &gated_minute(9, (0, (0, 0), (10, 10))));
+        // Minute 9, open, has 9 minutes before it: under min_points, no quotient.
+        assert_eq!(rule.gate_reading(), Some((None, None)));
+        drive(&mut rule, &gated_minute(10, (20, (5, 5), (10, 10))));
+        // Minute 10 has 10: lines 10 against a median of 20, spans 20 against 20.
+        assert_eq!(rule.gate_reading(), Some((Some(0.5), Some(1.0))));
+        let [lines, spans] = rule.gate_history();
+        let expected: Vec<(i64, u32)> = (0..10)
+            .map(|index| (after(index), if index < 9 { 20 } else { 0 }))
+            .collect();
+        assert_eq!(lines, expected);
+        let minutes =
+            |history: &[(i64, u32)]| -> Vec<i64> { history.iter().map(|(at, _)| *at).collect() };
+        assert_eq!(minutes(&spans), minutes(&rule.history(APACHE01)));
+        assert_eq!(minutes(&lines), minutes(&rule.history(APACHE01)));
+    }
+
+    #[test]
+    fn the_counts_of_a_minute_the_gate_holds_join_every_history() {
+        let mut rule = LogCountDrop::new(&gated_params());
+        let messages = after_gated_baseline((0, (0, 0), (10, 10)));
+        assert_eq!(decided(&drive(&mut rule, &messages)), []);
+        assert_eq!(decided(&rule.advance(after(13))), [], "held");
+        let [lines, spans] = rule.gate_history();
+        assert_eq!(
+            (lines.last(), spans.last()),
+            (Some(&(after(12), 0)), Some(&(after(12), 20)))
+        );
+        assert_eq!(rule.history(APACHE01).last(), Some(&(after(12), 0)));
+        assert_eq!(rule.gate_open(), Some((0, 0)));
+    }
+
+    #[test]
+    fn each_minute_a_jump_of_the_clock_closes_is_gated_on_its_own_counts() {
+        let mut rule = LogCountDrop::new(&gated_params());
+        // Minute 12: lines stopped, spans going on; minute 13: nothing at all.
+        let messages = after_gated_baseline((0, (0, 0), (10, 10)));
+        assert_eq!(decided(&drive(&mut rule, &messages)), []);
+        let decisions = rule.advance(after(14) + 10 * SECOND);
+        let at_13 = |component: &str| ("2021-03-04T02:13:00.000Z".to_owned(), component.to_owned());
+        assert_eq!(decided(&decisions), [at_13(APACHE01), at_13(APACHE02)]);
+    }
+
+    #[test]
+    fn without_the_gate_spans_change_nothing() {
+        let messages = after_gated_baseline((0, (0, 0), (10, 10)));
+        let lines: Vec<ReplayMessage> = messages
+            .iter()
+            .filter(|message| matches!(message.payload, Payload::Row(Row::LogService(_))))
+            .cloned()
+            .collect();
+        let run = |messages: &[ReplayMessage]| {
+            let mut rule = rule();
+            let mut decisions = drive(&mut rule, messages);
+            decisions.extend(rule.advance(after(13)));
+            (decided(&decisions), rule)
+        };
+        let (with_spans, lines_only) = (run(&messages), run(&lines));
+        assert_eq!(with_spans.0.len(), 2);
+        assert_eq!(with_spans, lines_only);
     }
 
     // Through the method.
@@ -961,6 +1529,82 @@ pub(crate) mod tests {
         assert_eq!(as_text(&again), as_text(&first));
     }
 
+    /// The test parameters with the gated log count drop, grouped by component and family.
+    fn gated_method_params() -> RobustZParams {
+        let mut params = method_params();
+        params.log_count_drop = Some(gated_params());
+        params
+    }
+
+    #[test]
+    fn gated_evidence_adds_the_gate_s_two_quotients_and_its_ratio() {
+        let mut method = RobustZ::new(&gated_method_params());
+        // 19 Tomcat lines against a median of 20, 21 spans against 20.
+        let mut messages = after_gated_baseline((3, (9, 10), (10, 11)));
+        messages.push(metric(MG01, USER_TIME, after(13) + 250, 40.0));
+        let fired = feed(&mut method, &messages);
+        let expected = json!({
+            "family": "network",
+            "rule": "log_count_drop",
+            "episode_key": "component_family",
+            "minute": "2021-03-04T02:12:00.000Z",
+            "log_name": "apache_access_log",
+            "count": 3,
+            "median": 20.0,
+            "ratio": 0.5,
+            "min_reference": 10.0,
+            "reference_minutes": 12,
+            "gate_log_quotient": 0.95,
+            "gate_span_quotient": 1.05,
+            "gate_ratio": 0.5,
+        });
+        assert_eq!(when_and_where(&fired).len(), 2);
+        assert_eq!(fired[0].evidence, expected);
+    }
+
+    #[test]
+    fn gated_evidence_writes_a_quotient_without_a_value_as_null() {
+        let mut method = RobustZ::new(&gated_method_params());
+        let mut messages = gated_minutes(0..12, (20, (0, 0), (10, 10)));
+        messages.extend(gated_minute(12, (0, (0, 0), (10, 10))));
+        messages.push(metric(MG01, USER_TIME, after(13) + 250, 40.0));
+        let fired = feed(&mut method, &messages);
+        let gate = |fired: &Fired| {
+            let evidence = &fired.evidence;
+            [
+                evidence["gate_log_quotient"].clone(),
+                evidence["gate_span_quotient"].clone(),
+            ]
+        };
+        assert_eq!(fired.len(), 2);
+        assert_eq!(gate(&fired[0]), [Json::Null, json!(1.0)]);
+        assert!(
+            fired[0]
+                .evidence
+                .as_object()
+                .unwrap()
+                .contains_key("gate_log_quotient")
+        );
+    }
+
+    #[test]
+    fn the_same_gated_stream_gives_the_same_detections_byte_for_byte() {
+        // Held at minute 12, an Apache drop at 13, everything silent at 14 then closed at 40.
+        let mut messages = gated_minutes(0..12, (20, (10, 10), (10, 10)));
+        messages.extend(gated_minute(12, (0, (0, 0), (10, 10))));
+        messages.extend(gated_minute(13, (2, (10, 10), (10, 10))));
+        messages.push(metric(MG01, USER_TIME, after(40), 40.0));
+        let first = feed(&mut RobustZ::new(&gated_method_params()), &messages);
+        let minutes: Vec<&Json> = first.iter().map(|one| &one.evidence["minute"]).collect();
+        assert_eq!(
+            minutes,
+            ["2021-03-04T02:13:00.000Z", "2021-03-04T02:13:00.000Z"],
+            "{first:?}"
+        );
+        let again = feed(&mut RobustZ::new(&gated_method_params()), &messages);
+        assert_eq!(as_text(&again), as_text(&first));
+    }
+
     /// Each of `fired` as the bytes written: its clock, its component and its evidence.
     fn as_text(fired: &[Fired]) -> Vec<String> {
         let text = |one: &Fired| {
@@ -1032,8 +1676,46 @@ pub(crate) mod tests {
             assert_eq!(detector_section(text), expected, "{ratio}");
             let rule = parsed(text).log_count_drop.unwrap();
             assert_eq!(rule.ratio, ratio);
+            assert_eq!(rule.gate, None);
         }
         assert_eq!(parsed(BASE).log_count_drop, None);
+    }
+
+    /// Each file of the gate with the file it derives from.
+    const GATED: [(&str, &str); 2] = [
+        (
+            include_str!(
+                "../../experiments/robust-z-floor1-gap1000-share20-apache03-rw20k-gate.toml"
+            ),
+            include_str!("../../experiments/robust-z-floor1-gap1000-share20-apache03-rw20k.toml"),
+        ),
+        (
+            include_str!(
+                "../../experiments/robust-z-floor1-gap1000-share20-apache03-rw50k-gate.toml"
+            ),
+            include_str!("../../experiments/robust-z-floor1-gap1000-share20-apache03-rw50k.toml"),
+        ),
+    ];
+
+    #[test]
+    fn the_gate_experiments_are_their_disk_io_base_with_the_gate_on_the_tomcats() {
+        for (text, base) in GATED {
+            let mut expected = detector_section(base);
+            expected["log_count_drop"]["gate"] = json!({"log_name": "localhost_access_log",
+                "components": ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"], "ratio": 0.5});
+            assert_eq!(detector_section(text), expected);
+            let gate = LogCountDropGate {
+                log_name: "localhost_access_log".into(),
+                components: ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]
+                    .map(String::from)
+                    .into(),
+                ratio: 0.5,
+            };
+            let rule = parsed(text).log_count_drop.unwrap();
+            assert_eq!(rule.gate, Some(gate));
+            assert_eq!(parsed(base).log_count_drop.unwrap().gate, None);
+        }
+        assert_ne!(detector_section(GATED[0].0), detector_section(GATED[1].0));
     }
 
     #[test]

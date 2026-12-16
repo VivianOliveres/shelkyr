@@ -848,9 +848,15 @@ mod tests {
     /// A tracker of a log count drop run that has read two lines of apache01 in its first
     /// minute and closed it: the second minute, open, has no line.
     fn lines_then_silence() -> Tracker {
-        use crate::log_count_drop::tests::{APACHE01, LOG_COUNT_DROP_EXPERIMENT, written};
+        use crate::log_count_drop::tests::LOG_COUNT_DROP_EXPERIMENT;
+        lines_then_silence_of(LOG_COUNT_DROP_EXPERIMENT)
+    }
+
+    /// `lines_then_silence` with the experiment `config`.
+    fn lines_then_silence_of(config: &str) -> Tracker {
+        use crate::log_count_drop::tests::{APACHE01, written};
         let mut tracker = Tracker::default();
-        tracker.apply(0, &start_with("run-a", LOG_COUNT_DROP_EXPERIMENT));
+        tracker.apply(0, &start_with("run-a", config));
         let mut messages = written(WINDOW_START, 0, &[(APACHE01, 2)]);
         messages.push(metric("run-a", WINDOW_START + 60_000));
         for (offset, message) in (1..).zip(messages) {
@@ -879,6 +885,37 @@ mod tests {
             (row.detected_at_ms, row.component.as_deref(), row.sequence),
             (minute_end, Some("apache01"), 0)
         );
+    }
+
+    #[test]
+    fn the_end_marker_never_judges_a_minute_of_the_gated_log_count_drop() {
+        use crate::log_count_drop::tests::LOG_COUNT_DROP_EXPERIMENT;
+        let mut config: serde_json::Value =
+            serde_json::from_str(LOG_COUNT_DROP_EXPERIMENT).unwrap();
+        config["detector"]["log_count_drop"]["gate"] = serde_json::json!({
+            "components": ["Tomcat01"], "log_name": "localhost_access_log", "ratio": 0.5});
+        let config = config.to_string();
+        let minute_end = WINDOW_START + 120_000;
+        let mut tracker = lines_then_silence_of(&config);
+        let counts = SignalCounts {
+            metric_container: 1,
+            log_service: 2,
+            ..SignalCounts::default()
+        };
+        let marker = envelope("run-a", minute_end, Payload::End(ReplayEnd { counts }));
+        let ended = tracker.apply(100, &marker);
+        assert_eq!(ended, Outcome::Ended { mismatches: vec![] });
+        assert!(tracker.status("v").done);
+        assert_eq!(tracker.status("v").detections, 0);
+        // A row at the same instant would have closed the silent minute and named apache01,
+        // with the gate in its evidence.
+        let mut tracker = lines_then_silence_of(&config);
+        let row = detection_of(tracker.apply(100, &metric("run-a", minute_end))).unwrap();
+        assert_eq!(
+            (row.detected_at_ms, row.component.as_deref(), row.sequence),
+            (minute_end, Some("apache01"), 0)
+        );
+        assert_eq!(row.evidence["gate_ratio"], serde_json::json!(0.5));
     }
 
     #[test]

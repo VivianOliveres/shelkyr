@@ -54,7 +54,9 @@
 //! - With a `[detector.log_count_drop]` table, the `log_service` rows are read too, by a third
 //!   network rule (`log_count_drop.rs`, `.claude/decisions/architecture.md`, 2026-12-16): the
 //!   number of lines of one log that each listed component writes in a minute, against the
-//!   median of its trailing window.
+//!   median of its trailing window. With its `[detector.log_count_drop.gate]`, it reads the
+//!   `trace_span` rows too: a minute whose log lines fall well under its server spans decides
+//!   nothing, the log collection looking stopped.
 //! - Each network rule judges a UTC minute when the replay clock reaches its end, so every
 //!   row, of any signal, first closes the minutes behind the clock: their decisions come
 //!   before the decision of the row itself, edge gap, then tier share, then log count drop.
@@ -207,7 +209,7 @@ struct RawParams {
 
 /// An optional key that is written: its value, even `null`, which is then refused like any
 /// value of the wrong form instead of read as the key left out.
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -349,15 +351,15 @@ pub enum ParamsError {
         first: String,
         second: String,
     },
-    #[error("log_count_drop.ratio = {0}: expected a number above 0 and under 1")]
-    Ratio(String),
-    #[error(
-        "log_count_drop.components = {0}: expected a non-empty list of component names, none \
-         empty"
-    )]
-    LogComponentsForm(String),
-    #[error("log_count_drop.components names {0} twice: expected each component once")]
-    LogComponentTwice(String),
+    #[error("{key} = {found}: expected a number above 0 and under 1")]
+    Ratio { key: &'static str, found: String },
+    #[error("{key} = {found}: expected a non-empty list of component names, none empty")]
+    LogComponentsForm { key: &'static str, found: String },
+    #[error("{key} names {component} twice: expected each component once")]
+    LogComponentTwice {
+        key: &'static str,
+        component: String,
+    },
 }
 
 impl TryFrom<RawParams> for RobustZParams {
@@ -842,13 +844,17 @@ impl RobustZ {
         decisions
     }
 
-    /// `span`, read by the network rules on spans into the minute open at `clock_ms`.
+    /// `span`, read by the network rules on spans into the minute open at `clock_ms`, the gate
+    /// of the log count drop included.
     fn read_span(&mut self, span: &TraceSpan, clock_ms: i64) {
         if let Some(rule) = self.edge_gap.as_deref_mut() {
             rule.read(span, clock_ms);
         }
         if let Some(rule) = self.tier_share.as_deref_mut() {
             rule.read(span, clock_ms);
+        }
+        if let Some(rule) = self.log_count_drop.as_deref_mut() {
+            rule.read_span(span);
         }
     }
 
