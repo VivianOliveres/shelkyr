@@ -46,6 +46,8 @@ _WINDOW_READERS = (
     "scoring.visibility",
     # The exclusion windows of the unlabelled episodes: the same margins around a failure.
     "scoring.episode_cases",
+    # The fit of the rule levels: the normal period is outside these windows; it logs them.
+    "steps.fit_rule_levels",
 )
 REGISTRY: tuple[ParameterBinding, ...] = (
     # The detection window: the label reader reads the days it reaches around a replay, the

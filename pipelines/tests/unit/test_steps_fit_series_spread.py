@@ -9,6 +9,7 @@ from datetime import date
 
 import polars as pl
 import pytest
+from normal_state_db import Answers, Connection, Forbidden
 from replayer_bronze import at, capture, container, write_bronze
 
 from config import get_config
@@ -17,12 +18,8 @@ from steps import fit_series_spread
 from steps.fit_series_spread import (
     PAYLOAD_KIND,
     EmptySourceError,
-    VersionExistsError,
-    VersionIdError,
-    check_version_id,
     main,
     read_points,
-    require_new_version,
     series_spreads,
     state_rows,
 )
@@ -236,54 +233,6 @@ def test_state_rows_give_one_row_per_series_with_its_spread_and_points_as_payloa
 # --- The refusals ----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("version_id", ["series-spread-train-v1", "a", "v1.2_b"])
-def test_check_version_id_accepts_a_lowercase_slug(version_id):
-    assert check_version_id(version_id) == version_id
-
-
-@pytest.mark.parametrize("version_id", ["", "Series", "-v1", "v 1", "v1/../x", "x" * 129])
-def test_check_version_id_refuses_anything_else(version_id):
-    with pytest.raises(VersionIdError, match="Expected"):
-        check_version_id(version_id)
-
-
-class Answers:
-    """A database connection whose every query answers `row`; records the statements."""
-
-    def __init__(self, row: tuple | None) -> None:
-        self.row = row
-        self.statements: list[tuple[str, tuple]] = []
-
-    def execute(self, statement: str, params: tuple = ()) -> "Answers":
-        self.statements.append((statement, params))
-        return self
-
-    def fetchone(self) -> tuple | None:
-        return self.row
-
-
-def test_require_new_version_with_an_existing_version_raises_naming_it():
-    db = Answers(("series_spread",))
-
-    with pytest.raises(VersionExistsError, match="'v1' already exists"):
-        require_new_version(db, "v1")
-    assert db.statements[0][1] == ("v1",)
-
-
-def test_require_new_version_with_an_unknown_version_passes():
-    require_new_version(Answers(None), "v1")
-
-
-class Forbidden:
-    """Stands for a client no code may open: the refusal must come first."""
-
-    def __init__(self, what: str) -> None:
-        self.what = what
-
-    def __call__(self, *args, **kwargs):
-        raise AssertionError(f"{self.what} was opened before the refusal")
-
-
 @pytest.fixture
 def nothing_opened(monkeypatch):
     monkeypatch.setattr(fit_series_spread.S3Client, "from_config", Forbidden("the object store"))
@@ -323,19 +272,6 @@ def test_main_with_an_existing_version_exits_1_before_reading_bronze(monkeypatch
 
     assert main(args("2021-03-04", "2021-03-07", "taken")) == 1
     assert "'taken' already exists" in " ".join(records)
-
-
-class Connection:
-    """`psycopg.connect(...)` as a context manager around `db`."""
-
-    def __init__(self, db: Answers) -> None:
-        self.db = db
-
-    def __enter__(self) -> Answers:
-        return self.db
-
-    def __exit__(self, *exc) -> None:
-        return None
 
 
 def test_main_with_a_bad_version_id_stops_before_opening_anything(nothing_opened):
@@ -404,10 +340,3 @@ def test_fit_counts_count_series_constant_single_point_and_points():
         "single_point_series": 1,
         "points": 8,
     }
-
-
-@pytest.mark.parametrize(("dirty", "expected"), [("true", "abc123.dirty"), ("false", "abc123")])
-def test_code_version_is_the_commit_marked_dirty_when_the_tree_was(dirty, expected):
-    provenance = {"git_sha": "abc123", "git_dirty": dirty, "lockfile_sha256": "f"}
-
-    assert fit_series_spread._code_version(provenance) == expected

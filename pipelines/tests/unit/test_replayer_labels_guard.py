@@ -18,7 +18,10 @@ The exclusions of the unlabelled failures (`scenarios/bank-exclusions.toml`) are
 truth like the labels, held the same way: only through their reader `scoring.exclusions`.
 
 What a detector reads offline is held the same way: the step that fits a normal state
-(`steps.fit_series_spread`) reaches neither the labels nor the exclusions.
+(`steps.fit_series_spread`) reaches neither the labels nor the exclusions. The step that fits
+the rule levels (`steps.fit_rule_levels`) fits them on the normal period, so it reads both,
+through their readers only; the rule definitions it shares with the detector's parity fixture
+(`ml.rule_features`) reach neither.
 """
 
 import ast
@@ -158,6 +161,25 @@ def test_normal_state_fit_import_graph_never_reaches_the_labels():
 
     # The bronze reader and the train-day guard are reached: the walk is not vacuous.
     assert {"storage.s3_client", "scoring.day_roles"} <= closure.keys()
+    assert not READERS & closure.keys()
+    assert label_references(closure) == []
+
+
+def test_rule_level_fit_reaches_the_labels_only_through_their_readers():
+    with_readers = project_closure(["steps.fit_rule_levels"])
+    without_readers = project_closure(["steps.fit_rule_levels"], excluded=READERS)
+
+    references = " ".join(label_references(with_readers))
+    assert f"{LABEL_READER}:" in references
+    assert f"{EXCLUSION_READER}:" in references
+    assert {"ml.rule_features", "storage.s3_client"} <= without_readers.keys()
+    assert label_references(without_readers) == []
+
+
+def test_rule_features_import_graph_never_reaches_the_labels():
+    closure = project_closure(["ml.rule_features"])
+
+    assert "ml.rule_features" in closure
     assert not READERS & closure.keys()
     assert label_references(closure) == []
 

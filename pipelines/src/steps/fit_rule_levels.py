@@ -1,0 +1,400 @@
+"""Fit the level of every series of the detector's rule table on the normal period of train
+days: a normal state of kind `rule_level` (`.claude/decisions/architecture.md`, 2026-12-16,
+"The detector becomes a rule table per component type, its levels fitted on the normal period
+of the train days").
+
+The rules, their readings and their decisions are defined in `ml.rule_features`, the one
+definition this step and the parity fixture of the Rust service share. The level of a series
+is the `quantile` of its statistic (its value, or its rise for a rise rule) over the readings
+of the normal period, `1 - quantile` for a rule that fires below its level; linear
+interpolation between the two closest values (numpy's default). The normal period is the
+days fitted minus every incident's detection window and every exclusion window, both bounds
+included, as `scoring.detection` defines them (`Incident`, `Exclusion`): a reading at time t
+is normal when t is in none. Too little to fit gives no row, so the series never decides: a
+series with under `MIN_READINGS` readings or under `MIN_DISTINCT` distinct values on the days
+fitted (incident windows included), or under `MIN_NORMAL_POINTS` statistics in the normal
+period.
+
+Reads: bronze `metric_container` (the KPI rows of the rules, the filter pushed down) and
+`trace_span` (five columns), one day partition at a time; every partition of both is listed
+before any is read, so a missing day is refused first. The labels of the days fitted and the
+days their detection windows reach (`scoring.labels`) and the exclusion file
+(`scoring.exclusions`): this offline step is label-aware, the detector is not; it receives
+the levels only. A day is read alone: a call whose two spans lie on two days is not paired,
+as a replay starts with no span waiting (a few calls in the first minutes of a day; the
+KPI points of the days are read together). No reading on all the days is an empty source,
+refused, nothing written.
+Writes: one `normal_state_version` row and one `normal_state` row per series, in one
+transaction (`ml.normal_state`); an MLflow run (parameters, counts, provenance, the levels as
+`levels.json`), whose git commit is the version's code version. A version is immutable: a
+re-run with the same id is refused before bronze is read, a corrected fit gets a new id.
+
+Refused before anything is opened: a range holding a day that is not a train day
+(`DAY_ROLES`), a version id that is not a lowercase slug, a quantile outside (0.5, 1).
+
+## The contract of the Rust side (`rule_level.v1`)
+
+- Version: `normal_state_version.kind = 'rule_level'`. Rows: `normal_state` keyed by
+  (`version_id`, `component`, `series`), `payload_kind = 'rule_level.v1'`. `component` is the
+  `cmdb_id`. `series` is the `kpi_name` for a KPI rule, as in the replay message, and the
+  feature name for a trace rule: `trace:inbound_gap` or `trace:tier_share`.
+- Payload, every field required, no other: `{"rule": string, "level": number, "quantile":
+  number, "points": integer}`. `rule` is the rule's name in the table below, the one whose
+  level this is: a loader refuses a row whose rule is not the rule the experiment assigns to
+  that series. `level` is compared as described below. `quantile` (0.999 by default, 0.001 for
+  `tier_share_low`) and `points` (the normal statistics fitted on) are provenance.
+- The rules (name, family, series, component types, statistic, direction): `cpu_high`, cpu,
+  KPI suffix `CPU_CPU_CPUCpuUtil`, every type, value, above; `jvm_cpu_high`, cpu,
+  `JVM_JVM_CPULoad`, IG and MG, value, above; `inbound_gap_high`, network,
+  `trace:inbound_gap`, MG and Tomcat, value, above; `tier_share_low`, network,
+  `trace:tier_share`, MG and Tomcat, value, below; `memory_rise`, memory,
+  `MEMORY_MEMORY_NoCacheMemPerc`, every type, rise, above; `nonheap_rise`, memory,
+  `JVM_Memory_NoHeapMemoryUsed`, IG and MG, rise, above. Every type: apache, IG, MG, Mysql,
+  Redis, Tomcat; a component's type is its `cmdb_id` without its trailing ASCII digits.
+- Readings. KPI: each `metric_container` point of a non-finite value excepted, at its event
+  time; a point not after its series' last is no reading. Trace, by available time, UTC
+  minutes, a minute judged once when the replay clock reaches its end, its reading at that
+  end: `trace:inbound_gap` of a component is the mean of `client duration - server duration`
+  (ms) over the calls it is the callee of in the minute, from any caller including itself,
+  a call counted in the minute of the later of its two spans, the spans paired as
+  `edge_gap.rs` pairs them (`pairing_minutes` 10); a reading when at least 10 calls
+  (`min_calls`). `trace:tier_share` of a member is its server spans over its tier's in the
+  minute (0 for a member without any); a reading for every member when the tier holds at
+  least 20 server spans (`min_tier_spans`); tiers MG = MG01, MG02 and Tomcat = Tomcat01 to
+  Tomcat04. A minute that gives no reading is skipped: it neither counts nor breaks a run.
+- Statistic: value rules, the reading; rise rules, the reading minus the lowest reading of
+  its series with time in `[t - 5 min, t)` (`rise.rs`), none without one.
+- Decision, at the reading's time (a trace minute: the clock that closed it), with the
+  rule's family: `above`, the statistic is at or above the level (`>=`); `below`, at or below
+  (`<=`). A value rule decides when its reading and the 2 readings of its series before it
+  all hold, whatever the time between them, and again at each later reading while they do; a
+  rise rule decides on one reading. A series without a row decides nothing.
+- Grouping: the decisions go through the episodes of the method, keyed by component and
+  family (`episode_key = "component_family"`, `quiet_minutes` 15), as today.
+- Parity fixture: `service-anomaly-detector/tests/fixtures/rule_levels.json`, written by
+  `generate_rule_levels.py` beside it from `ml.rule_features`, held equal to it by
+  `pipelines/tests/unit/test_rule_levels_fixture.py`.
+
+Run: `just step fit_rule_levels --start-date 2021-03-04 --end-date 2021-03-07
+--version-id rule-levels-train-v1`
+Exit codes: 0, written (or computed, under `--dry-run`); 1, a refusal (`EXPECTED_ERRORS`).
+"""
+
+import argparse
+import resource
+from collections.abc import Sequence
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import mlflow
+import polars as pl
+import psycopg
+from psycopg.types.json import Jsonb
+
+from config import get_config
+from ml.normal_state import (
+    NormalStateVersion,
+    VersionExistsError,
+    check_version_id,
+    code_version,
+    require_new_version,
+    write_version,
+)
+from ml.reproducibility import log_run_provenance
+from ml.rule_features import (
+    MIN_CALLS,
+    MIN_TIER_SPANS,
+    PAIRING_MINUTES,
+    READINGS,
+    RISE_WITHIN_MINUTES,
+    RULE_BY_NAME,
+    RULES,
+    TIERS,
+    Direction,
+    kpi_filter,
+    kpi_readings,
+    span_filter,
+    statistics,
+    trace_readings,
+)
+from replayer.isolation import ForeignEndpointError, require_shelkyr_endpoints
+from replayer.replay import DATASET_VERSION
+from replayer.window import ReplayWindow
+from scoring.day_roles import TrainDaysOnlyError, require_train_days
+from scoring.detection import WINDOW_AFTER_T0, WINDOW_BEFORE_T0, exclusions_version
+from scoring.exclusions import exclusions_path, read_exclusions
+from scoring.labels import read_incidents
+from steps.cli import build_step_parser
+from storage.locks import LockHeldError, step_lock
+from storage.paths import iter_days, partition_bounds
+from storage.s3_client import MissingPartitionError, S3Client
+from utils.logging import get_logger
+
+logger = get_logger(__name__)
+
+STEP = "fit_rule_levels"
+CONTAINER = "bronze_bank_metric_container"
+SPANS = "bronze_bank_trace_span"
+KIND = "rule_level"
+PAYLOAD_KIND = "rule_level.v1"
+MLFLOW_EXPERIMENT = "normal-state"
+DEFAULT_QUANTILE = 0.999
+# Too little to fit: the thresholds of the offline study the levels come from.
+MIN_READINGS = 200
+MIN_DISTINCT = 2
+MIN_NORMAL_POINTS = 50
+EXIT_FAILED = 1
+
+Interval = tuple[datetime, datetime]
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+class EmptySourceError(ValueError):
+    """No reading on the days asked: nothing to fit, nothing written."""
+
+
+EXPECTED_ERRORS: tuple[type[Exception], ...] = (
+    TrainDaysOnlyError,
+    VersionExistsError,
+    EmptySourceError,
+    ForeignEndpointError,
+    MissingPartitionError,
+    LockHeldError,
+)
+
+
+def read_readings(s3: S3Client, days: Sequence[date]) -> pl.DataFrame:
+    """The readings of every rule on `days` (`ml.rule_features.READINGS_SCHEMA`). Every
+    partition is listed first: a missing day raises `MissingPartitionError` before any is
+    read."""
+    container_keys = s3.partition_keys(CONTAINER, days)
+    span_keys = s3.partition_keys(SPANS, days)
+    frames = []
+    for day in days:
+        points = (
+            s3.scan_parquet(container_keys[day], dataset=CONTAINER)
+            .filter(kpi_filter())
+            .select("cmdb_id", "kpi_name", "value", "available_time")
+            .collect()
+        )
+        spans = (
+            s3.scan_parquet(span_keys[day], dataset=SPANS)
+            .filter(span_filter())
+            .select("cmdb_id", "span_id", "parent_id", "duration", "available_time")
+            .collect()
+        )
+        readings = pl.concat([kpi_readings(points), trace_readings(spans)])
+        logger.info(
+            "%s: %d KPI rows, %d spans, %d readings",
+            day,
+            points.height,
+            spans.height,
+            readings.height,
+        )
+        frames.append(readings)
+    readings = pl.concat(frames).sort("rule", "component", "series", "at")
+    if readings.is_empty():
+        raise EmptySourceError(
+            f"No reading of {CONTAINER} or {SPANS} in {len(days)} day(s) "
+            f"{[str(d) for d in days]}. Expected telemetry to fit on; nothing written"
+        )
+    return readings
+
+
+def read_normal_period(s3: S3Client, days: Sequence[date], exclusions_file: Path) -> list[Interval]:
+    """The windows out of the normal period of `days`: the detection window of every
+    incident of the labels around them, and every exclusion of `exclusions_file`."""
+    window = ReplayWindow(partition_bounds(days[0])[0], partition_bounds(days[-1])[1])
+    incidents, _ = read_incidents(s3, window)
+    exclusions = read_exclusions(exclusions_file)
+    logger.info(
+        "Out of the normal period: %d incidents, %d exclusions", len(incidents), len(exclusions)
+    )
+    return [(item.window_start, item.window_end) for item in (*incidents, *exclusions)]
+
+
+def is_normal(windows: Sequence[Interval]) -> pl.Expr:
+    """True on a reading whose `at` is in none of `windows`, both bounds included. Compared
+    in ms since the epoch: a bound may be aware in any zone (an exclusion keeps its +08:00)."""
+    at = pl.col("at").dt.epoch("ms")
+    inside = [at.is_between(_ms(start), _ms(end), closed="both") for start, end in windows]
+    return ~pl.any_horizontal(inside) if inside else pl.lit(True)
+
+
+def _ms(moment: datetime) -> int:
+    """An aware instant in ms since the epoch, exactly (bronze is in ms)."""
+    return (moment - _EPOCH) // timedelta(milliseconds=1)
+
+
+def rule_quantile(rule: str, quantile: float) -> float:
+    """The quantile of a rule's level: `quantile` above, its mirror below."""
+    return quantile if RULE_BY_NAME[rule].direction is Direction.ABOVE else round(1 - quantile, 12)
+
+
+def fit_levels(
+    readings: pl.DataFrame, windows: Sequence[Interval], quantile: float
+) -> pl.DataFrame:
+    """One row per series fitted: `rule`, `component`, `series`, `level`, `quantile`,
+    `points`, sorted by component and series. `readings`: `READINGS_SCHEMA`, sorted."""
+    key = ["rule", "component", "series"]
+    enough = (
+        readings.group_by(key)
+        .agg(pl.len().alias("readings"), pl.col("value").n_unique().alias("distinct"))
+        .filter((pl.col("readings") >= MIN_READINGS) & (pl.col("distinct") >= MIN_DISTINCT))
+        .select(key)
+    )
+    normal = (
+        statistics(readings)
+        .filter(pl.col("statistic").is_not_null() & is_normal(windows))
+        .join(enough, on=key, how="inner", validate="m:1")
+    )
+    frames = [
+        normal.filter(pl.col("rule") == rule.name)
+        .group_by(key)
+        .agg(
+            pl.col("statistic")
+            .quantile(rule_quantile(rule.name, quantile), "linear")
+            .alias("level"),
+            pl.lit(rule_quantile(rule.name, quantile)).alias("quantile"),
+            pl.len().cast(pl.UInt32).alias("points"),
+        )
+        for rule in RULES
+    ]
+    levels = pl.concat(frames).filter(pl.col("points") >= MIN_NORMAL_POINTS)
+    return levels.sort("component", "series")
+
+
+def state_rows(version_id: str, levels: pl.DataFrame) -> list[tuple[Any, ...]]:
+    """The `normal_state` rows of `levels`, payload `rule_level.v1`."""
+    return [
+        (
+            version_id,
+            component,
+            series,
+            PAYLOAD_KIND,
+            Jsonb({"rule": rule, "level": level, "quantile": q, "points": points}),
+        )
+        for rule, component, series, level, q, points in levels.select(
+            "rule", "component", "series", "level", "quantile", "points"
+        ).iter_rows()
+    ]
+
+
+def fit_counts(levels: pl.DataFrame) -> dict[str, int]:
+    """What is logged of a fit: counts only, the series of each rule."""
+    per_rule = dict(levels.group_by("rule").len().iter_rows())
+    counts = {f"series_{rule.name}": per_rule.get(rule.name, 0) for rule in RULES}
+    return {"series": levels.height, **counts, "points": int(levels["points"].sum())}
+
+
+def fit_params(version_id: str, days: Sequence[date], quantile: float) -> dict[str, Any]:
+    """The MLflow params of a fit: what defines the levels."""
+    return {
+        "version_id": version_id,
+        "kind": KIND,
+        "payload_kind": PAYLOAD_KIND,
+        "days": ",".join(str(day) for day in days),
+        "datasets": f"{CONTAINER},{SPANS}",
+        "quantile": quantile,
+        "rules": ",".join(rule.name for rule in RULES),
+        "readings": READINGS,
+        "rise_within_minutes": RISE_WITHIN_MINUTES,
+        "min_calls": MIN_CALLS,
+        "pairing_minutes": PAIRING_MINUTES,
+        "min_tier_spans": MIN_TIER_SPANS,
+        "tiers": ";".join(f"{tier}={','.join(names)}" for tier, names in TIERS.items()),
+        "min_readings": MIN_READINGS,
+        "min_distinct": MIN_DISTINCT,
+        "min_normal_points": MIN_NORMAL_POINTS,
+        "window_before_t0_s": WINDOW_BEFORE_T0.total_seconds(),
+        "window_after_t0_s": WINDOW_AFTER_T0.total_seconds(),
+        "exclusions_sha256": exclusions_version(read_exclusions(exclusions_path())),
+    }
+
+
+def check_quantile(text: str) -> float:
+    value = float(text)
+    if not 0.5 < value < 1:
+        raise argparse.ArgumentTypeError(f"Quantile {text}. Expected a number in (0.5, 1)")
+    return value
+
+
+def _parse_args(argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[date]]:
+    parser = build_step_parser(__doc__ or STEP)
+    parser.add_argument(
+        "--version-id",
+        required=True,
+        type=check_version_id,
+        help="The id of the new normal state version; refused when it exists",
+    )
+    parser.add_argument(
+        "--quantile",
+        type=check_quantile,
+        default=DEFAULT_QUANTILE,
+        help="The quantile of a level above the normal (its mirror below); default 0.999",
+    )
+    args = parser.parse_args(argv)
+    if args.start_date is None or args.end_date is None:
+        raise SystemExit("Give both --start-date and --end-date: the days fitted on are named")
+    if args.end_date < args.start_date:
+        raise SystemExit(f"--end-date {args.end_date} is before --start-date {args.start_date}")
+    return args, list(iter_days(args.start_date, args.end_date))
+
+
+def fit(s3: S3Client, days: Sequence[date], quantile: float) -> pl.DataFrame:
+    """Read and fit: the levels of `days`."""
+    readings = read_readings(s3, days)
+    return fit_levels(readings, read_normal_period(s3, days, exclusions_path()), quantile)
+
+
+def _fit_and_write(db: Any, s3: S3Client, args: argparse.Namespace, days: list[date]) -> None:
+    """Read, fit and write under an MLflow run whose provenance gives the code version."""
+    mlflow.set_experiment(MLFLOW_EXPERIMENT)
+    with mlflow.start_run(run_name=args.version_id, tags={"normal_state_version": args.version_id}):
+        mlflow.log_params(fit_params(args.version_id, days, args.quantile))
+        provenance = log_run_provenance(DATASET_VERSION)
+        version = NormalStateVersion(args.version_id, KIND, tuple(days), code_version(provenance))
+        levels = fit(s3, days, args.quantile)
+        counts = fit_counts(levels)
+        mlflow.log_metrics({name: float(count) for name, count in counts.items()})
+        mlflow.log_dict({"levels": levels.to_dicts()}, "levels.json")
+        write_version(db, version, state_rows(args.version_id, levels))
+    logger.info("Fit of %s on %s: %s", args.version_id, [str(day) for day in days], counts)
+
+
+def run(args: argparse.Namespace, days: list[date]) -> None:
+    config = get_config()
+    require_shelkyr_endpoints(config)
+    with (
+        step_lock(STEP, args.version_id),
+        psycopg.connect(
+            config.database_url or "",
+            autocommit=True,  # set: checked by require_shelkyr_endpoints
+        ) as db,
+    ):
+        require_new_version(db, args.version_id)
+        s3 = S3Client.from_config(config)
+        if args.dry_run:
+            counts = fit_counts(fit(s3, days, args.quantile))
+            logger.info("Dry run, nothing written. Fit of %s: %s", args.version_id, counts)
+            return
+        mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+        _fit_and_write(db, s3, args, days)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args, days = _parse_args(argv)
+    try:
+        run(args, require_train_days(days))
+    except EXPECTED_ERRORS as error:
+        logger.error("Fit refused by %s: %s", type(error).__name__, error)
+        return EXIT_FAILED
+    # ru_maxrss is in KiB on Linux.
+    peak_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    logger.info("Peak resident memory: %.0f MiB", peak_mib)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

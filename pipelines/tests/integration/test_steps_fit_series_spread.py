@@ -118,7 +118,7 @@ def test_write_version_failing_on_a_row_writes_no_version_and_no_row(db, version
 
 
 def test_write_version_writes_more_rows_than_one_batch(db, version, monkeypatch):
-    monkeypatch.setattr("steps.fit_series_spread.BATCH_ROWS", 2)
+    monkeypatch.setattr("ml.normal_state.BATCH_ROWS", 2)
     rows = [("Tomcat01", f"kpi-{n}", float(n), n + 1) for n in range(5)]
 
     write_version(db, version, spreads(rows))
