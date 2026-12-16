@@ -701,3 +701,28 @@ nightly Tomcat write at 01:00, 22,000 to 32,000).
   that number in view.
 **Open**: a fault on another device (`sdc` on Mysql), or one that grows slowly, is unseen.
 The values rest on 4 train incidents.
+
+## 2026-12-16: The log count drop is gated on the Tomcat logs having stopped while the traces go on
+
+**Problem**: a reading of the errors of `robust-z-floor1-gap1000-share20-apache03`
+(2026-12-16, `~/.local/state/shelkyr/scratch/step5-errors/`) shows that all 10 false
+positives of `log_count_drop` on the seven days, and 2 duplicates, are the log collection
+stopping: every log file of a day ends at 23:55 and all logs stop at 19:06 on 03-04
+(`docs/bank-dataset.md`), while the spans show the traffic going on.
+**Decided** (proposed by Claude, approved by the owner on 2026-12-16): an optional gate in
+`[detector.log_count_drop]`. A minute is not judged (it decides nothing) when the
+collection looks stopped: the ratio of the gate's log lines (the Tomcat access log on the
+Tomcats) to their trailing median is under `gate.ratio` times the same ratio for the
+server spans of those components. On the train days that quotient is at most 0.13 at a
+log end and at least 0.96 at a real Apache fault or a system-wide failure; `gate.ratio`
+is 0.5. Estimate (offline copy that reproduces the 76 stored network rows): the 10 false
+positives and 2 duplicates go, no match and no excluded detection is lost.
+**Rejected**:
+- Gating on the Tomcat log alone (its ratio under 0.5): it also drops 12 excluded
+  detections, hiding 3 of the 5 unlabelled failures of the tuning days.
+- Silencing fixed clock times (23:55): a rule learnt from the dataset's file layout.
+- Changes aimed at the 7 network misses (share z 16 or 18, min_calls 8, min_reference
+  80, ratio 0.5): each recovers 1 or 2 for as many or more false positives, and they
+  are motivated by tuning-day misses.
+**Open**: the tuning days were read before the gate was designed, so their column is not
+an independent check of it.
