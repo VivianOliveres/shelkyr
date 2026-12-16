@@ -126,3 +126,40 @@ about 5 minutes before the call it belongs to: pollution for any reader of those
   and both docker twins shift together in the share), but the next reader of docker spans
   would see the future.
 - Dropping 03-04's docker spans: loses real telemetry.
+
+## 2026-12-16: The span clock offset is keyed by component and stamped interval, at the largest measured offset
+
+*Supersedes, in the entry of the same day "A span of a component whose clock ran behind
+is available later by the measured offset", the key (component, day), the median and
+"a clock that drifts is reported, not corrected". The rest of that entry stands.*
+
+**Problem**: the measure on all ten days (2026-12-16, timestamps only,
+`~/.local/state/shelkyr/scratch/span-clock-offset/`) contradicts the model of that entry.
+The four docker hosts are out of step with every other component from the first span of
+03-04 until a clock change at 10:52:20 local on 03-05 (their last skewed stamp is between
+10:52:14.4 and 10:52:18.7, their first healthy one between 10:52:20.5 and 10:52:21.2),
+not for one day; a day median lists nothing for 03-05, where 150,955 docker spans are
+still skewed. The offset drifts steadily, +0.19 s an hour, the same for the four hosts:
+318.3 s to 324.9 s against MG01 over the interval. At the change it is the stamps of IG,
+Tomcat and MG that step back and the business KPIs follow those: the bulk of the stream
+is on one clock and the docker spans are the ones out of step, whichever clock was right.
+No other day shows a skew, the eval days included.
+**Decided** (by Claude, under the owner's request to fix the skew; reported to the owner):
+- The table beside `bank_availability_delay` is keyed by component and an interval of the
+  span's own `event_time`. Entries: dockerA1, dockerA2, dockerB1, dockerB2, every span
+  stamped before 2021-03-05 10:52:20 UTC+8, offset 325,000 ms.
+- 325 s is the largest hourly median against the caller furthest ahead (MG01, 324.86 s),
+  rounded up: never early. A docker span is then late by at most 6.7 s (at 03-04 00:00),
+  shrinking to about 0.1 s at the change, and 2.6 s more against MG02.
+- 03-04 and 03-05 are normalised again for `trace_span`, and 03-03 if its partition
+  holds docker spans.
+**Rejected**:
+- Per-hour entries or a linear offset per host: late by 1 s or less, for about 140 table
+  rows or a second rule shape, to gain a few seconds on spans no rule reads the time of.
+- One entry per day (323 s for 03-04, 325 s for 03-05): 03-05 still needs an end bound.
+- Leaving it: about 5 minutes of pollution on the docker spans of a day and a half.
+**Open**: before the change, IG, Tomcat and MG also disagree with each other by up to
+2.5 s on 03-04 (in 4 pairs, 93% of server spans are available before their client's
+start); not corrected. Whether the labels of 03-04 follow the bulk clock was not checked
+here (no label was read); the detection delays of 03-04 are of the same size as the other
+days', which says they do.
