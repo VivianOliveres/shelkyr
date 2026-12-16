@@ -604,3 +604,42 @@ tuning days, for one found incident less.
   lost for one false positive.
 **Open**: the gain is not shown outside the interval; the disk I/O incidents remain to be
 made findable on their own family.
+
+## 2026-12-16: Step 5 detects network faults from the traces: the gap of a call and the share of a tier; the Apaches are deferred
+
+**Problem**: the detector finds none of the 23 network incidents of the tuning days; it
+reads no latency signal. A profile of the four train days (2026-12-15, offline, in
+`~/.local/state/shelkyr/scratch/step5-latency-profile/`) showed that the traces are
+complete (Tomcat server spans equal Tomcat access-log lines within 0.3% a day), that a
+call's client span and server span can be told apart by their ids, and that two series
+show 11 of the 12 train-day network incidents on their own component, 9 at one minute.
+The duration of a callee's spans points at its callers; these two do not.
+**Decided** (proposed by Claude, approved by the owner on 2026-12-16): two rules added to
+the `robust_z` algorithm as optional sections, on the base
+`robust-z-z20-k3-w30-rise5-floor1`. Both write detections of one family (`network`), one
+episode per component and family, and judge a minute when the replay clock passes its end.
+- **`[detector.edge_gap]`**: for each call, client span duration minus server span
+  duration, known when the later of the two is available, on the edge caller > callee.
+  Per edge and minute with at least `min_calls` calls, the edge crosses when its mean gap
+  reaches `limit_ms`. A component is named when at least `min_edges` crossing edges of the
+  minute share it and no other component has as many. A static limit, not a z: the gap is
+  1 to 5 ms in normal times and seconds in a fault, so the reference adds nothing.
+- **`[detector.tier_share]`**: per minute, a component's share of the server spans of its
+  tier (the tiers are lists in the experiment file, operator knowledge like the curated
+  KPI list), valid when the tier holds at least `min_tier_spans`; a component without a
+  span in a valid minute has a share of 0. It deviates when the robust z of its share
+  against its trailing window is at or under minus `z_min`: only drops count.
+- **Experiments**: gap alone (500 ms), share alone (z 10), both, both looser (250 ms, z 5),
+  both stricter (1000 ms, z 20). The tuning days decide.
+**Rejected**:
+- Duration by callee (server span mean or p95) and self time: 1 or 2 of the 12 incidents
+  for 115 to 307 quiet-time episodes, and the caller is what moves.
+- A robust z on the gap: 1,056 quiet-time episodes without a floor; with a floor the z no
+  longer matters.
+- Container network KPIs: only `TCP-FIN-WAIT` moves, in 5 of the 12, against a constant
+  reference.
+- The Tomcat access logs: same content as the Tomcat server spans.
+**Open**: the Apaches have no spans; their rule (a drop of the access-log line count)
+needs bronze's available time of an Apache log line corrected first (the line's timestamp
+is the request's start, so it is visible up to its duration too early): a separate
+decision. Every threshold here was chosen while looking at the 12 train-day incidents.
