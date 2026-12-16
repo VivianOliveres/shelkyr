@@ -757,3 +757,37 @@ only its replay gives a reported number. The eval days stay closed.
   generalise.
 **Open**: which study wins, and whether the three tuning days, already used for some forty
 choices, can still separate the options; train and tuning are reported side by side.
+
+## 2026-12-16: The detector is chosen per component: for each component and source, the metric, algorithm and threshold that find its labelled incidents with the fewest false positives
+
+**Problem**: the two offline studies of the entry above are back (reports of 2026-12-16,
+scratch `study-a-twins-spot/` and `study-b-confirmation/`): on the tuning days neither a
+confirmation stage (74.6), nor SPOT limits and twins (74.1 at best) differ from the frozen
+detector (75.2) by more than the interval, and the A+B combination is not run. Both show
+that what works depends on the source and the component type (a fitted limit for CPU,
+fixed rises for disk, twins for Tomcat and MG but not IG, Mysql or Redis; memory found by
+nothing). The owner states the frame: the approach of the Google SRE workbook, with "is
+labelled in `record.csv`" in place of "impacts the customer": for each component, each
+metric of each source, each algorithm (static or moving) and each threshold, which one
+finds the most labelled incidents for the fewest false positives.
+**Decided** (the owner, 2026-12-16):
+- An offline search per component over (metric, algorithm, threshold), chosen on the train
+  days, checked on the tuning days, then validated on the eval days: the day roles of
+  `DAY_ROLES` are kept as they are.
+- The verdicts stay those of `pipelines/src/scoring/detection.py` (match, duplicate,
+  excluded, false positive): no "cascade" category is added.
+- The configuration kept is then built in Rust and replayed; only the replay gives a
+  reported number.
+**Rejected**:
+- A "cascade" verdict for an alert on a component during another component's incident
+  (Claude's proposal): the owner keeps the existing verdicts.
+- Leave-one-day-out over the seven train and tuning days (Claude's proposal): the owner
+  keeps train, tuning, eval.
+- Moving 03-23 from eval to tuning to read its misses (Claude's proposal, raised twice):
+  the eval days stay eval days.
+- The A+B combination: neither part shows a gain on the tuning days.
+**Open**: a component often has 0 to 2 labelled incidents of a reason on the train days,
+so a choice per component can rest on one incident; the search reports how many incidents
+each choice rests on, and falls back to the component type where a component has none.
+The eval days were scored once (`.claude/decisions/evaluation.md`, 2026-12-16): scoring
+them again is the owner's grant at that time.
