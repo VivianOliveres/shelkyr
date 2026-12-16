@@ -643,3 +643,26 @@ episode per component and family, and judge a minute when the replay clock passe
 needs bronze's available time of an Apache log line corrected first (the line's timestamp
 is the request's start, so it is visible up to its duration too early): a separate
 decision. Every threshold here was chosen while looking at the 12 train-day incidents.
+
+## 2026-12-16: The Apaches are detected by a drop of their access-log line count
+
+**Problem**: with `robust-z-floor1-gap1000-share20`, 8 of the 15 incidents still missed on
+the tuning days are on `apache01` and `apache02`, which have no spans. On the train days
+the two Apache network incidents show as the log line count falling (564 to 127, 9, 5, 0
+a minute; 442 to 99, 0).
+**Decided** (proposed by Claude, approved by the owner on 2026-12-16, after the bronze
+correction of the same day in `storage-layout.md`): an optional section
+`[detector.log_count_drop]` of the `robust_z` algorithm. Per listed component and minute
+of available time, the number of access-log lines; when the replay clock passes the
+minute's end, the component deviates when the median of its counts over the trailing
+window is at least `min_reference` and the minute's count is at most `ratio` times that
+median. A minute without a line counts 0. Family `network`, same episodes as the other
+rules. Experiments on the base `robust-z-floor1-gap1000-share20`: ratio 0.3 and 0.5, both
+with a reference of at least 100 lines a minute.
+**Rejected**:
+- The Apache's share of the two Apaches' lines (the tier share on logs): `apache01` has
+  no log on 03-06, so the share is undefined on some days; the count drop covers both
+  train incidents.
+- Apache request duration from the log (p95): 0 of the incidents for 58 quiet episodes.
+**Open**: a log collection that stops (03-04 at 19:06) fires once, as a drop to zero. The
+values rest on 2 incidents.

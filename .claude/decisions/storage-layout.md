@@ -67,3 +67,30 @@ by that time was added by Claude and accepted):
   the pipeline loaded the row. The owner chose `available_time`.
 - Sorting by `available_time` inside event-time partitions: a span that ends after
   midnight would sit in the day before the one a reader looks in.
+
+## 2026-12-16: An Apache access-log line is available at its timestamp plus its duration
+
+*Amends, in the entry of 2026-11-27 on the availability time, the row "`log_service`:
+`event_time`" for the Apache access log only. The rest of that entry stands.*
+
+**Problem**: the timestamp of an Apache access-log line is the start of its request, and
+the line carries the request's duration: it cannot have been written before the request
+ended. Measured on the train days (2026-12-15) by matching requests of 5 s or more to IG
+root spans: 1,132 lines sit on the request's start second and 44 on its end second. For
+the Tomcat access log it is the reverse (3,057 of 3,067 on the end). With `available_time`
+equal to `event_time`, a consumer of the replay sees an Apache line up to its duration
+too early (99th percentile 60 s): pollution for any detector reading those lines. None
+read them until now, so no earlier result is affected.
+**Decided** (proposed by Claude, approved by the owner on 2026-12-16): for the rows of
+`bronze_bank_log_service` that are Apache access-log lines, `available_time` is
+`event_time` plus the duration read from the line; every other log keeps `event_time`.
+The rule stays in the one definition, `bank_availability_delay`. A line whose duration
+cannot be read keeps `event_time` and is counted by the step. Bronze `log_service` is
+normalised again for every dataset day, the eval days included: it is a mechanical rewrite
+by one rule, nothing of those days is scored or looked at beyond the step's counts.
+Partitions and order follow the new time, as the 2026-11-27 entry says.
+**Rejected**:
+- Correcting it in the detector: the replay would still publish the line too early, and
+  every other consumer would have to know.
+- Leaving the eval days on the old rule: two rules in one dataset.
+**Open**: MySQL slow-log lines carry `SET timestamp=` (the query's start); not checked.
