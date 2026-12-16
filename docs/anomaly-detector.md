@@ -900,6 +900,43 @@ Tomcat access log has fallen to less than half of what the Tomcat server spans d
   milliseconds), so in a replay of that day their spans are available about 5 minutes
   early. The eval days were not checked.
 
+### The frozen detector on the eval days, scored once on 2026-12-16
+
+`robust-z-floor1-gap1000-share20-apache03-rw50k-gate` was frozen and, on the owner's
+grant (`.claude/decisions/evaluation.md`, 2026-12-16), replayed once on the three eval
+days. The train and tuning days were replayed again with the same build, after the bronze
+correction of the docker span clock (`.claude/decisions/storage-layout.md`, 2026-12-16),
+which moved the train score from 36.46 to 36.44 and nothing else.
+
+| days | score (95% interval) | found | on own component | false positives (per hour of normal period) | duplicates | excluded | median delay, p90 |
+|---|---|---|---|---|---|---|---|
+| train (in-sample for the spread and the thresholds) | 36.4 (28.5 to 42.9) | 40 of 43 | 40 | 48 (0.59) | 2 | 20 | 120 s, 366 s |
+| tuning (every choice was made here) | 75.2 (65.2 to 83.3) | 43 of 50 | 43 | 11 (0.23) | 5 | 16 | 60 s, 180 s |
+| **eval (scored once)** | **29.8 (15.8 to 41.5)** | 28 of 43 | 28 | 30 (0.51) | 7 | 13 | 60 s, 240 s |
+
+- **The eval score is above zero and far under the tuning score**: the two intervals do
+  not overlap. The tuning number was optimistic; the eval days look like the train days.
+- **Found**: 28 of 43 (65%, interval 51% to 77%), every one on its own component.
+
+  | reason | incidents | found |
+  |---|---|---|
+  | high CPU usage | 10 | 6 |
+  | high disk I/O read usage | 7 | 6 |
+  | high disk space usage | 1 | 1 |
+  | high memory usage | 1 | 1 |
+  | network latency | 11 | 5 |
+  | network packet loss | 13 | 9 |
+
+  High CPU usage is the surprise: 23 of 23 on the train and tuning days, 6 of 10 here.
+  By component the misses concentrate on `MG02` (2 of 7 found) and `Mysql02` (0 of 2).
+- **False positives**: 30 in 59 hours, the rate of the train days, more than twice the
+  tuning days'. The three days differ: 03-23 scores -11.2 (15 false positives, 6 of 14
+  found), 03-24 36.7, 03-25 58.7.
+- The errors of the eval days have not been read: reading them to change the detector
+  would turn the eval days into tuning days (`ml-experiments`, rule 2).
+- A second replay of 03-10 with the final build gave the same detections as before the
+  bronze correction.
+
 ### What to read in each result
 
 Beyond the three metrics of rule 6:
