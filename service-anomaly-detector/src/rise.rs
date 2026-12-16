@@ -1,6 +1,16 @@
-//! The rise rule of the `robust_z` method (`.claude/decisions/architecture.md`, 2026-12-15,
+//! The rise rules of the `robust_z` method (`.claude/decisions/architecture.md`, 2026-12-15,
 //! "Disk space is detected by a rise of the percentage used"): a filesystem fills in one step,
-//! and its two readings of one quantity could never meet the agreement of the z rule.
+//! and its two readings of one quantity could never meet the agreement of the z rule. The same
+//! mechanism reads the disk I/O volume (2026-12-16, "Disk I/O is detected by a rise of the
+//! read-plus-write volume").
+//!
+//! `rise` is one table, the form of the files replayed before the second rule, or an array of
+//! tables (`[[detector.rise]]`), not empty. Each rule has its own `family`, `suffix`,
+//! `rise_min` and `within_minutes`, its own series and its own evidence: a rule of a single
+//! table and the same rule first in an array decide and write the same. The parameters refuse
+//! two rules of one family and two suffixes of which one ends with the other, so a KPI name is
+//! read by one rule at most; the method hands a row to the first rule of the array that reads
+//! it. What follows is one rule.
 //!
 //! - A `metric_container` row whose `kpi_name` ends with `suffix` is a point of a rise series
 //!   (`cmdb_id`, `kpi_name`), read as the z series are: its time is the envelope's event time,
@@ -17,12 +27,16 @@
 //!   decides again only while its low point is still in the window, which extends the open
 //!   episode and writes nothing.
 //!
-//! The decision carries `family` and goes through the episodes of the method (`robust_z.rs`).
+//! The decision carries the rule's `family` and goes through the episodes of the method
+//! (`robust_z.rs`).
 //! Nothing here reads the wall clock; the maps are ordered.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 
-use serde::Deserialize;
+use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+use serde::de::{MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value as Json, json};
 
 use crate::consumer::rfc3339;
@@ -32,12 +46,15 @@ use crate::robust_z::{MS_PER_MINUTE, ParamsError, Point, count, name, positive};
 /// The rule of the rise decisions, in their evidence.
 const RULE: &str = "rise";
 
-/// The `[detector.rise]` table of a `robust_z` experiment.
+/// One rise rule of a `robust_z` experiment: the `[detector.rise]` table, or one table of its
+/// array.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RiseParams {
-    /// The family its decisions carry; not the name of a family of `families`.
+    /// The family its decisions carry; not the name of a family of `families` nor another
+    /// rise rule's.
     pub family: String,
-    /// A KPI name ending with it is read by this rule; it overlaps no entry of `families`.
+    /// A KPI name ending with it is read by this rule; it overlaps no entry of `families` nor
+    /// another rise rule's suffix.
     pub suffix: String,
     /// The rise that decides, in the series' unit; above 0.
     pub rise_min: f64,
@@ -58,6 +75,47 @@ pub(crate) struct RawRise {
     within_minutes: Json,
 }
 
+/// `rise` as written: one table, the form of the files replayed before a rise could be an
+/// array, or an array of tables (`[[detector.rise]]`), in its order.
+pub(crate) struct RawRises(Vec<RawRise>);
+
+impl<'de> Deserialize<'de> for RawRises {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(RawRisesVisitor)
+    }
+}
+
+struct RawRisesVisitor;
+
+impl<'de> Visitor<'de> for RawRisesVisitor {
+    type Value = RawRises;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str(
+            "rise as a table of family, suffix, rise_min and within_minutes, or an array of \
+             such tables",
+        )
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<RawRises, A::Error> {
+        RawRise::deserialize(MapAccessDeserializer::new(map)).map(|rise| RawRises(vec![rise]))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<RawRises, A::Error> {
+        Vec::<RawRise>::deserialize(SeqAccessDeserializer::new(seq)).map(RawRises)
+    }
+}
+
+impl RawRises {
+    /// The rules, each value checked; an empty array is refused.
+    pub(crate) fn rules(self) -> Result<Vec<RiseParams>, ParamsError> {
+        if self.0.is_empty() {
+            return Err(ParamsError::NoRise);
+        }
+        self.0.into_iter().map(RiseParams::try_from).collect()
+    }
+}
+
 impl TryFrom<RawRise> for RiseParams {
     type Error = ParamsError;
 
@@ -72,29 +130,45 @@ impl TryFrom<RawRise> for RiseParams {
 }
 
 impl RiseParams {
-    /// The rule beside the z families: its family is not one of theirs, so that a detection's
-    /// family says which rule decided, and its suffix overlaps none of their entries (neither
-    /// ends with the other), so that a KPI name is read by one rule only.
+    /// The rule beside the z families and the rise rules before it in the array: its family is
+    /// none of theirs, so that a detection's family says which rule decided, and its suffix
+    /// overlaps none of their entries and suffixes (neither ends with the other), so that a KPI
+    /// name is read by one rule only.
     pub(crate) fn check_against(
         &self,
         families: &BTreeMap<String, Vec<String>>,
+        earlier: &[RiseParams],
     ) -> Result<(), ParamsError> {
         if families.contains_key(&self.family) {
             return Err(ParamsError::RiseFamilyTaken(self.family.clone()));
         }
-        let suffix = self.suffix.as_str();
+        if earlier.iter().any(|rule| rule.family == self.family) {
+            return Err(ParamsError::RiseFamilyTwice(self.family.clone()));
+        }
         let overlap = families
             .iter()
             .flat_map(|(family, entries)| entries.iter().map(move |entry| (family, entry)))
-            .find(|(_, entry)| entry.ends_with(suffix) || suffix.ends_with(entry.as_str()));
-        match overlap {
-            None => Ok(()),
-            Some((family, entry)) => Err(ParamsError::RiseOverlap {
+            .find(|(_, entry)| self.overlaps(entry));
+        if let Some((family, entry)) = overlap {
+            return Err(ParamsError::RiseOverlap {
                 suffix: self.suffix.clone(),
                 family: family.clone(),
                 entry: entry.clone(),
+            });
+        }
+        match earlier.iter().find(|rule| self.overlaps(&rule.suffix)) {
+            None => Ok(()),
+            Some(rule) => Err(ParamsError::RiseRulesOverlap {
+                suffix: self.suffix.clone(),
+                other: rule.suffix.clone(),
+                family: rule.family.clone(),
             }),
         }
+    }
+
+    /// Whether `suffix` ends with this rule's suffix, or this rule's with it.
+    fn overlaps(&self, suffix: &str) -> bool {
+        suffix.ends_with(self.suffix.as_str()) || self.suffix.ends_with(suffix)
     }
 }
 
@@ -179,6 +253,7 @@ fn lowest(points: &VecDeque<(i64, f64)>) -> Option<(i64, f64)> {
 mod tests {
     use super::*;
     use crate::detector::{DetectorConfig, Fired, parse_config};
+    use crate::message::ReplayMessage;
     use crate::robust_z::tests::{
         AFTER, MINUTE, SECOND, SPIKE, T, TOMCAT, USER_TIME, config_of, feed, metric, params,
         refused, section, tomcat_at, warmed_with,
@@ -224,7 +299,7 @@ mod tests {
         with_table(table)
     }
 
-    fn read_rise(section: &Json) -> Option<RiseParams> {
+    fn read_rise(section: &Json) -> Vec<RiseParams> {
         match config_of(section) {
             Ok(Some(DetectorConfig::RobustZ(read))) => read.rise,
             other => panic!("{section}: expected robust_z, got {other:?}"),
@@ -239,8 +314,8 @@ mod tests {
 
     #[test]
     fn the_rise_table_is_read_with_its_values_and_is_optional() {
-        assert_eq!(read_rise(&with_table(rise_table())), Some(rise_params()));
-        assert_eq!(read_rise(&section(&[])), None);
+        assert_eq!(read_rise(&with_table(rise_table())), [rise_params()]);
+        assert_eq!(read_rise(&section(&[])), []);
     }
 
     #[test]
@@ -272,7 +347,7 @@ mod tests {
         let mut table = rise_table();
         table["rise_min"] = json!(0.001);
         table["within_minutes"] = json!(1);
-        let read = read_rise(&with_table(table)).unwrap();
+        let read = read_rise(&with_table(table)).remove(0);
         assert_eq!((read.rise_min, read.within_minutes), (0.001, 1));
     }
 
@@ -284,10 +359,114 @@ mod tests {
         assert!(message.contains("missing field `suffix`"), "{message}");
         for table in [json!(null), json!("_FSCapacity")] {
             let message = refused_section(&with_table(table));
+            let expected = "expected rise as a table of family, suffix, rise_min and \
+                            within_minutes, or an array of such tables";
+            assert!(message.ends_with(expected), "{message}");
+        }
+    }
+
+    // The array of tables.
+
+    const READ_WRITE: &str = "LOCALDISK-sdb_DSKReadWrite";
+
+    fn disk_io_params() -> RiseParams {
+        RiseParams {
+            family: "disk_io".into(),
+            suffix: READ_WRITE.into(),
+            rise_min: 20_000.0,
+            within_minutes: 5,
+        }
+    }
+
+    fn disk_io_table() -> Json {
+        json!({"family": "disk_io", "suffix": READ_WRITE, "rise_min": 20_000.0, "within_minutes": 5})
+    }
+
+    #[test]
+    fn an_array_of_rise_tables_is_read_as_its_rules_in_its_order() {
+        let both = with_table(json!([rise_table(), disk_io_table()]));
+        assert_eq!(read_rise(&both), [rise_params(), disk_io_params()]);
+        let reversed = with_table(json!([disk_io_table(), rise_table()]));
+        assert_eq!(read_rise(&reversed), [disk_io_params(), rise_params()]);
+        let one = with_table(json!([rise_table()]));
+        assert_eq!(read_rise(&one), [rise_params()], "an array of one");
+    }
+
+    #[test]
+    fn an_empty_rise_array_is_refused() {
+        let message = refused_section(&with_table(json!([])));
+        assert!(
+            message.starts_with("rise is empty: expected at least one table"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_rise_array_holding_a_value_of_another_form_or_an_invalid_table_is_refused() {
+        for element in [json!(null), json!("_FSCapacity"), json!(5)] {
+            let message = refused_section(&with_table(json!([rise_table(), element])));
             let expected =
                 "expected rise as a table of family, suffix, rise_min and within_minutes";
             assert!(message.ends_with(expected), "{message}");
         }
+        let mut misspelt = disk_io_table();
+        misspelt["rise_mni"] = json!(5);
+        let message = refused_section(&with_table(json!([rise_table(), misspelt])));
+        assert!(message.contains("unknown field `rise_mni`"), "{message}");
+        let mut invalid = disk_io_table();
+        invalid["rise_min"] = json!(0);
+        let message = refused_section(&with_table(json!([rise_table(), invalid])));
+        assert!(
+            message.starts_with("rise.rise_min = 0: expected"),
+            "{message}"
+        );
+    }
+
+    /// The test section with the disk space rule, then `second`, as its rise array.
+    fn with_second(second: Json) -> Json {
+        with_table(json!([rise_table(), second]))
+    }
+
+    #[test]
+    fn two_rise_rules_of_one_family_are_refused_naming_it() {
+        let mut second = disk_io_table();
+        second["family"] = json!("disk_space");
+        let message = refused_section(&with_second(second));
+        let expected = "rise.family = disk_space is the family of two rise rules: expected";
+        assert!(message.starts_with(expected), "{message}");
+    }
+
+    #[test]
+    fn a_suffix_overlapping_another_rise_rule_s_either_way_is_refused_naming_both() {
+        let cases = [
+            ("_FSCapacity", "_FSCapacity"),
+            ("Capacity", "_FSCapacity"),
+            ("-tomcat_FSCapacity", "_FSCapacity"),
+        ];
+        for (suffix, other) in cases {
+            let mut second = disk_io_table();
+            second["suffix"] = json!(suffix);
+            let message = refused_section(&with_second(second));
+            let expected = format!(
+                "rise.suffix = {suffix} and suffix {other} of the rise rule of family disk_space: \
+                 one ends with the other"
+            );
+            assert!(message.starts_with(&expected), "{message}");
+        }
+    }
+
+    #[test]
+    fn each_rule_of_a_rise_array_is_checked_against_families() {
+        let mut second = disk_io_table();
+        second["family"] = json!("cpu");
+        let message = refused_section(&with_second(second));
+        let expected = "rise.family = cpu is the name of a family of families";
+        assert!(message.starts_with(expected), "{message}");
+        let mut second = disk_io_table();
+        second["suffix"] = json!("_JVM_CPULoad");
+        let message = refused_section(&with_second(second));
+        let expected = "rise.suffix = _JVM_CPULoad and entry _JVM_CPULoad of family cpu: one ends";
+        assert!(message.starts_with(expected), "{message}");
     }
 
     #[test]
@@ -318,7 +497,7 @@ mod tests {
             "{message}"
         );
         section["rise"]["family"] = json!("disk_fill");
-        assert!(read_rise(&section).is_some(), "no overlap, another name");
+        assert_eq!(read_rise(&section).len(), 1, "no overlap, another name");
     }
 
     #[test]
@@ -505,7 +684,7 @@ mod tests {
         params.agreeing_series = 1;
         params.episode_key = key;
         drop(params.families.remove("disk_space"));
-        params.rise = Some(rise_params());
+        params.rise = vec![rise_params()];
         params
     }
 
@@ -585,6 +764,159 @@ mod tests {
         );
     }
 
+    // Two rules in the method.
+
+    const READ_WRITE_KPI: &str = "OSLinux-OSLinux_LOCALDISK_LOCALDISK-sdb_DSKReadWrite";
+
+    /// The method parameters with two rise rules: disk space, then disk I/O.
+    fn two_rule_params(key: EpisodeKey) -> RobustZParams {
+        let mut params = method_params(key);
+        params.rise = vec![rise_params(), disk_io_params()];
+        params
+    }
+
+    /// On Tomcat01: the filesystem steps at AFTER, the disk volume jumps 2 minutes later, then
+    /// both again inside the quiet period, each still above its low point.
+    fn space_then_io() -> [ReplayMessage; 6] {
+        [
+            metric(TOMCAT, FS_CAPACITY, AFTER - MINUTE, 15.4),
+            metric(TOMCAT, READ_WRITE_KPI, AFTER - MINUTE, 300.0),
+            metric(TOMCAT, FS_CAPACITY, AFTER, 89.3),
+            metric(TOMCAT, READ_WRITE_KPI, AFTER + 2 * MINUTE, 60_000.0),
+            metric(TOMCAT, FS_CAPACITY, AFTER + 3 * MINUTE, 89.4),
+            metric(TOMCAT, READ_WRITE_KPI, AFTER + 4 * MINUTE, 61_000.0),
+        ]
+    }
+
+    /// The (clock, family, KPI name, rise_min) of each detection.
+    fn decided(fired: &[Fired]) -> Vec<(i64, Json, Json, Json)> {
+        let field = |fired: &Fired, key: &str| fired.evidence[key].clone();
+        fired
+            .iter()
+            .map(|fired| {
+                let named = (field(fired, "family"), field(fired, "kpi_name"));
+                (
+                    fired.detected_at_ms,
+                    named.0,
+                    named.1,
+                    field(fired, "rise_min"),
+                )
+            })
+            .collect()
+    }
+
+    /// A detection as `decided` gives it.
+    fn decision(at: i64, family: &str, kpi_name: &str, rise_min: f64) -> (i64, Json, Json, Json) {
+        (at, json!(family), json!(kpi_name), json!(rise_min))
+    }
+
+    #[test]
+    fn two_rise_rules_each_decide_on_their_own_series_with_their_own_family_and_evidence() {
+        let mut method = RobustZ::new(&two_rule_params(EpisodeKey::ComponentFamily));
+        let fired = feed(&mut method, &space_then_io());
+        let expected = [
+            decision(AFTER, "disk_space", FS_CAPACITY, 5.0),
+            decision(AFTER + 2 * MINUTE, "disk_io", READ_WRITE_KPI, 20_000.0),
+        ];
+        assert_eq!(decided(&fired), expected);
+        let evidence = json!({
+            "family": "disk_io",
+            "rule": "rise",
+            "episode_key": "component_family",
+            "kpi_name": READ_WRITE_KPI,
+            "value": 60_000.0,
+            "event_time": "2021-03-04T02:36:00.000Z",
+            "lowest": 300.0,
+            "lowest_event_time": "2021-03-04T02:33:00.000Z",
+            "rise": 59_700.0,
+            "rise_min": 20_000.0,
+            "within_minutes": 5,
+            "decided_at": "2021-03-04T02:36:00.000Z",
+        });
+        assert_eq!(fired[1].evidence, evidence);
+    }
+
+    #[test]
+    fn one_rise_rule_s_series_never_feeds_the_other() {
+        let mut method = RobustZ::new(&two_rule_params(EpisodeKey::ComponentFamily));
+        // A disk volume up by 10, twice the disk space rule's rise_min: under its own 20,000.
+        let rows = [
+            metric(TOMCAT, READ_WRITE_KPI, AFTER - MINUTE, 300.0),
+            metric(TOMCAT, READ_WRITE_KPI, AFTER, 310.0),
+            metric(TOMCAT, FS_CAPACITY, AFTER, 15.4),
+            metric(TOMCAT, FS_CAPACITY, AFTER + MINUTE, 89.3),
+        ];
+        let fired = feed(&mut method, &rows);
+        assert_eq!(
+            decided(&fired),
+            [decision(AFTER + MINUTE, "disk_space", FS_CAPACITY, 5.0)]
+        );
+        let kept: Vec<Vec<&(String, String)>> = method
+            .rises()
+            .iter()
+            .map(|rule| rule.series.keys().collect())
+            .collect();
+        let series = |kpi: &str| (TOMCAT.to_owned(), kpi.to_owned());
+        assert_eq!(
+            kept,
+            [[&series(FS_CAPACITY)], [&series(READ_WRITE_KPI)]],
+            "each rule keeps its own series"
+        );
+    }
+
+    #[test]
+    fn two_rise_rules_open_their_own_component_family_episodes() {
+        let opened = |key: EpisodeKey| {
+            let mut method = RobustZ::new(&two_rule_params(key));
+            let fired = feed(&mut method, &space_then_io());
+            fired
+                .into_iter()
+                .map(|fired| (fired.detected_at_ms, fired.component))
+                .collect::<Vec<_>>()
+        };
+        let both = [tomcat_at(AFTER), tomcat_at(AFTER + 2 * MINUTE)];
+        assert_eq!(opened(EpisodeKey::ComponentFamily), both);
+        assert_eq!(opened(EpisodeKey::Component), [tomcat_at(AFTER)]);
+    }
+
+    #[test]
+    fn a_row_is_read_by_one_rise_rule_at_most_the_first_of_the_array_that_watches_it() {
+        // The parameters refuse two suffixes of which one ends with the other; built by hand,
+        // the dispatch alone must still hand a row to one rule, the first in the array.
+        let mut params = method_params(EpisodeKey::ComponentFamily);
+        let mut fill = rise_params();
+        fill.family = "disk_fill".into();
+        fill.suffix = "Capacity".into();
+        params.rise = vec![rise_params(), fill];
+        let mut method = RobustZ::new(&params);
+        let rows = [
+            metric(IG02, FS_CAPACITY, T, 10.0),
+            metric(IG02, FS_CAPACITY, T + MINUTE, 20.0),
+        ];
+        let fired = feed(&mut method, &rows);
+        let expected = [decision(T + MINUTE, "disk_space", FS_CAPACITY, 5.0)];
+        assert_eq!(decided(&fired), expected);
+        assert!(method.rises()[1].series.is_empty());
+    }
+
+    /// The detections of the two rules on `space_then_io`, fresh, as a row would hold them.
+    fn two_rule_rows() -> Vec<(i64, Option<String>, String)> {
+        let mut method = RobustZ::new(&two_rule_params(EpisodeKey::ComponentFamily));
+        let fired = feed(&mut method, &space_then_io());
+        let row = |fired: Fired| {
+            let evidence = fired.evidence.to_string();
+            (fired.detected_at_ms, fired.component, evidence)
+        };
+        fired.into_iter().map(row).collect()
+    }
+
+    #[test]
+    fn the_same_stream_twice_gives_byte_identical_detections_under_two_rise_rules() {
+        let first = two_rule_rows();
+        assert_eq!(first.len(), 2);
+        assert_eq!(two_rule_rows(), first);
+    }
+
     // The experiment file and the labelled fault.
 
     const RISE5: &str = include_str!("../../experiments/robust-z-z20-k3-w30-rise5.toml");
@@ -609,13 +941,17 @@ mod tests {
         assert_eq!(detector_section(RISE5), expected);
     }
 
-    fn rise5_params() -> RobustZParams {
-        let config =
-            json!({"name": "robust-z-z20-k3-w30-rise5", "detector": detector_section(RISE5)});
+    /// The parameters of the experiment file `text`.
+    fn parsed(text: &str) -> RobustZParams {
+        let config = json!({"name": "x", "detector": detector_section(text)});
         match parse_config(&config.to_string()) {
             Ok(Some(DetectorConfig::RobustZ(params))) => *params,
             other => panic!("expected robust_z, got {other:?}"),
         }
+    }
+
+    fn rise5_params() -> RobustZParams {
+        parsed(RISE5)
     }
 
     /// 2021-03-06T03:00:00Z: a synthetic time on the day of the labelled fault.
@@ -623,7 +959,7 @@ mod tests {
 
     /// The labelled disk space fault of IG02 (2021-03-06) in production shape: the /tomcat
     /// filesystem read every 120 s, climbing slowly, one step to 89%, held, then back.
-    fn ig02_fault() -> Vec<crate::message::ReplayMessage> {
+    fn ig02_fault() -> Vec<ReplayMessage> {
         let values = [15.40, 15.43, 15.46, 89.28, 89.31, 89.33, 15.57];
         (0_i64..)
             .zip(values)
@@ -650,5 +986,97 @@ mod tests {
             feed(&mut RobustZ::new(&rise5_params()), &ig02_fault()),
             fired
         );
+    }
+
+    /// The detection of `ig02_fault` under the rise5 experiment as the single rise table
+    /// wrote it before a rise could be an array: the replayed experiments' rows, which must
+    /// not move.
+    const IG02_FAULT_EVIDENCE: &str = r#"{"decided_at":"2021-03-06T03:06:00.000Z","episode_key":"component_family","event_time":"2021-03-06T03:06:00.000Z","family":"disk_space","kpi_name":"OSLinux-OSLinux_FILESYSTEM_-tomcat_FSCapacity","lowest":15.43,"lowest_event_time":"2021-03-06T03:02:00.000Z","rise":73.85,"rise_min":5.0,"rule":"rise","value":89.28,"within_minutes":5}"#;
+
+    #[test]
+    fn the_single_rise_table_writes_the_detection_it_wrote_before_arrays_byte_for_byte() {
+        let fired = feed(&mut RobustZ::new(&rise5_params()), &ig02_fault());
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!(fired[0].evidence.to_string(), IG02_FAULT_EVIDENCE);
+        assert_eq!(
+            (fired[0].detected_at_ms, fired[0].component.as_deref()),
+            (MARCH_6 + 3 * 120 * SECOND, Some(IG02))
+        );
+    }
+
+    // The experiment files of the disk I/O rule.
+
+    const APACHE03: &str =
+        include_str!("../../experiments/robust-z-floor1-gap1000-share20-apache03.toml");
+    /// Each file of the disk I/O rule with its rise_min.
+    const DISK_IO: [(&str, f64); 2] = [
+        (
+            include_str!("../../experiments/robust-z-floor1-gap1000-share20-apache03-rw20k.toml"),
+            20_000.0,
+        ),
+        (
+            include_str!("../../experiments/robust-z-floor1-gap1000-share20-apache03-rw50k.toml"),
+            50_000.0,
+        ),
+    ];
+
+    #[test]
+    fn the_disk_io_experiments_are_the_apache03_one_with_disk_io_as_a_second_rise_rule() {
+        for (text, rise_min) in DISK_IO {
+            let mut expected = detector_section(APACHE03);
+            let families = expected["families"].as_object_mut().unwrap();
+            assert!(families.remove("disk_io").is_some());
+            let disk_io = json!({"family": "disk_io", "suffix": READ_WRITE, "rise_min": rise_min,
+                                 "within_minutes": 5});
+            expected["rise"] = json!([expected["rise"], disk_io]);
+            assert_eq!(detector_section(text), expected, "{rise_min}");
+            assert_eq!(
+                expected.to_string().matches("disk_io").count(),
+                1,
+                "nothing but the rise rule names disk_io"
+            );
+            let mut rule = disk_io_params();
+            rule.rise_min = rise_min;
+            assert_eq!(parsed(text).rise, [rise_params(), rule]);
+        }
+        assert_eq!(parsed(APACHE03).rise, [rise_params()]);
+    }
+
+    #[test]
+    fn the_disk_space_rule_first_in_the_array_writes_the_bytes_of_the_single_table() {
+        for (text, rise_min) in DISK_IO {
+            let fired = feed(&mut RobustZ::new(&parsed(text)), &ig02_fault());
+            let written: Vec<String> = fired
+                .iter()
+                .map(|fired| fired.evidence.to_string())
+                .collect();
+            assert_eq!(written, [IG02_FAULT_EVIDENCE], "{rise_min}");
+            assert_eq!(fired[0].detected_at_ms, MARCH_6 + 3 * 120 * SECOND);
+        }
+    }
+
+    /// A Tomcat's disk volume at 300, then at `peak` two minutes later.
+    fn disk_volume_to(peak: f64) -> [ReplayMessage; 2] {
+        [
+            metric(TOMCAT, READ_WRITE_KPI, MARCH_6, 300.0),
+            metric(TOMCAT, READ_WRITE_KPI, MARCH_6 + 2 * MINUTE, peak),
+        ]
+    }
+
+    #[test]
+    fn the_smallest_fault_peak_is_decided_by_both_files_and_a_nightly_write_by_rw20k_only() {
+        let families = |text: &str, peak: f64| -> Vec<Json> {
+            let fired = feed(&mut RobustZ::new(&parsed(text)), &disk_volume_to(peak));
+            fired
+                .iter()
+                .map(|fired| fired.evidence["family"].clone())
+                .collect()
+        };
+        let [(rw20k, _), (rw50k, _)] = DISK_IO;
+        for text in [rw20k, rw50k] {
+            assert_eq!(families(text, 57_000.0), [json!("disk_io")]);
+        }
+        assert_eq!(families(rw20k, 25_000.0), [json!("disk_io")]);
+        assert_eq!(families(rw50k, 25_000.0), Vec::<Json>::new());
     }
 }

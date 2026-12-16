@@ -16,11 +16,12 @@ use service_anomaly_detector::config::{
     LOOPBACK_HOSTS, SHELKYR_PORTS,
 };
 use service_anomaly_detector::consumer::TOPIC;
-use service_anomaly_detector::detector::{SECTION, parse_config};
+use service_anomaly_detector::detector::{DetectorConfig, SECTION, parse_config};
 use service_anomaly_detector::message::{
     Decoder, Payload, ReplayMessage, Row, SCHEMA_PATH, SCHEMA_SHA256, SCHEMA_TEXT, Signal,
 };
 use service_anomaly_detector::min_deviation::PAYLOAD_KIND;
+use service_anomaly_detector::rise::RiseParams;
 use service_anomaly_detector::robust_z::{MAD_TO_SIGMA, MEAN_AD_TO_SIGMA};
 
 fn repository() -> PathBuf {
@@ -381,6 +382,32 @@ fn every_experiment_configures_a_detector_this_service_accepts() {
             config.get(SECTION).is_some(),
             "experiments/{name}.toml"
         );
+    }
+}
+
+/// The experiment files with a single `[detector.rise]` table: the ones replayed before a rise
+/// could be an array of tables, 11 when the array came.
+const SINGLE_RISE_FILES: usize = 11;
+
+#[test]
+fn every_single_rise_table_is_read_as_one_rule_with_its_values() {
+    let single: Vec<(String, Json)> = experiments()
+        .into_iter()
+        .filter(|(_, config)| config[SECTION].get("rise").is_some_and(Json::is_object))
+        .collect();
+    assert!(single.len() >= SINGLE_RISE_FILES, "{}", single.len());
+    for (name, config) in single {
+        let table = &config[SECTION]["rise"];
+        let Ok(Some(DetectorConfig::RobustZ(params))) = parse_config(&config.to_string()) else {
+            panic!("experiments/{name}.toml: expected robust_z");
+        };
+        let expected = RiseParams {
+            family: table["family"].as_str().unwrap().into(),
+            suffix: table["suffix"].as_str().unwrap().into(),
+            rise_min: table["rise_min"].as_f64().unwrap(),
+            within_minutes: u32::try_from(table["within_minutes"].as_u64().unwrap()).unwrap(),
+        };
+        assert_eq!(params.rise, [expected], "experiments/{name}.toml");
     }
 }
 

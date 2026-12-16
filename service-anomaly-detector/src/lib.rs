@@ -4,7 +4,7 @@
 //! which detects nothing (`.claude/decisions/architecture.md`, 2026-11-27, delivery C), the
 //! fixed-rate detector, a clock that reads no telemetry (`docs/scoring.md`), and a static
 //! threshold on the business KPIs (`static_threshold.rs`) and a robust z-score on the
-//! resource KPIs of each component (`robust_z.rs`, with its rise rule in `rise.rs`, its
+//! resource KPIs of each component (`robust_z.rs`, with its rise rules in `rise.rs`, its
 //! minimum deviation in `min_deviation.rs`, whose spreads are a normal state read from
 //! Postgres, and its three network rules: on the trace spans, the gap of a call in
 //! `edge_gap.rs` and the share of a tier in `tier_share.rs`; on the log lines, the drop of a

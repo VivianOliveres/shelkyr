@@ -46,7 +46,7 @@ const RULE: &str = "log_count_drop";
 /// The `[detector.log_count_drop]` table of a `robust_z` experiment.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogCountDropParams {
-    /// The family its decisions carry; neither a family of `families` nor the rise rule's.
+    /// The family its decisions carry; neither a family of `families` nor a rise rule's.
     pub family: String,
     /// The `log_name` of the lines counted.
     pub log_name: String,
@@ -507,7 +507,10 @@ pub(crate) mod tests {
         let rise = json!({"family": "disk_fill", "suffix": "_FSFree", "rise_min": 5.0,
                           "within_minutes": 5});
         let taken = with_key("family", Some(json!("disk_fill")));
-        let message = refused(&[("rise", Some(rise)), ("log_count_drop", Some(taken))]);
+        let message = refused(&[
+            ("rise", Some(rise.clone())),
+            ("log_count_drop", Some(taken.clone())),
+        ]);
         assert!(
             message.starts_with(
                 "log_count_drop.family = disk_fill is the family of the rise rule: expected \
@@ -515,6 +518,11 @@ pub(crate) mod tests {
             ),
             "{message}"
         );
+        // The second rule of an array, as the first.
+        let rises = json!([{"family": "disk_io", "suffix": "_DSKReadWrite", "rise_min": 20000.0,
+                           "within_minutes": 5}, rise]);
+        let second = refused(&[("rise", Some(rises)), ("log_count_drop", Some(taken))]);
+        assert_eq!(second, message);
     }
 
     #[test]

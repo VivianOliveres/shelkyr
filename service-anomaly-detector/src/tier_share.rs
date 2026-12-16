@@ -45,7 +45,7 @@ const RULE: &str = "tier_share";
 /// The `[detector.tier_share]` table of a `robust_z` experiment.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TierShareParams {
-    /// The family its decisions carry; neither a family of `families` nor the rise rule's.
+    /// The family its decisions carry; neither a family of `families` nor a rise rule's.
     pub family: String,
     /// A share deviates when its robust z is at or under minus this; above 0.
     pub z_min: f64,
@@ -595,11 +595,19 @@ pub(crate) mod tests {
         let rise = json!({"family": "disk_fill", "suffix": "_FSFree", "rise_min": 5.0,
                           "within_minutes": 5});
         let taken = with_tier_share_key("family", Some(json!("disk_fill")));
-        let message = refused(&[("rise", Some(rise)), ("tier_share", Some(taken))]);
+        let message = refused(&[
+            ("rise", Some(rise.clone())),
+            ("tier_share", Some(taken.clone())),
+        ]);
         assert!(
             message.starts_with("tier_share.family = disk_fill is the family of the rise rule"),
             "{message}"
         );
+        // The second rule of an array, as the first.
+        let rises = json!([{"family": "disk_io", "suffix": "_DSKReadWrite", "rise_min": 20000.0,
+                           "within_minutes": 5}, rise]);
+        let second = refused(&[("rise", Some(rises)), ("tier_share", Some(taken))]);
+        assert_eq!(second, message);
     }
 
     #[test]

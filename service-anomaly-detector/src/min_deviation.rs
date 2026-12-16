@@ -32,7 +32,7 @@ pub const PAYLOAD_KIND: &str = "series_spread.v1";
 /// The `[detector.min_deviation]` table of a `robust_z` experiment.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MinDeviationParams {
-    /// Families of `families` the floor applies to; none twice, not the rise rule's.
+    /// Families of `families` the floor applies to; none twice, no rise rule's.
     pub families: Vec<String>,
     /// The floor, in spreads of the series; above 0.
     pub spreads: f64,
@@ -99,7 +99,7 @@ impl MinDeviationParams {
     pub(crate) fn check_against(
         &self,
         families: &BTreeMap<String, Vec<String>>,
-        rise: Option<&RiseParams>,
+        rise: &[RiseParams],
     ) -> Result<(), ParamsError> {
         self.families
             .iter()
@@ -112,9 +112,9 @@ impl MinDeviationParams {
         &self,
         index: usize,
         name: &String,
-        (families, rise): (&BTreeMap<String, Vec<String>>, Option<&RiseParams>),
+        (families, rise): (&BTreeMap<String, Vec<String>>, &[RiseParams]),
     ) -> Result<(), ParamsError> {
-        if rise.is_some_and(|rise| rise.family == *name) {
+        if rise.iter().any(|rise| rise.family == *name) {
             return Err(ParamsError::MinDeviationRiseFamily(name.clone()));
         }
         if !families.contains_key(name) {
@@ -388,6 +388,12 @@ mod tests {
             ),
             "{message}"
         );
+        // The second rule of an array, as the first.
+        let first = json!({"family": "disk_io", "suffix": "_DSKReadWrite", "rise_min": 20000.0,
+                           "within_minutes": 5});
+        let mut second = section.clone();
+        second["rise"] = json!([first, section["rise"]]);
+        assert_eq!(refusal(&second), message);
         section["min_deviation"]["families"] = json!(["memory"]);
         assert!(read(&section).is_some(), "the rise rule beside the floor");
     }

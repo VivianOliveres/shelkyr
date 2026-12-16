@@ -1,0 +1,76 @@
+# The disk I/O rule of .claude/decisions/architecture.md, 2026-12-16 ("Disk I/O is detected by
+# a rise of the read-plus-write volume, not by the robust z"): the experiment
+# robust-z-floor1-gap1000-share20-apache03, with disk_io out of the z families and read by a
+# second rise rule.
+# - rise: an array of rules, tried in order; a KPI name is read by one of them only. The first
+#   is the disk space rule of the base, unchanged. The second reads LOCALDISK-sdb_DSKReadWrite: a
+#   point decides its component faulty in the family disk_io when it is at least 50,000 above
+#   the lowest point of its series in the 5 minutes before it: above the nightly Tomcat
+#   write at 01:00 (22,000 to 32,000). One reading is enough.
+# Its detections go through the same episodes, one per component and family. The tuning days
+# decide between rise_min 20,000 and 50,000; the values rest on the 4 disk I/O incidents of the
+# train days.
+# The parameters are explained in service-anomaly-detector/src/rise.rs.
+# A file that has replay runs is not edited: a changed value is a new file.
+
+[detector]
+algorithm = "robust_z"
+z_min = 20.0
+agreeing_series = 3
+agreement_minutes = 3
+window_minutes = 30
+min_history_minutes = 30
+min_points = 10
+quiet_minutes = 15
+episode_key = "component_family"
+
+[detector.families]
+cpu = ["CPU_CPU_CPUUserTime", "CPU_CPU_CPUCpuUtil", "CPU_CPU_CPULoad", "_JVM_CPULoad"]
+memory = ["MEMORY_MEMORY_UserMem", "MEMORY_MEMORY_NoCacheMemPerc", "MEMORY_MEMORY_CacheMem", "MEMORY_MEMORY_MEMUsedMemPerc"]
+
+[[detector.rise]]
+family = "disk_space"
+suffix = "_FSCapacity"
+rise_min = 5.0
+within_minutes = 5
+
+[[detector.rise]]
+family = "disk_io"
+suffix = "LOCALDISK-sdb_DSKReadWrite"
+rise_min = 50000.0
+within_minutes = 5
+
+[detector.min_deviation]
+families = ["memory"]
+spreads = 1.0
+normal_state = "series-spread-train-v2"
+
+[detector.edge_gap]
+family = "network"
+limit_ms = 1000.0
+min_calls = 10
+min_edges = 2
+pairing_minutes = 10
+
+[detector.tier_share]
+family = "network"
+z_min = 20.0
+window_minutes = 30
+min_points = 10
+min_tier_spans = 20
+
+[detector.tier_share.tiers]
+IG = ["IG01", "IG02"]
+MG = ["MG01", "MG02"]
+Tomcat = ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]
+dockerA = ["dockerA1", "dockerA2"]
+dockerB = ["dockerB1", "dockerB2"]
+
+[detector.log_count_drop]
+family = "network"
+log_name = "apache_access_log"
+components = ["apache01", "apache02"]
+ratio = 0.3
+min_reference = 100.0
+window_minutes = 30
+min_points = 10

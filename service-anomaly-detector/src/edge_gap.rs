@@ -44,7 +44,7 @@ const RULE: &str = "edge_gap";
 /// The `[detector.edge_gap]` table of a `robust_z` experiment.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EdgeGapParams {
-    /// The family its decisions carry; neither a family of `families` nor the rise rule's.
+    /// The family its decisions carry; neither a family of `families` nor a rise rule's.
     pub family: String,
     /// The mean gap of an edge's calls in a minute at or above which it crosses, in
     /// milliseconds; above 0.
@@ -527,13 +527,21 @@ pub(crate) mod tests {
         let rise = json!({"family": "disk_fill", "suffix": "_FSFree", "rise_min": 5.0,
                           "within_minutes": 5});
         let taken = with_edge_gap_key("family", Some(json!("disk_fill")));
-        let message = refused(&[("rise", Some(rise)), ("edge_gap", Some(taken))]);
+        let message = refused(&[
+            ("rise", Some(rise.clone())),
+            ("edge_gap", Some(taken.clone())),
+        ]);
         assert!(
             message.starts_with(
                 "edge_gap.family = disk_fill is the family of the rise rule: expected another name"
             ),
             "{message}"
         );
+        // The second rule of an array, as the first.
+        let rises = json!([{"family": "disk_io", "suffix": "_DSKReadWrite", "rise_min": 20000.0,
+                           "within_minutes": 5}, rise]);
+        let second = refused(&[("rise", Some(rises)), ("edge_gap", Some(taken))]);
+        assert_eq!(second, message);
     }
 
     // Spans in production shape: numbered by their component, a client span named by a string,

@@ -31,11 +31,13 @@
 //!   `agreeing_series` distinct series of that family on that component have a latest
 //!   deviation at or after `c - agreement_minutes`: the bound is included.
 //!
-//! - With a `[detector.rise]` table, the KPI names ending with its suffix are read by the
-//!   rise rule instead (`rise.rs`, `.claude/decisions/architecture.md`, 2026-12-15): one
-//!   reading rising far enough above the lowest of the minutes before it decides its
-//!   component faulty, under the rule's own family. The parameters refuse a suffix that
-//!   overlaps an entry of `families`, so a KPI name is read by one rule only.
+//! - With a `[detector.rise]` table, or an array of them, the KPI names ending with a rise
+//!   rule's suffix are read by that rule instead (`rise.rs`, `.claude/decisions/architecture.md`,
+//!   2026-12-15 and 2026-12-16): one reading rising far enough above the lowest of the minutes
+//!   before it decides its component faulty, under the rule's own family. The parameters refuse
+//!   a suffix that overlaps an entry of `families` or another rule's suffix, and two rules of
+//!   one family, so a KPI name is read by one rule only; a row goes to the first rule of the
+//!   array that reads it.
 //! - With a `[detector.min_deviation]` table, a point of a series of a family it lists
 //!   deviates only when its z reaches `z_min` AND its distance to the median reaches a floor
 //!   of `spreads` times the series' spread in a normal state fitted offline
@@ -56,7 +58,7 @@
 //! - Each network rule judges a UTC minute when the replay clock reaches its end, so every
 //!   row, of any signal, first closes the minutes behind the clock: their decisions come
 //!   before the decision of the row itself, edge gap, then tier share, then log count drop.
-//!   Their families are neither one of `families` nor the rise rule's; the network rules may
+//!   Their families are neither one of `families` nor a rise rule's; the network rules may
 //!   share one. Without the tables, a span or a log line changes nothing.
 //!
 //! The decisions of every rule go through the grouping layer (`grouping.rs`), one `Episodes`
@@ -88,7 +90,7 @@ use crate::message::{LogService, MetricContainer, Payload, ReplayMessage, Row, T
 use crate::min_deviation::{
     Floor, MinDeviation, MinDeviationParams, NormalStateRequest, RawMinDeviation, SeriesSpreads,
 };
-use crate::rise::{RawRise, Rise, RiseParams};
+use crate::rise::{RawRises, Rise, RiseParams};
 use crate::tier_share::{RawTierShare, TierShare, TierShareParams};
 
 pub(crate) const MS_PER_MINUTE: i64 = 60_000;
@@ -133,8 +135,9 @@ pub struct RobustZParams {
     pub episode_key: EpisodeKey,
     /// Family name to the KPI name suffixes of its series.
     pub families: BTreeMap<String, Vec<String>>,
-    /// The rise rule, `[detector.rise]`; None when the section has no such table.
-    pub rise: Option<RiseParams>,
+    /// The rise rules, `[detector.rise]` as one table or an array of tables, in its order;
+    /// empty when the section has none.
+    pub rise: Vec<RiseParams>,
     /// The minimum deviation, `[detector.min_deviation]`; None when the section has no such
     /// table.
     pub min_deviation: Option<MinDeviationParams>,
@@ -191,7 +194,7 @@ struct RawParams {
     episode_key: Option<Json>,
     families: BTreeMap<String, Vec<String>>,
     #[serde(default, deserialize_with = "present")]
-    rise: Option<RawRise>,
+    rise: Option<RawRises>,
     #[serde(default, deserialize_with = "present")]
     min_deviation: Option<RawMinDeviation>,
     #[serde(default, deserialize_with = "present")]
@@ -251,6 +254,11 @@ pub enum ParamsError {
     #[error("{key} = {found}: expected a string, not empty")]
     Name { key: &'static str, found: String },
     #[error(
+        "rise is empty: expected at least one table of family, suffix, rise_min and \
+         within_minutes"
+    )]
+    NoRise,
+    #[error(
         "rise.suffix = {suffix} and entry {entry} of family {family}: one ends with the other, \
          so a KPI name would be read by both rules; expected neither to end with the other"
     )]
@@ -259,6 +267,21 @@ pub enum ParamsError {
         family: String,
         entry: String,
     },
+    #[error(
+        "rise.suffix = {suffix} and suffix {other} of the rise rule of family {family}: one \
+         ends with the other, so a KPI name would be read by both rules; expected neither to \
+         end with the other"
+    )]
+    RiseRulesOverlap {
+        suffix: String,
+        other: String,
+        family: String,
+    },
+    #[error(
+        "rise.family = {0} is the family of two rise rules: expected each rule its own family, \
+         so that a detection's family says which rule decided it"
+    )]
+    RiseFamilyTwice(String),
     #[error(
         "rise.family = {0} is the name of a family of families: expected another name, so that \
          a detection's family says which rule decided it"
@@ -351,7 +374,11 @@ impl TryFrom<RawParams> for RobustZParams {
             quiet_minutes: count(&raw.quiet_minutes, "quiet_minutes", 1)?,
             episode_key: episode_key(raw.episode_key.as_ref())?,
             families: raw.families,
-            rise: raw.rise.map(RiseParams::try_from).transpose()?,
+            rise: raw
+                .rise
+                .map(RawRises::rules)
+                .transpose()?
+                .unwrap_or_default(),
             min_deviation: raw
                 .min_deviation
                 .map(MinDeviationParams::try_from)
@@ -379,11 +406,11 @@ impl RobustZParams {
             });
         }
         check_families(&self.families)?;
-        if let Some(rise) = &self.rise {
-            rise.check_against(&self.families)?;
+        for (index, rise) in self.rise.iter().enumerate() {
+            rise.check_against(&self.families, &self.rise[..index])?;
         }
         if let Some(rule) = &self.min_deviation {
-            rule.check_against(&self.families, self.rise.as_ref())?;
+            rule.check_against(&self.families, &self.rise)?;
         }
         let network = [
             self.edge_gap
@@ -402,12 +429,12 @@ impl RobustZParams {
             .try_for_each(|(key, family)| self.check_network_family(key, family))
     }
 
-    /// The family of a network rule is neither a family of `families` nor the rise rule's;
+    /// The family of a network rule is neither a family of `families` nor a rise rule's;
     /// the network rules may share one.
     fn check_network_family(&self, key: &'static str, family: &str) -> Result<(), ParamsError> {
         let owner = if self.families.contains_key(family) {
             "the name of a family of families"
-        } else if self.rise.as_ref().is_some_and(|rise| rise.family == family) {
+        } else if self.rise.iter().any(|rise| rise.family == family) {
             "the family of the rise rule"
         } else {
             return Ok(());
@@ -704,7 +731,7 @@ pub(crate) struct Point {
 }
 
 /// The method of the experiment: the point test per series and the agreement per component
-/// and family, or the rise rule, then one episode per key.
+/// and family, or a rise rule, then one episode per key.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RobustZ {
     test: PointTest,
@@ -714,7 +741,7 @@ pub struct RobustZ {
     /// (name, entries), in name order: a family is its index here.
     families: Vec<(String, Vec<String>)>,
     components: BTreeMap<String, Component>,
-    rise: Option<Rise>,
+    rise: Vec<Rise>,
     /// Boxed: its state would make the method much larger than the other algorithms.
     min_deviation: Option<Box<MinDeviation>>,
     /// Boxed for the same reason.
@@ -742,7 +769,7 @@ impl RobustZ {
                 .map(|rule| Box::new(MinDeviation::new(rule, &families))),
             families,
             components: BTreeMap::new(),
-            rise: params.rise.as_ref().map(Rise::new),
+            rise: params.rise.iter().map(Rise::new).collect(),
             edge_gap: params
                 .edge_gap
                 .as_ref()
@@ -865,8 +892,8 @@ impl RobustZ {
         };
         let watching = self
             .rise
-            .as_mut()
-            .filter(|rise| rise.watches(&row.kpi_name));
+            .iter_mut()
+            .find(|rise| rise.watches(&row.kpi_name));
         let (family, evidence) = match watching {
             Some(rise) => (rise.family().to_owned(), rise.decides(row, point)?),
             None => self.agreement(row, point)?,
@@ -954,6 +981,12 @@ impl RobustZ {
         Some((series.points.len(), series.latest_deviation.is_some()))
     }
 
+    /// The rise rules, in the order of the array.
+    #[cfg(test)]
+    pub(crate) fn rises(&self) -> &[Rise] {
+        &self.rise
+    }
+
     fn evidence(&self, family: usize, agreeing: &[(&String, &Deviation)]) -> Json {
         let series: Vec<Json> = agreeing
             .iter()
@@ -1032,7 +1065,7 @@ pub(crate) mod tests {
             quiet_minutes: 15,
             episode_key: EpisodeKey::Component,
             families: families(),
-            rise: None,
+            rise: Vec::new(),
             min_deviation: None,
             edge_gap: None,
             tier_share: None,
@@ -1843,12 +1876,12 @@ pub(crate) mod tests {
         const FS_CAPACITY: &str = "OSLinux-OSLinux_FILESYSTEM_-tomcat_FSCapacity";
         let mut params = keyed(EpisodeKey::ComponentFamily);
         assert!(params.families["disk_space"].contains(&"_FSCapacity".to_owned()));
-        params.rise = Some(RiseParams {
+        params.rise = vec![RiseParams {
             family: "disk_fill".into(),
             suffix: "_FSCapacity".into(),
             rise_min: 5.0,
             within_minutes: 5,
-        });
+        }];
         let mut method = warmed_with(&params, &[(TOMCAT, FS_CAPACITY)]);
         let fired = feed(&mut method, &[metric(TOMCAT, FS_CAPACITY, AFTER, SPIKE)]);
         assert_eq!(fired.len(), 1);
