@@ -133,12 +133,15 @@ No key repeats across directories, and no column of any file holds a null. Row t
 214.3 million spans once the duplicates are removed.
 
 `bronze/Bank/` is the normalised form (`.claude/decisions/storage-layout.md`): partitioned
-by `available_time`, so small span partitions exist on days without a directory (03-03,
-03-08, 03-11, 03-22: from 16 to 303 spans). The business KPI rows at 23:59 become available
-at midnight and sit in the next day. Measured on 2026-11-27: 943 spans and 99 business KPI
-rows sit in a later day than their event time; no row lands after 03-25. Since 2026-12-16
-an Apache access-log line is available at the end of its request (below); no log line
-changed day for it, every log file ending by 23:55.
+by `available_time`, so small span partitions exist on days without a directory (03-08,
+03-11, 03-22: up to 303 spans; 03-03 held 16 docker spans and is empty since 2026-12-16,
+below). The business KPI rows at 23:59 become available at midnight and sit in the next
+day. Measured on 2026-11-27: 943 spans and 99 business KPI rows sit in a later day than
+their event time; no row lands after 03-25. Since 2026-12-16 an Apache access-log line is
+available at the end of its request (below); no log line changed day for it, every log file
+ending by 23:55. Since 2026-12-16 too, the docker spans stamped before the clock change of
+03-05 are available 325 s later (below): 4,316,282 spans moved, 6,807 of them from 03-04
+to 03-05 and the 16 of 03-03 to 03-04.
 
 ## Traps
 
@@ -167,6 +170,20 @@ changed day for it, every log file ending by 23:55.
   negative or exceeds 10 minutes keeps its timestamp and is counted by the step (that one
   line over the ten days). Like every timestamp of the logs, the start is cut to the
   second: the line can be known up to a second before it was written.
+- The span clocks disagree until 2021-03-05 10:52:20 UTC+8 (measured on 2026-12-16 from the
+  calls themselves, client start minus server start, all ten days). From the first span of
+  03-04 to that instant the four docker hosts stamp 318 to 325 s behind IG, Tomcat and MG,
+  drifting +0.19 s an hour, the same for the four (against MG01: 318.3 s at 03-04 00:00,
+  322.7 s at 23:00, 324.9 s at the change; MG02 is 2.6 s behind MG01). The docker stamps
+  run on through the change while those of IG, Tomcat and MG step back about 325 s, and the
+  business KPIs follow the latter (per-minute counts against IG root spans on 03-04: 0.995
+  at lag 0): the bulk of the stream is on one clock and the docker spans are out of step.
+  Before the change IG, Tomcat and MG also disagree with each other by up to 2.5 s (on
+  03-04, in 4 caller > callee pairs, 93% of server spans end before their client starts).
+  After it every pair agrees within milliseconds, and no other day shows a skew (eval days
+  included, at their one-second resolution). Bronze makes a docker span stamped before the
+  change available 325 s after its end (`SPAN_CLOCK_OFFSETS`): late by 2.3 to 6.7 s against
+  MG01, never early; `event_time` keeps the stamp.
 - Whether a business KPI timestamp marks the start or the end of its minute cannot be read
   from the data: the traces are a small sample of the requests (about 5,500 root spans for
   640,000 counted requests on 03-04) and do not line up with the counts at any shift.

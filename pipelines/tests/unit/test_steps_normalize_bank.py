@@ -304,6 +304,53 @@ def test_run_with_span_crossing_midnight_writes_it_to_the_day_it_ends(root, s3):
     assert day5["available_time"][0] == at(D05, 0).astimezone(UTC) + timedelta(milliseconds=500)
 
 
+# Until this instant the docker hosts stamped their spans 318 to 325 s behind the others.
+DOCKER_CLOCK_CHANGE = at(D05, 10, 52, 20)
+DOCKER_OFFSET = timedelta(seconds=325)
+
+
+def test_run_writes_a_docker_span_stamped_before_the_clock_change_its_offset_later(root, s3):
+    event = at(D05, 10, 0)
+    rows = [
+        span_row(epoch_ms(event), "docker", cmdb_id="dockerB1"),
+        span_row(epoch_ms(event), "mg", cmdb_id="MG01"),
+        span_row(epoch_ms(DOCKER_CLOCK_CHANGE), "docker-after", cmdb_id="dockerB1"),
+    ]
+    write_directory(root, D05, **{TRACE: rows})
+
+    run(s3, D05, D05, dry_run=False)
+
+    df = written(s3, TRACE, D05)
+    span = timedelta(milliseconds=7)
+    assert df["span_id"].to_list() == ["mg", "docker", "docker-after"]  # in available order
+    assert df["available_time"].to_list() == [
+        event.astimezone(UTC) + span,
+        event.astimezone(UTC) + span + DOCKER_OFFSET,
+        DOCKER_CLOCK_CHANGE.astimezone(UTC) + span,
+    ]
+    assert df["event_time"].to_list() == [
+        moment.astimezone(UTC) for moment in (event, event, DOCKER_CLOCK_CHANGE)
+    ]
+
+
+def test_run_with_docker_span_stamped_late_on_0304_writes_it_to_the_0305_partition(root, s3):
+    start = at(D04, 23, 56)  # available at 00:01:25.007 on 03-05
+    rows = [span_row(epoch_ms(start), "docker", cmdb_id="dockerA2"), span_row(epoch_ms(start), "a")]
+    write_directory(root, D04, **{TRACE: rows})
+    write_directory(root, D05)
+
+    run(s3, D04, D05, dry_run=False)
+
+    assert written(s3, TRACE, D04)["span_id"].to_list() == ["a"]
+    day5 = written(s3, TRACE, D05)
+    assert day5["span_id"].to_list() == ["docker", "span-2021-03-05"]
+    assert day5["event_time"][0] == start.astimezone(UTC)  # the event time is not moved
+    assert day5["available_time"][0] == at(D05, 0, 1, 25).astimezone(UTC) + timedelta(
+        milliseconds=7
+    )
+    assert day5.drop("event_time", "available_time").row(0, named=True) == rows[0]
+
+
 def test_run_writes_an_apache_line_available_at_its_event_time_plus_its_duration(root, s3):
     write_directory(root, D04, **{LOG: [apache_row(epoch_s(EVENT), "a", "4321500 4")]})
 

@@ -1,5 +1,7 @@
 """Bronze `log_service` as `normalize_bank` wrote it: every raw line exactly once, and on a
 train day each Apache access-log line available at its timestamp plus the duration it states.
+Bronze `trace_span` of the days the docker clock ran behind: every span available at its end
+plus the offset of its emitter's clock, and the registered span emitters are bronze's.
 
 Needs `just up`, the raw copy and bronze `log_service` (`normalize_bank`), and the environment
 of `infra-local/.env` (`just test-integration` loads it). Reads only, one file at a time; the
@@ -7,7 +9,7 @@ eval days are only counted. No log line is printed: a failure names log ids and 
 """
 
 import math
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import polars as pl
 import pytest
@@ -15,7 +17,12 @@ from replayer_stack import checked_config
 
 from scoring.day_roles import require_train_days
 from steps.normalize_bank import TELEMETRY_FILES, RawBank
-from storage.datasets import APACHE_ACCESS_LOG, APACHE_DURATION_LIMIT, get_spec
+from storage.datasets import (
+    APACHE_ACCESS_LOG,
+    APACHE_DURATION_LIMIT,
+    BANK_SPAN_EMITTERS,
+    get_spec,
+)
 from storage.paths import iter_days, raw_bank_telemetry_key
 from storage.s3_client import S3Client
 
@@ -108,3 +115,61 @@ def test_apache_lines_of_a_train_day_are_available_after_their_stated_duration_i
         if available_time - event_time != expected:
             wrong.append((log_id, available_time - event_time, expected))
     assert wrong == []
+
+
+SPAN = "bronze_bank_trace_span"
+# The spec (decision of 2026-12-16), written apart from the table it checks: the docker hosts
+# stamped 318 to 325 s behind the others until 2021-03-05 10:52:20 UTC+8.
+DOCKER_CLOCK_CHANGE = datetime(2021, 3, 5, 2, 52, 20, tzinfo=UTC)
+DOCKER_OFFSET_MS = 325_000
+# The partitions holding docker spans stamped before the change: the evening before the first
+# directory (no role), then two train days.
+SKEWED_PARTITIONS = [date(2021, 3, 3), *require_train_days([date(2021, 3, 4), date(2021, 3, 5)])]
+
+
+def _span_check(s3: S3Client, day: date) -> dict[str, int]:
+    """Counts over one partition: rows, docker rows delayed, rows whose available time is not
+    their start plus duration plus the spec offset, rows out of order, event times moved."""
+    docker_skewed = pl.col("cmdb_id").str.starts_with("docker") & (
+        pl.col("event_time") < DOCKER_CLOCK_CHANGE
+    )
+    offset_ms = pl.when(docker_skewed).then(DOCKER_OFFSET_MS).otherwise(0)
+    expected = pl.col("event_time") + pl.duration(milliseconds=pl.col("duration") + offset_ms)
+    event = pl.from_epoch("timestamp", time_unit="ms").dt.replace_time_zone("UTC")
+    keys = s3.partition_keys(SPAN, [day])[day]
+    if not keys:  # a day the step left empty: its success marker and no file
+        return {"rows": 0, "delayed": 0, "wrong": 0, "out_of_order": 0, "event_moved": 0}
+    return (
+        s3.scan_parquet(keys, dataset=SPAN)
+        .select(
+            pl.len().alias("rows"),
+            docker_skewed.sum().alias("delayed"),
+            (pl.col("available_time") != expected).sum().alias("wrong"),
+            (pl.col("available_time").diff() < timedelta(0)).sum().alias("out_of_order"),
+            (pl.col("event_time") != event).sum().alias("event_moved"),
+        )
+        .collect()
+        .row(0, named=True)
+    )
+
+
+def test_spans_of_the_skewed_days_are_available_at_their_end_plus_the_docker_clock_offset():
+    s3 = S3Client.from_config(checked_config())
+
+    found = {day: _span_check(s3, day) for day in SKEWED_PARTITIONS}
+
+    problems = {day: (c["wrong"], c["out_of_order"], c["event_moved"]) for day, c in found.items()}
+    assert problems == dict.fromkeys(SKEWED_PARTITIONS, (0, 0, 0)), found
+    # 03-03 held 16 docker spans, all now on 03-04; the two days hold millions of delayed ones
+    assert found[date(2021, 3, 3)]["rows"] == 0, found
+    assert all(found[day]["delayed"] > 100_000 for day in SKEWED_PARTITIONS[1:]), found
+
+
+def test_bronze_span_emitters_of_a_train_day_are_the_registered_ones():
+    s3 = S3Client.from_config(checked_config())
+    (day,) = require_train_days([date(2021, 3, 6)])
+    keys = s3.partition_keys(SPAN, [day])[day]
+
+    emitters = s3.scan_parquet(keys, dataset=SPAN).select(pl.col("cmdb_id").unique()).collect()
+
+    assert set(emitters["cmdb_id"]) == BANK_SPAN_EMITTERS

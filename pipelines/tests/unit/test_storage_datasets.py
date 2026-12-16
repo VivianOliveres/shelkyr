@@ -4,12 +4,15 @@ from datetime import UTC, date, datetime, timedelta
 import polars as pl
 import pytest
 
+from scoring.day_roles import DAY_ROLES
 from storage.datasets import (
     APACHE_DURATION_LIMIT,
     DATASETS,
     SCHEMAS,
+    SPAN_CLOCK_OFFSETS,
     DatasetContractError,
     DatasetSpec,
+    SpanClockOffset,
     TimeSemantics,
     _bank_spec,
     bank_availability_delay,
@@ -18,6 +21,7 @@ from storage.datasets import (
     build_frame,
     get_spec,
     registry_problems,
+    span_clock_offset_problems,
     validate_frame,
 )
 
@@ -270,12 +274,20 @@ EVENT = datetime(2021, 3, 4, 2, 0, tzinfo=UTC)
     ],
 )
 def test_bank_available_time_adds_each_dataset_delay_to_the_event_time(dataset, delay):
-    # The columns every rule reads; the log row is a gc line, which keeps its event time.
+    # The columns every rule reads; the log row is a gc line, which keeps its event time, and
+    # the span is a Tomcat's, whose clock no offset corrects.
     events = pl.DataFrame(
-        {"event_time": [EVENT], "duration": [4321], "log_name": ["gc"], "value": ["12.5: [GC]"]},
+        {
+            "event_time": [EVENT],
+            "duration": [4321],
+            "cmdb_id": ["Tomcat01"],
+            "log_name": ["gc"],
+            "value": ["12.5: [GC]"],
+        },
         schema={
             "event_time": pl.Datetime("ms", "UTC"),
             "duration": pl.Int64,
+            "cmdb_id": pl.String,
             "log_name": pl.String,
             "value": pl.String,
         },
@@ -398,6 +410,113 @@ def test_bank_unread_delay_leaves_readable_apache_lines_and_other_logs_unflagged
 )
 def test_bank_unread_delay_of_a_dataset_whose_delay_is_never_read_from_a_line_is_none(dataset):
     assert bank_unread_delay(dataset) is None
+
+
+# The docker hosts stamped their spans 318 to 325 s behind every other component until the
+# clock change of 2021-03-05 10:52:20 UTC+8 (decision of 2026-12-16): the values of the spec.
+CLOCK_CHANGE = datetime(2021, 3, 5, 2, 52, 20, tzinfo=UTC)
+DOCKER_OFFSET = timedelta(seconds=325)
+DOCKER_HOSTS = ["dockerA1", "dockerA2", "dockerB1", "dockerB2"]
+MS = timedelta(milliseconds=1)
+
+
+def span_available_after(component: str, event: datetime) -> timedelta:
+    """`available_time - event_time` of one span of 7 ms emitted by `component`."""
+    rows = pl.DataFrame(
+        {"cmdb_id": [component], "duration": [7], "event_time": [event]},
+        schema={"cmdb_id": pl.String, "duration": pl.Int64, "event_time": pl.Datetime("ms", "UTC")},
+    )
+    found = rows.select(bank_available_time("bronze_bank_trace_span", pl.col("event_time")))
+    assert found.schema == pl.Schema({"available_time": pl.Datetime("ms", "UTC")})
+    return found["available_time"][0] - event
+
+
+@pytest.mark.parametrize("component", DOCKER_HOSTS)
+@pytest.mark.parametrize(
+    "event",
+    [
+        pytest.param(datetime(2021, 3, 3, 15, 0, tzinfo=UTC), id="03-03 23:00, before day one"),
+        pytest.param(datetime(2021, 3, 4, 2, 0, tzinfo=UTC), id="03-04 10:00"),
+        pytest.param(datetime(2021, 3, 4, 16, 0, tzinfo=UTC), id="03-05 00:00, past midnight"),
+        pytest.param(CLOCK_CHANGE - MS, id="a millisecond before the change"),
+    ],
+)
+def test_bank_available_time_of_a_docker_span_stamped_before_the_clock_change_adds_the_offset(
+    component, event
+):
+    assert span_available_after(component, event) == 7 * MS + DOCKER_OFFSET
+
+
+@pytest.mark.parametrize("component", DOCKER_HOSTS)
+@pytest.mark.parametrize(
+    "event",
+    [
+        pytest.param(CLOCK_CHANGE, id="at the change"),
+        pytest.param(CLOCK_CHANGE + MS, id="a millisecond after"),
+        pytest.param(datetime(2021, 3, 24, 2, 0, tzinfo=UTC), id="a later day"),
+    ],
+)
+def test_bank_available_time_of_a_docker_span_stamped_from_the_clock_change_adds_its_duration(
+    component, event
+):
+    assert span_available_after(component, event) == 7 * MS
+
+
+@pytest.mark.parametrize("component", ["MG01", "MG02", "IG01", "Tomcat04"])
+def test_bank_available_time_of_another_span_before_the_clock_change_adds_its_duration(component):
+    assert span_available_after(component, CLOCK_CHANGE - timedelta(hours=1)) == 7 * MS
+
+
+DATASET_DAYS = sorted(DAY_ROLES)
+
+
+def test_span_clock_offset_problems_of_the_shipped_table_is_empty():
+    assert SPAN_CLOCK_OFFSETS  # the guard below checks something
+    assert span_clock_offset_problems(SPAN_CLOCK_OFFSETS, DATASET_DAYS) == []
+
+
+@pytest.mark.parametrize(
+    ("entry", "problem"),
+    [
+        pytest.param(
+            SpanClockOffset("dockerA3", CLOCK_CHANGE, DOCKER_OFFSET),
+            "dockerA3: not a component that emits spans",
+            id="unknown component",
+        ),
+        pytest.param(
+            SpanClockOffset("dockerA1", datetime(2021, 3, 8, 2, tzinfo=UTC), DOCKER_OFFSET),
+            "dockerA1: interval ends on 2021-03-08, not a dataset day",
+            id="end on a day without data",
+        ),
+        pytest.param(
+            SpanClockOffset("dockerA1", datetime(2021, 3, 5, 18, tzinfo=UTC), DOCKER_OFFSET),
+            "dockerA1: interval ends on 2021-03-06",  # UTC 03-05 is 03-06 in the partition zone
+            id="end read in the partition timezone",
+        ),
+        pytest.param(
+            SpanClockOffset("dockerA1", CLOCK_CHANGE, timedelta(0)),
+            "dockerA1: offset 0:00:00, expected a positive duration",
+            id="no offset",
+        ),
+    ],
+)
+def test_span_clock_offset_problems_names_the_entry_and_what_is_wrong(entry, problem):
+    problems = span_clock_offset_problems((entry,), [date(2021, 3, 4), date(2021, 3, 5)])
+
+    assert len(problems) == 1
+    assert problems[0].startswith(problem)
+
+
+def test_span_clock_offset_problems_reports_every_wrong_entry_of_the_table():
+    entries = (
+        SpanClockOffset("dockerA3", CLOCK_CHANGE, DOCKER_OFFSET),
+        SpanClockOffset("dockerA1", CLOCK_CHANGE, DOCKER_OFFSET),
+        SpanClockOffset("dockerB9", CLOCK_CHANGE, timedelta(0)),
+    )
+
+    problems = span_clock_offset_problems(entries, [date(2021, 3, 5)])
+
+    assert [problem.split(":")[0] for problem in problems] == ["dockerA3", "dockerB9", "dockerB9"]
 
 
 def test_bank_availability_delay_of_the_labels_is_none():

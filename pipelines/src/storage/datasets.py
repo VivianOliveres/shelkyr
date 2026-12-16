@@ -3,14 +3,15 @@
 A projection change updates the spec in the same commit as the code that writes it.
 """
 
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 
 import polars as pl
 from polars._typing import PolarsDataType
 
-from storage.paths import LAYERS, PARQUET_GLOB, Layer, day_prefix
+from storage.paths import LAYERS, PARQUET_GLOB, Layer, day_prefix, partition_date
 
 
 class DatasetContractError(ValueError):
@@ -66,6 +67,7 @@ _APACHE_DURATION = r" (\d+) \d+$"
 # Longer is a clock artefact, not a request: the train days stop at 60.3 s, a 60 s timeout.
 APACHE_DURATION_LIMIT = timedelta(minutes=10)
 _MICROSECONDS_PER_MS = 1000
+MILLISECOND = timedelta(milliseconds=1)
 
 
 def _apache_duration_ms() -> pl.Expr:
@@ -82,6 +84,67 @@ def _apache_duration_ms() -> pl.Expr:
     return pl.when(readable).then((micros + _MICROSECONDS_PER_MS - 1) // _MICROSECONDS_PER_MS)
 
 
+BANK_TRACE_SPAN = "bronze_bank_trace_span"
+# The components whose spans the dataset holds (`docs/bank-dataset.md`; an integration test
+# holds it equal to the emitters of bronze).
+BANK_SPAN_EMITTERS = frozenset(
+    {
+        *(f"IG0{n}" for n in (1, 2)),
+        *(f"MG0{n}" for n in (1, 2)),
+        *(f"Tomcat0{n}" for n in (1, 2, 3, 4)),
+        *(f"docker{host}" for host in ("A1", "A2", "B1", "B2")),
+    }
+)
+
+
+@dataclass(frozen=True)
+class SpanClockOffset:
+    """The spans of `component` stamped before `until` (its own clock) are available
+    `offset` later than their end: that clock ran behind the rest of the stream."""
+
+    component: str
+    until: datetime
+    offset: timedelta
+
+
+# Decision of 2026-12-16 (`.claude/decisions/storage-layout.md`, "keyed by component and
+# stamped interval"): the docker hosts stamped their spans 318 to 325 s behind every other
+# component, drifting 0.19 s an hour, from the first span of the dataset until the clock
+# change of 2021-03-05 10:52:20 UTC+8. 325 s is the largest hourly median against MG01,
+# rounded up: a corrected span is late by up to 6.7 s, never early.
+_DOCKER_CLOCK_CHANGE = datetime(2021, 3, 5, 2, 52, 20, tzinfo=UTC)
+SPAN_CLOCK_OFFSETS: tuple[SpanClockOffset, ...] = tuple(
+    SpanClockOffset(host, _DOCKER_CLOCK_CHANGE, timedelta(seconds=325))
+    for host in ("dockerA1", "dockerA2", "dockerB1", "dockerB2")
+)
+
+
+def span_clock_offset_problems(
+    offsets: Sequence[SpanClockOffset], days: Collection[date]
+) -> list[str]:
+    """Every entry of `offsets` that names no span emitter, ends outside `days` (partition
+    days) or is not positive: a typo would otherwise correct nothing, silently."""
+    problems = []
+    for entry in offsets:
+        end_day = partition_date(entry.until)
+        checks = {
+            "not a component that emits spans": entry.component not in BANK_SPAN_EMITTERS,
+            f"interval ends on {end_day}, not a dataset day": end_day not in days,
+            f"offset {entry.offset}, expected a positive duration": entry.offset <= timedelta(0),
+        }
+        problems += [f"{entry.component}: {problem}" for problem, bad in checks.items() if bad]
+    return problems
+
+
+def _span_clock_offset(event: pl.Expr) -> pl.Expr:
+    """The clock offset of each span, from its emitter and its stamped event time `event`."""
+    offset_ms = pl.lit(0)
+    for entry in SPAN_CLOCK_OFFSETS:
+        listed = (pl.col("cmdb_id") == entry.component) & (event < entry.until)
+        offset_ms = pl.when(listed).then(entry.offset // MILLISECOND).otherwise(offset_ms)
+    return pl.duration(milliseconds=offset_ms)
+
+
 def bank_availability_delay(dataset: str) -> pl.Expr | None:
     """How long after its event time a row of `dataset` becomes available; None: no such time.
 
@@ -91,6 +154,8 @@ def bank_availability_delay(dataset: str) -> pl.Expr | None:
     Apache access-log line is stamped with its request's start and written at its end; a
     line whose duration cannot be read keeps its event time (`bank_unread_delay`). Every
     other log line and container metric is known at its event time. The labels have none.
+    A span of a clock that ran behind also waits its clock offset (`SPAN_CLOCK_OFFSETS`),
+    which `bank_available_time` adds: it depends on the event time, this delay does not.
     """
     # Added to an instant, a duration takes the instant's unit: no `time_unit` is needed.
     zero = pl.duration()
@@ -98,7 +163,7 @@ def bank_availability_delay(dataset: str) -> pl.Expr | None:
         "bronze_bank_metric_app": pl.duration(minutes=1),
         "bronze_bank_metric_container": zero,
         BANK_LOG_SERVICE: pl.duration(milliseconds=_apache_duration_ms().fill_null(0)),
-        "bronze_bank_trace_span": pl.duration(milliseconds=pl.col("duration")),
+        BANK_TRACE_SPAN: pl.duration(milliseconds=pl.col("duration")),
     }
     return delays.get(dataset)
 
@@ -114,12 +179,19 @@ def bank_unread_delay(dataset: str) -> pl.Expr | None:
 
 
 def bank_available_time(dataset: str, event: pl.Expr) -> pl.Expr:
-    """The `available_time` of each row of `dataset`, from its event time `event`."""
+    """The `available_time` of each row of `dataset`, from its event time `event`.
+
+    A span also waits the clock offset of its emitter (`SPAN_CLOCK_OFFSETS`), zero unless
+    listed. It is kept out of `bank_availability_delay`, which is checked non-negative row
+    by row: a negative duration still fails, offset or not.
+    """
     delay = bank_availability_delay(dataset)
     if delay is None:
         raise DatasetContractError(
             f"{dataset}: no availability time. Expected a telemetry dataset of bronze/Bank/"
         )
+    if dataset == BANK_TRACE_SPAN:
+        delay = delay + _span_clock_offset(event)
     return (event + delay).alias(BANK_AVAILABLE_TIME)
 
 
@@ -186,7 +258,7 @@ _BANK_SPECS = (
         ("log_id",),
     ),
     _bank_spec(
-        "bronze_bank_trace_span",
+        BANK_TRACE_SPAN,
         "Bank/trace_span",
         {
             "timestamp": pl.Int64,

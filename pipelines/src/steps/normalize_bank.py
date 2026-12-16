@@ -6,8 +6,9 @@ under `bronze/labels/Bank/incident/` (`query.csv` is not ingested).
 - Source columns are kept as read; `event_time` (UTC, ms) is added from `timestamp`, whose
   unit (seconds or milliseconds) is detected per file from the magnitude of its values.
   Telemetry also gets `available_time`, the instant the row could first be known (rules:
-  `storage.datasets.bank_availability_delay`); a row without one, or known before its
-  event time (a null or negative `duration`), fails the step. An Apache access-log line
+  `storage.datasets.bank_availability_delay`, plus the clock offset of a span whose emitter's
+  clock ran behind, `SPAN_CLOCK_OFFSETS`); a row without one, or known before its event time
+  (a null or negative `duration`), fails the step. An Apache access-log line
   whose duration cannot be read keeps its event time: the step logs their count per day and
   per log name.
 - A partition holds the rows whose AVAILABLE TIME falls in its day (partition timezone; the
@@ -39,6 +40,7 @@ from storage.datasets import (
     BANK_AVAILABLE_TIME,
     BANK_EVENT_TIME,
     BANK_EVENT_TIME_TYPE,
+    MILLISECOND,
     DatasetContractError,
     bank_availability_delay,
     bank_available_time,
@@ -85,7 +87,6 @@ PLAUSIBLE_UNTIL = datetime(2021, 4, 1, tzinfo=UTC)
 # The macOS metadata file the dataset ships in its telemetry directory.
 IGNORED_ENTRIES = frozenset({".DS_Store"})
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-MILLISECOND = timedelta(milliseconds=1)
 
 
 class SourceDataError(ValueError):
