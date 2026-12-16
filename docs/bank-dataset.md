@@ -153,6 +153,9 @@ rows sit in a later day than their event time; no row lands after 03-25.
 - Whether a business KPI timestamp marks the start or the end of its minute cannot be read
   from the data: the traces are a small sample of the requests (about 5,500 root spans for
   640,000 counted requests on 03-04) and do not line up with the counts at any shift.
+  A later measure (2026-12-15, train days) qualifies "small sample": every request that
+  reaches a Tomcat is traced (1,315,039 Tomcat server spans for 1,313,146 Tomcat access-log
+  lines on 03-06). The two counts above are not reconciled with it.
 
 - The components that carry labels, the ones that log and the ones that trace are three
   different sets, and the same sets on every day: this is how the system was instrumented,

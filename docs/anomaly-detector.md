@@ -134,8 +134,9 @@ Measured on `2021_03_04` (KPI families) and from `docs/bank-dataset.md` (logs, s
   Tomcat lines, 0.65 million Apache lines, 4,887 MySQL slow-query lines, 3,842 GC lines,
   10 MySQL error lines.
 - Spans carry a duration and nothing else: no status, no operation name. Trace-based
-  detection here means latency and volume, never error codes. The traces are a sample of
-  the requests, the parent links are not clean (8% of children start before their parent
+  detection here means latency and volume, never error codes. The traces were described as a sample
+  of the requests (corrected on 2026-12-16: every request reaching a Tomcat is traced, see
+  "Step 5" in section 8), the parent links are not clean (8% of children start before their parent
   on 03-04) and the last three days have second resolution.
 
 ### 3.4 What each fault type should look like
@@ -585,7 +586,7 @@ small function behind them, so that the methods of the first wave differ by a fe
 | 2 | Robust z-score on a curated list of resource KPIs per component, agreement rule per component | How many incidents are visible on their own component, and at what false positive cost?  Measured on 2026-12-11, below, before step 1. |
 | 3 | Same with plain z-score, EWMA, CUSUM, two-window test | Does the choice of test matter, or only the aggregation? |
 | 4 | Step 2 with load normalisation; false positives by hour of day before and after | How much of the false positive count is the traffic ramps? Answered on 2026-12-15 by a reading, below: very little. Load normalisation is not built; a minimum deviation on the memory family was measured in its place. |
-| 5 | Latency series from spans and from access logs, alone and added to step 2 | Do the network faults (43% of the incidents) become detectable, and how late? |
+| 5 | Latency series from spans and from access logs, alone and added to step 2 | Do the network faults (43% of the incidents) become detectable, and how late? Measured on 2026-12-16, below, from the spans: 13 of the 23 on the tuning days, most at one minute. |
 | 6 | Twin comparison; all KPIs instead of the curated list; SPOT thresholds | Can the curated list and the tuned thresholds be replaced by something that generalises? |
 | 7 | One multivariate method per component (PCA or a forest) | Do combinations add detections that univariate tests miss? |
 | 8 | Offline, Python only: a foundation model on the business KPIs; BOCPD | A comparison column against published methods; no serving. |
@@ -759,6 +760,54 @@ Replays of 2026-12-16, new matching; the train days are in-sample for the spread
 - A second replay of 03-10 with `...-floor1` gave the same detections.
 - Open: which value to keep, and whether to make the disk I/O incidents findable on the
   disk_io family (its `sdb` series are scored on 15 to 23% of their points).
+
+### Step 5, measured on 2026-12-16
+
+Two rules read the spans (`.claude/decisions/architecture.md`, 2026-12-16), on the base
+`robust-z-z20-k3-w30-rise5-floor1`. They rest on two facts measured on the train days,
+which correct section 3.3: every request that reaches a Tomcat is traced (Tomcat server
+spans equal Tomcat access-log lines within 0.3% a day), and a span's role is readable from
+its ids (a non-numeric `span_id` is a caller's client span; a span whose parent is one is
+the callee's server span).
+
+- **The gap of a call**: client span duration minus server span duration, the time between
+  the two components: 1 to 5 ms in normal times, seconds during a network fault. Per
+  caller > callee edge and minute (at least 10 calls), an edge crosses when its mean gap
+  reaches a limit; a component is named when at least 2 crossing edges share it and no
+  other component has as many.
+- **The share of a tier**: a component's share of the server spans of its tier (the four
+  Tomcats, the two of each other kind). A robust z on the trailing 30 minutes; only drops
+  count. It covers the faults where calls stop arriving and there is no gap to measure.
+
+| experiment | gap limit | share z | tuning score (95% interval) | tuning found | on own component | tuning false positives | train score (95% interval) | train found | train false positives |
+|---|---|---|---|---|---|---|---|---|---|
+| `robust-z-z20-k3-w30-rise5-floor1` (base) | | | 38.4 (24.6 to 52.4) | 22 of 50 | 22 | 6 | 13.4 (-1.1 to 27.2) | 27 of 43 | 42 |
+| `robust-z-floor1-gap500` | 500 ms | | 57.1 (43.3 to 69.2) | 34 of 50 | 33 | 11 | 21.1 (8.1 to 32.3) | 35 of 43 | 51 |
+| `robust-z-floor1-share10` | | 10 | 47.4 (35.2 to 60.8) | 31 of 50 | 31 | 15 | 14.5 (1.5 to 26.2) | 32 of 43 | 51 |
+| `robust-z-floor1-gap500-share10` | 500 ms | 10 | 56.3 (44.4 to 68.2) | 37 of 50 | 36 | 18 | 17.8 (7.3 to 27.3) | 37 of 43 | 58 |
+| `robust-z-floor1-gap250-share5` | 250 ms | 5 | 44.9 (32.1 to 56.0) | 38 of 50 | 36 | 31 | -13.7 (-24.2 to -4.2) | 37 of 43 | 86 |
+| `robust-z-floor1-gap1000-share20` | 1000 ms | 20 | 61.3 (49.3 to 73.1) | 35 of 50 | 35 | 9 | 27.2 (15.5 to 37.4) | 36 of 43 | 48 |
+
+- **The network faults are found**: with `gap1000-share20`, 13 of the 23 of the tuning days
+  (latency 4 of 8, packet loss 9 of 15) and 9 of the 12 of the train days, where the base
+  found none. Its score on the tuning days, 61.3, is above the upper bound of the base's
+  interval (52.4); the two intervals still overlap by 3 points.
+- **The strictest setting scores best on both sets of days**: it finds 2 or 3 incidents
+  fewer than the looser ones and writes far fewer false positives (9 against 18 and 31 on
+  the tuning days). The gap carries most of the gain; the share adds incidents and, at
+  z 10, more false positives than incidents.
+- **Delay**: the median over all found incidents is 60 s on the tuning days.
+- **What is still missed on the tuning days** with `gap1000-share20` (15 of 50): 10
+  network faults, 4 disk I/O, 1 memory. By component, 8 of the 15 are on the two Apaches,
+  which have no spans.
+- The thresholds were chosen while looking at the 12 network incidents of the train days;
+  the tuning days were not read before these replays. On the train days the offline profile
+  expected about 20 false positives from the two rules at 500 ms and z 10; the replay
+  gives 16 more than the base (58 against 42).
+- A second replay of 03-10 with `gap1000-share20` gave the same detections. About 840,000
+  spans a day find no pair within 10 minutes (mostly client spans of calls to components
+  that do not trace) and are dropped.
+- Not read yet: the false positives and the misses of these experiments one by one.
 
 ### What to read in each result
 
