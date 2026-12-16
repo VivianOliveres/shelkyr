@@ -838,6 +838,68 @@ plus its duration (`.claude/decisions/storage-layout.md`, 2026-12-16).
 - A second replay of 03-10 with `...-apache03` gave the same detections.
 - Not read yet: the false positives and the misses one by one.
 
+### After the reading of step 5: disk I/O and the log gate, measured on 2026-12-16
+
+**The reading.** The errors of `robust-z-floor1-gap1000-share20-apache03` were read on the
+seven days (67 false positives, 16 misses), with an offline copy of the three network
+rules that reproduces their 76 stored detections row for row.
+
+- All 10 false positives of `log_count_drop` are the log collection stopping (every log
+  file of a day ends at 23:55; all logs stop at 19:06 on 03-04), not faults.
+- 8 of the 9 false positives of `edge_gap` and `tier_share` look like real unlabelled
+  events; 6 are a docker host silent for 5 to 6 minutes while its twin serves the tier
+  (judged on span counts and the business KPIs only). The ninth names a bystander
+  (`MG01`) during a 25-minute system-wide slowdown on 03-10.
+- All 28 network incidents found are matched by a network rule on their own component;
+  none by another family or by chance. Median delay 60 s for `edge_gap` and `tier_share`,
+  90 s for `log_count_drop`.
+- The 7 network misses have 6 different causes (a share z of -17 or -18 against -20, 8
+  calls against 10, a reference under 100 lines, a second Apache incident 17 minutes
+  after the first inside the 15-minute quiet period, one incident visible on no series);
+  no single change recovers more than 2, each at the price of as many false positives.
+- The 12 "high disk I/O read usage" incidents all show a jump of
+  `LOCALDISK-sdb_DSKReadWrite` by a factor of 380 to 23,000 within 6 minutes; the z family
+  failed on its agreement of 3 (the other `sdb` series report every 4 minutes on Tomcats
+  and MGs, `DSKRead` has a constant zero reference, 5 of the 12 are write-dominated).
+  This corrects "scored on 15 to 23% of their points" above: measured here, 78 to 88% for
+  `DSKReadWrite` and 28 to 35% for the 4-minute series.
+
+**Two changes** (`.claude/decisions/architecture.md`, 2026-12-16): disk I/O leaves the z
+families for a second rise rule on `LOCALDISK-sdb_DSKReadWrite` (a rise of `rise_min`
+within 5 minutes), and `log_count_drop` gets a gate: a minute is not judged when the
+Tomcat access log has fallen to less than half of what the Tomcat server spans did.
+
+| experiment | disk I/O rise | gate | tuning score (95% interval) | tuning found | tuning false positives | train score (95% interval) | train found | train false positives |
+|---|---|---|---|---|---|---|---|---|
+| `...-share20-apache03` (base) | z family | no | 65.5 (53.7 to 75.5) | 39 of 50 | 13 | 25.2 (14.6 to 34.0) | 38 of 43 | 54 |
+| `...-apache03-rw20k` | 20,000 | no | 70.5 (60.5 to 78.6) | 43 of 50 | 16 | 28.8 (20.8 to 35.2) | 40 of 43 | 55 |
+| `...-apache03-rw50k` | 50,000 | no | 71.5 (61.5 to 79.6) | 43 of 50 | 15 | 29.9 (22.0 to 36.3) | 40 of 43 | 54 |
+| `...-apache03-rw20k-gate` | 20,000 | yes | 74.2 (64.2 to 82.3) | 43 of 50 | 12 | 35.4 (27.4 to 41.8) | 40 of 43 | 49 |
+| `...-apache03-rw50k-gate` | 50,000 | yes | 75.2 (65.2 to 83.3) | 43 of 50 | 11 | 36.5 (28.5 to 42.9) | 40 of 43 | 48 |
+
+- **Disk I/O is found**: 8 of 8 on the tuning days and 4 of 4 on the train days, all on
+  their own component, at both values. The replays give the offline estimates to the
+  decimal (70.51 and 28.78 at 20,000).
+- **The gate removes the log ends and nothing else**: 4 false positives on the tuning
+  days and 6 on the train days, with the same incidents found and the same excluded
+  detections.
+- **50,000 against 20,000**: one false positive less on each set of days (the nightly
+  Tomcat write), nothing lost.
+- With `...-rw50k-gate`, every incident found is found on its own component (43 of 43
+  and 40 of 40). Still missed on the tuning days (7 of 50): 6 network, 1 memory; on the
+  train days (3 of 43): 2 memory, 1 packet loss.
+- Each step is inside the interval of the one before; the whole path from the base of
+  step 5 (38.4, interval 24.6 to 52.4) to 75.2 (65.2 to 83.3) is not.
+- The false positives of the disk I/O rise have the shape of the labelled faults (the
+  same volume peak and I/O wait; 5 of them on 03-05): probably unlabelled faults. The
+  train days would score higher with no disk I/O rule at all (estimate 35.7 against 28.8
+  before the gate); the rule is kept on the owner's decision.
+- A second replay of 03-10 with `...-rw50k-gate` gave the same detections.
+- Found by the reading and not fixed: on 03-04 the docker hosts' span timestamps run
+  about 5 minutes 20 seconds behind their callers (the other six days are within
+  milliseconds), so in a replay of that day their spans are available about 5 minutes
+  early. The eval days were not checked.
+
 ### What to read in each result
 
 Beyond the three metrics of rule 6:
