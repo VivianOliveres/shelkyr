@@ -319,6 +319,9 @@ days with a robust regression, and test the residual.
 09:10 the system serves 2,000 requests a minute: expected 39%. Observed 41%: nothing.
 Observed 75%: a residual of +36 points. At 04:00 with 10 requests a minute, expected 5%:
 an observed 40% is flagged although 40% is an ordinary daytime value.
+(The numbers of this example are illustrative. Measured on the train days on 2026-12-15: a
+Tomcat's CPU sits near 25% and gains about 1 point per 1,000 requests a minute, so the load
+explains 2 to 3 points at the daily peak: see "Step 4" in section 8.)
 *For*: needs no season, only pairs of (load, value), so the few train days are enough; it
 removes the ramps and the half-load day in one stroke; it turns a contextual anomaly into
 a point anomaly; ratios such as CPU per request are readable evidence for the explainer.
@@ -581,7 +584,7 @@ small function behind them, so that the methods of the first wave differ by a fe
 | 1 | Robust z-score and CUSUM on the business KPIs only | **How many incidents are visible from the user side at all?** The ceiling of symptom-first detection, per reason and per component kind. |
 | 2 | Robust z-score on a curated list of resource KPIs per component, agreement rule per component | How many incidents are visible on their own component, and at what false positive cost?  Measured on 2026-12-11, below, before step 1. |
 | 3 | Same with plain z-score, EWMA, CUSUM, two-window test | Does the choice of test matter, or only the aggregation? |
-| 4 | Step 2 with load normalisation; false positives by hour of day before and after | How much of the false positive count is the traffic ramps? |
+| 4 | Step 2 with load normalisation; false positives by hour of day before and after | How much of the false positive count is the traffic ramps? Answered on 2026-12-15 by a reading, below: very little. Load normalisation is not built; a minimum deviation on the memory family was measured in its place. |
 | 5 | Latency series from spans and from access logs, alone and added to step 2 | Do the network faults (43% of the incidents) become detectable, and how late? |
 | 6 | Twin comparison; all KPIs instead of the curated list; SPOT thresholds | Can the curated list and the tuned thresholds be replaced by something that generalises? |
 | 7 | One multivariate method per component (PCA or a forest) | Do combinations add detections that univariate tests miss? |
@@ -711,6 +714,51 @@ below are scored with the new matching.
   change is not shown to be better or worse. The train days carry the day without incident
   and most of the nightly false positives.
 - A second replay of 03-10 gave the same detections.
+
+### Step 4, read and measured on 2026-12-15 and 2026-12-16
+
+**The reading.** The 62 false positives of `robust-z-z20-k3-w30-rise5` (53 train, 9 tuning)
+were read one by one, offline, with a Python copy of the detector that reproduces every
+stored detection. The classes rest on thresholds chosen for the reading, and "large move"
+on the size of the move alone (no log or trace was read).
+
+| class | train | tuning | examples |
+|---|---|---|---|
+| large move on several series, no traffic or clock cause | 22 | 4 | `Tomcat02` CPU up 12 to 74 points on 5 days; disk bursts on the apaches up to 99% busy; the 2 unlabelled disk fills |
+| the traffic changing by a factor of 1.5 or more in 30 minutes | 15 | 1 | 11 on 03-05, when the load comes back from zero |
+| the same component and family at the same clock time on 2 days or more | 8 | 4 | Tomcat cache drop at 01:00; `Mysql01` and `apache02` at 23:53 to 23:55 on 4 of the 7 days |
+| small move on a quiet series, no cause | 8 | 0 | a CPU series moving 0.85 points against a 30-minute scale of 0.035 |
+
+- 03-05 carries 27 of the 53 train false positives; memory is the largest family (27 of 62).
+- **Load normalisation would remove about 3 of the 53 train false positives and none on the
+  tuning days** (estimate). The CPU series do follow the request count (Spearman 0.77 to
+  0.97 for most kinds), but the load explains 2 to 3 points of a Tomcat's CPU and the false
+  positives move 10 to 70. The memory series and the disk spikes do not follow the load.
+  It is not built (`.claude/decisions/architecture.md`, 2026-12-15).
+
+**The minimum deviation, measured.** A series of the memory family deviates only when its
+z reaches `z_min` and its move is at least `spreads` times its spread over the four train
+days (the normal state `series-spread-train-v2`, fitted by the step `fit_series_spread`).
+Replays of 2026-12-16, new matching; the train days are in-sample for the spread.
+
+| experiment | spreads | tuning score (95% interval) | tuning found | tuning false positives | train score (95% interval) | train found | train false positives |
+|---|---|---|---|---|---|---|---|
+| `robust-z-z20-k3-w30-rise5` | none | 37.4 (23.5 to 51.3) | 23 of 50 | 9 | 7.6 (-5.9 to 20.7) | 30 of 43 | 53 |
+| `...-rise5-floor05` | 0.5 | 35.4 (21.6 to 49.4) | 22 of 50 | 9 | 8.9 (-5.6 to 22.8) | 27 of 43 | 46 |
+| `...-rise5-floor1` | 1 | 38.4 (24.6 to 52.4) | 22 of 50 | 6 | 13.4 (-1.1 to 27.2) | 27 of 43 | 42 |
+| `...-rise5-floor2` | 2 | 37.4 (23.5 to 51.4) | 21 of 50 | 5 | 12.3 (-1.1 to 26.1) | 25 of 43 | 39 |
+
+- **Every difference is inside the intervals**: no value is shown to be better than none.
+  At 1 spread the false positives go from 9 to 6 on the tuning days and from 53 to 42 on
+  the train days, for 1 and 3 found incidents lost.
+- **What is lost at 1 spread** is "high disk I/O read usage" (5 to 4 of 8 on the tuning
+  days, 4 to 2 of 4 on the train days): Tomcat incidents that were found only through a
+  small memory move, of the same size as the nightly cache drop. The third train loss is
+  a network latency incident on `Tomcat04` that had been credited to `Tomcat01`'s 01:00
+  cache drop.
+- A second replay of 03-10 with `...-floor1` gave the same detections.
+- Open: which value to keep, and whether to make the disk I/O incidents findable on the
+  disk_io family (its `sdb` series are scored on 15 to 23% of their points).
 
 ### What to read in each result
 
