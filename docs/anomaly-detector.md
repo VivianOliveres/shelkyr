@@ -963,6 +963,47 @@ then set the frame of the detector
 - The days keep their roles: chosen on the train days, checked on the tuning days,
   validated on the eval days.
 
+### The rule levels, measured on 2026-12-17
+
+The search the frame asked for was run offline first (2026-12-16, train and tuning days
+only): 121,412 rules (metric, algorithm, threshold) per component. Chosen on the train
+days they score 94.9 there and 38.0 on the tuning days: with 0 to 3 incidents per
+component and reason, a rule chosen from the incidents memorises them (a random 17-minute
+normal window already triggers about 200 rules). The rules kept are therefore the ones an
+on-duty engineer would write, with levels placed at the 99.9th percentile of each series'
+normal period on the train days (`pipelines/src/steps/fit_rule_levels.py`, version
+`rule-levels-train-v2`), never on incidents
+(`.claude/decisions/architecture.md`, 2026-12-16, "The detector becomes a rule table per
+component type").
+
+Replayed on the day scenarios, one build (0.1.0+912f1a539699):
+
+| experiment | days | score (95% CI) | found | false positives (per hour) | duplicates | excluded | delay median / p90 |
+|---|---|---|---|---|---|---|---|
+| frozen `robust-z-...-gate` | train | 36.4 (28.5 to 42.9) | 40/43 | 48 (0.59) | 2 | 20 | 120 s / 366 s |
+| frozen `robust-z-...-gate` | tuning | 75.2 (65.2 to 83.3) | 43/50 | 11 (0.23) | 5 | 16 | 60 s / 180 s |
+| `rule-levels-v2` | train | 48.5 (35.1 to 60.1) | 31/43 | 19 (0.23) | 2 | 12 | 180 s / 300 s |
+| `rule-levels-v2` | tuning | 71.5 (60.2 to 81.5) | 41/50 | 9 (0.19) | 12 | 16 | 180 s / 300 s |
+| `rule-levels-v2-memory` | train | 38.0 (28.8 to 45.1) | 39/43 | 44 (0.54) | 8 | 22 | 180 s / 312 s |
+| `rule-levels-v2-memory` | tuning | 71.0 (61.1 to 80.5) | 43/50 | 14 (0.29) | 17 | 22 | 180 s / 300 s |
+
+- `rule-levels-v2`: CPU use and JVM CPU load above their level for 3 readings, the inbound
+  client-minus-server gap above its level and the tier share under its level for 3
+  readings (Tomcat, MG), and the frozen disk rises and Apache log count drop.
+  `rule-levels-v2-memory` adds the rise of the non-cache memory percentage (all types) and
+  of the JVM non-heap memory (MG, IG).
+- The replays give exactly the offline estimates. On the tuning days the three detectors
+  are inside each other's interval; the frozen one was tuned on those days and scored 29.8
+  on the eval days, the rule levels take nothing from the tuning days.
+- The memory rules find 8 more train incidents (all 5 OOM, 6 of 7 memory) and 2 more on
+  tuning, for 25 and 5 more false positives.
+- Still missed with the memory rules: on train, 2 high CPU on `IG02`, 1 memory on
+  `Mysql02`, 1 packet loss on `MG02`; on tuning, 3 on `IG02` and 3 on `apache02` (2 high
+  CPU, 1 latency, 3 packet loss among them) and the memory incident of `Mysql01`.
+- The alerts come later than the frozen detector's (median 180 s against 60 to 120 s): a
+  level must hold for 3 readings.
+- The eval days have not been scored with these experiments.
+
 ### What to read in each result
 
 Beyond the three metrics of rule 6:
