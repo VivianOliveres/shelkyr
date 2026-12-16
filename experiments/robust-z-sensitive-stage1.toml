@@ -1,0 +1,76 @@
+# The sensitive first stage of study B, .claude/decisions/architecture.md, 2026-12-16 ("The
+# next detector is chosen from two offline studies..."): the frozen experiment
+# robust-z-floor1-gap1000-share20-apache03-rw50k-gate with every threshold lowered, so that it
+# misses less and fires more. It is not a candidate to ship: its detections are the input of an
+# offline study that measures which second signal confirms them.
+# Lowered: z_min 20 -> 10 (z families and tier share), agreeing_series 3 -> 2, disk space rise
+# 5 -> 2.5, disk I/O rise 50,000 -> 20,000, memory minimum deviation 1 -> 0.5 spread, edge gap
+# 1,000 -> 500 ms, Apache log ratio 0.3 -> 0.5. Windows, episodes and the gate are unchanged.
+# A file that has replay runs is not edited: a changed value is a new file.
+
+[detector]
+algorithm = "robust_z"
+z_min = 10.0
+agreeing_series = 2
+agreement_minutes = 3
+window_minutes = 30
+min_history_minutes = 30
+min_points = 10
+quiet_minutes = 15
+episode_key = "component_family"
+
+[detector.families]
+cpu = ["CPU_CPU_CPUUserTime", "CPU_CPU_CPUCpuUtil", "CPU_CPU_CPULoad", "_JVM_CPULoad"]
+memory = ["MEMORY_MEMORY_UserMem", "MEMORY_MEMORY_NoCacheMemPerc", "MEMORY_MEMORY_CacheMem", "MEMORY_MEMORY_MEMUsedMemPerc"]
+
+[[detector.rise]]
+family = "disk_space"
+suffix = "_FSCapacity"
+rise_min = 2.5
+within_minutes = 5
+
+[[detector.rise]]
+family = "disk_io"
+suffix = "LOCALDISK-sdb_DSKReadWrite"
+rise_min = 20000.0
+within_minutes = 5
+
+[detector.min_deviation]
+families = ["memory"]
+spreads = 0.5
+normal_state = "series-spread-train-v2"
+
+[detector.edge_gap]
+family = "network"
+limit_ms = 500.0
+min_calls = 10
+min_edges = 2
+pairing_minutes = 10
+
+[detector.tier_share]
+family = "network"
+z_min = 10.0
+window_minutes = 30
+min_points = 10
+min_tier_spans = 20
+
+[detector.tier_share.tiers]
+IG = ["IG01", "IG02"]
+MG = ["MG01", "MG02"]
+Tomcat = ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]
+dockerA = ["dockerA1", "dockerA2"]
+dockerB = ["dockerB1", "dockerB2"]
+
+[detector.log_count_drop]
+family = "network"
+log_name = "apache_access_log"
+components = ["apache01", "apache02"]
+ratio = 0.5
+min_reference = 100.0
+window_minutes = 30
+min_points = 10
+
+[detector.log_count_drop.gate]
+log_name = "localhost_access_log"
+components = ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]
+ratio = 0.5

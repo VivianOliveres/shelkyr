@@ -726,3 +726,34 @@ positives and 2 duplicates go, no match and no excluded detection is lost.
   are motivated by tuning-day misses.
 **Open**: the tuning days were read before the gate was designed, so their column is not
 an independent check of it.
+
+## 2026-12-16: The next detector is chosen from two offline studies on the train and tuning days, before any Rust is written
+
+**Problem**: the frozen detector scores 75.2 on the tuning days and 29.8 on the eval days
+(`.claude/decisions/evaluation.md`, 2026-12-16): its hand-set thresholds were fitted to the
+days they were chosen on. The owner drops the explainer for now ("the detector is way too
+bad") and wants every incident found and the false positives reduced. Two directions are
+open and each costs days of Rust: a detector that fits its own thresholds (twin
+comparison, SPOT thresholds), and a sensitive first stage confirmed by a second signal.
+**Decided** (proposed by Claude, approved by the owner on 2026-12-16): both are studied
+offline in Python, in parallel, read-only, on the train and tuning days, with every value
+computed from data at or before its minute and thresholds fitted on train days only.
+- Study A: twin differences (`Tomcat01` against `Tomcat02`, `MG01` against `MG02`...) and
+  a limit per series fitted on the train days from its own tail (SPOT).
+- Study B: the current detector replayed with lowered thresholds
+  (`experiments/robust-z-sensitive-stage1.toml`) as the first stage; the study measures
+  which second signal (business KPIs, a twin, a trace rule) confirms its detections.
+- Then A+B as a third offline run. Each reports found incidents, false positives and the
+  score through `pipelines/src/scoring/detection.py`.
+The offline numbers are estimates that rank the options: the one kept is built in Rust and
+only its replay gives a reported number. The eval days stay closed.
+**Rejected**:
+- Building both in Rust in parallel: one writer per tree, and one build would be thrown
+  away.
+- Opening 03-23 (8 of the 15 eval misses, 15 of the 30 false positives) to read its
+  errors first: the owner's call ("not the right answer now"); kept as a later option, as
+  long as 03-23 is not opened.
+- More tuning of the frozen detector's thresholds: the eval score says it does not
+  generalise.
+**Open**: which study wins, and whether the three tuning days, already used for some forty
+choices, can still separate the options; train and tuning are reported side by side.
