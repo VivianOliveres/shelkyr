@@ -809,6 +809,35 @@ the callee's server span).
   that do not trace) and are dropped.
 - Not read yet: the false positives and the misses of these experiments one by one.
 
+### Step 5, the Apaches: measured on 2026-12-16
+
+The Apaches have no spans. A third network rule reads their access log
+(`.claude/decisions/architecture.md`, 2026-12-16): per Apache and minute, the number of
+access-log lines; it deviates when the median of the last 30 minutes is at least 100 lines
+and the minute's count is at most a ratio of that median. It needed bronze corrected
+first: an Apache line is stamped at its request's start and is now available at that time
+plus its duration (`.claude/decisions/storage-layout.md`, 2026-12-16).
+
+| experiment | ratio | tuning score (95% interval) | tuning found | on own component | tuning false positives | train score (95% interval) | train found | train false positives |
+|---|---|---|---|---|---|---|---|---|
+| `robust-z-floor1-gap1000-share20` (base) | | 61.3 (49.3 to 73.1) | 35 of 50 | 35 | 9 | 27.2 (15.5 to 37.4) | 36 of 43 | 48 |
+| `...-share20-apache03` | 0.3 | 65.5 (53.7 to 75.5) | 39 of 50 | 39 | 13 | 25.2 (14.6 to 34.0) | 38 of 43 | 54 |
+| `...-share20-apache05` | 0.5 | 61.5 (51.4 to 71.4) | 40 of 50 | 40 | 19 | 21.4 (11.6 to 29.6) | 39 of 43 | 59 |
+
+- **Four more incidents on the tuning days at ratio 0.3**, all network faults on the
+  Apaches (`apache01` 5 of 5, `apache02` 3 of 7; the base had 3 and 1): network latency
+  5 of 8, packet loss 12 of 15. On the train days, 2 more (all 12 network incidents but
+  one are now found).
+- **The cost is 4 false positives on the tuning days and 6 on the train days.** The score
+  rises by 4 points on the tuning days and falls by 2 on the train days: both inside the
+  intervals. Ratio 0.5 finds one incident more and writes 6 more false positives.
+- **Still missed on the tuning days** at ratio 0.3 (11 of 50): 6 network, 4 disk I/O,
+  1 memory.
+- The bronze correction moved no other result: on each of the seven days the detections
+  of the other rules are the same as the base's, row for row.
+- A second replay of 03-10 with `...-apache03` gave the same detections.
+- Not read yet: the false positives and the misses one by one.
+
 ### What to read in each result
 
 Beyond the three metrics of rule 6:
