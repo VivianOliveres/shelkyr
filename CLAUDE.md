@@ -31,6 +31,22 @@ future**, and a simple method measured honestly beats a clever one measured loos
 | candidate | one (component, reason, time) root cause proposed by the explainer, with its evidence |
 | backtest | a replay of labelled days scored against `record.csv` |
 
+## What the detector is aiming at
+
+- **The model is the alerting practice of the Google SRE workbook**, as a Prometheus and
+  Grafana set-up would apply it: explicit alert rules, with "is a labelled incident of
+  `record.csv`" in place of "impacts the customer".
+- **Component first, then source.** The detection is decomposed by component, then by
+  metric of each source (CPU, memory, disk, network, logs, traces); for each, the algorithm
+  (a static or a moving threshold) and the threshold are the ones that find the component's
+  incidents with the fewest false positives. Never one threshold for every component.
+- **The target is every incident found and, if possible, no false positive.** Say how far a
+  result is from that target; a gain over the previous score is not the goal.
+- Where the labels are too few to choose a rule, propose what an on-duty engineer would
+  set and mark it as the owner's decision.
+
+The decision and what it replaced: `.claude/decisions/architecture.md`, 2026-12-16.
+
 ## Components
 
 | component | location | run |

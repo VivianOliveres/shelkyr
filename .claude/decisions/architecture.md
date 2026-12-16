@@ -791,3 +791,22 @@ so a choice per component can rest on one incident; the search reports how many 
 each choice rests on, and falls back to the component type where a component has none.
 The eval days were scored once (`.claude/decisions/evaluation.md`, 2026-12-16): scoring
 them again is the owner's grant at that time.
+
+## 2026-12-16: The detector's target is every incident found and, if possible, no false positive, as an SRE-workbook alert set would give
+
+**Problem**: results were read against the previous score (a gain of a few points), which
+let a detector that misses incidents and fires on normal periods pass as progress, and hid
+what the owner expects from it.
+**Decided** (the owner, 2026-12-16): the detector reflects the alerting practice of the
+Google SRE workbook, the result a Prometheus and Grafana set-up would be expected to give:
+explicit rules per component, then per metric of each source, each with the algorithm and
+threshold that suit that component. The target is all labelled incidents found and, if
+possible, no false positive. Where a component has too few labelled incidents of a reason
+to choose (0 to 2 on the train days), the rule is set by good sense, what an on-duty
+engineer would write, and is the owner's decision. Stated in `CLAUDE.md` ("What the
+detector is aiming at") and in `docs/anomaly-detector.md`, section 8.
+**Rejected**:
+- Judging a change by its gain over the previous score alone.
+**Open**: a false positive is a detection that neither the labels nor the exclusions
+explain, and the readings of 2026-12-16 show many are real unlabelled faults; whether
+"no false positive" is reached by rules or by a longer exclusion list is not decided.

@@ -937,6 +937,32 @@ which moved the train score from 36.46 to 36.44 and nothing else.
 - A second replay of 03-10 with the final build gave the same detections as before the
   bronze correction.
 
+### The frame from 2026-12-16: one set of alert rules per component
+
+After the eval score, two offline studies on the train and tuning days (a confirmation
+stage over a sensitive first stage; twin comparison and SPOT limits) showed no gain over
+the frozen detector on the tuning days: 74.6 and 74.1 against 75.2, inside the interval.
+Both showed that what works depends on the component type and on the source. The owner
+then set the frame of the detector
+(`.claude/decisions/architecture.md`, 2026-12-16, the last two entries):
+
+- **The model is the alerting practice of the Google SRE workbook**, as a
+  Prometheus and Grafana set-up would apply it: explicit alert rules, each a metric, a
+  static or moving threshold and a duration. Where the workbook alerts on what impacts the
+  customer, this detector alerts on what `record.csv` labels as an incident.
+- **The detection is decomposed by component, then by source** (CPU, memory, disk,
+  network, logs and traces). For each component and each metric of a source, the search is
+  for the algorithm and the threshold that find its labelled incidents with the fewest
+  false positives. The earlier detector went the other way (one rule per source, the same
+  threshold for every component).
+- **The target is every incident found and, if possible, no false positive.** A result is
+  read against that target, not only against the previous score.
+- **Where the labels are too few to choose** (a component often has 0 to 2 incidents of a
+  reason on the train days), the rule is the one an on-duty engineer would write, with its
+  level placed from the normal behaviour of the series; the data only checks what it costs.
+- The days keep their roles: chosen on the train days, checked on the tuning days,
+  validated on the eval days.
+
 ### What to read in each result
 
 Beyond the three metrics of rule 6:
