@@ -24,8 +24,10 @@
 //!   marker judges nothing (the replay contract): the minute still open at the end of a run is
 //!   never judged.
 //!
-//! The decisions go through the episodes of the method (`robust_z.rs`). Nothing here reads the
-//! wall clock; the maps are ordered.
+//! The decisions go through the episodes of the method (`robust_z.rs`). The count of a tier's
+//! server spans in a minute (`TierCounts`) is also what the tier share of the rule levels reads
+//! (`rule_levels.rs`): one definition of the count. Nothing here reads the wall clock; the maps
+//! are ordered.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -86,7 +88,7 @@ impl TryFrom<RawTierShare> for TierShareParams {
             window_minutes: count(&raw.window_minutes, "tier_share.window_minutes", 1)?,
             min_points: count(&raw.min_points, "tier_share.min_points", 2)?,
             min_tier_spans: count(&raw.min_tier_spans, "tier_share.min_tier_spans", 1)?,
-            tiers: tiers(&raw.tiers)?,
+            tiers: tiers(&raw.tiers, "tier_share.tiers")?,
         };
         if params.min_points > params.window_minutes {
             return Err(ParamsError::PointsAboveWindow {
@@ -99,29 +101,35 @@ impl TryFrom<RawTierShare> for TierShareParams {
     }
 }
 
-/// The tiers as written: a table of names to lists of two component names or more, none
-/// empty, none in two tiers nor twice in one.
-fn tiers(value: &Json) -> Result<BTreeMap<String, Vec<String>>, ParamsError> {
-    let table = value
-        .as_object()
-        .ok_or_else(|| ParamsError::TiersForm(value.to_string()))?;
+/// The tiers as written at `key`: a table of names to lists of two component names or more,
+/// none empty, none in two tiers nor twice in one. The tier share rule's, and the rule
+/// levels' (`rule_levels.rs`).
+pub(crate) fn tiers(
+    value: &Json,
+    key: &'static str,
+) -> Result<BTreeMap<String, Vec<String>>, ParamsError> {
+    let table = value.as_object().ok_or_else(|| ParamsError::TiersForm {
+        key,
+        found: value.to_string(),
+    })?;
     if table.is_empty() {
-        return Err(ParamsError::NoTier);
+        return Err(ParamsError::NoTier(key));
     }
     let tiers = table
         .iter()
-        .map(|(tier, members)| Ok((tier.clone(), members_of(tier, members)?)))
+        .map(|(tier, members)| Ok((tier.clone(), members_of(key, tier, members)?)))
         .collect::<Result<BTreeMap<String, Vec<String>>, ParamsError>>()?;
     check_one_tier_each(&tiers)?;
     Ok(tiers)
 }
 
-/// The members of `tier`: two names or more, none empty.
-fn members_of(tier: &str, members: &Json) -> Result<Vec<String>, ParamsError> {
+/// The members of `tier` of the tiers at `key`: two names or more, none empty.
+fn members_of(key: &'static str, tier: &str, members: &Json) -> Result<Vec<String>, ParamsError> {
     if tier.is_empty() {
-        return Err(ParamsError::UnnamedTier);
+        return Err(ParamsError::UnnamedTier(key));
     }
     let form = || ParamsError::TierForm {
+        key,
         tier: tier.to_owned(),
         found: members.to_string(),
     };
@@ -134,8 +142,12 @@ fn members_of(tier: &str, members: &Json) -> Result<Vec<String>, ParamsError> {
         .collect::<Option<Vec<String>>>()
         .ok_or_else(form)?;
     match names.as_slice() {
-        [] => Err(ParamsError::EmptyTier(tier.to_owned())),
+        [] => Err(ParamsError::EmptyTier {
+            key,
+            tier: tier.to_owned(),
+        }),
         [only] => Err(ParamsError::OneMemberTier {
+            key,
             tier: tier.to_owned(),
             component: only.clone(),
         }),
@@ -184,15 +196,125 @@ fn member_indices(tiers: &BTreeMap<String, Vec<String>>) -> Vec<(String, Vec<usi
         .collect()
 }
 
-/// One component of a tier.
+/// One tier in a closed minute: its index in the tiers, each member's server spans (member
+/// index, spans), in the order listed, and their sum.
 #[derive(Clone, Debug, PartialEq)]
-struct Member {
-    name: String,
-    /// Its server spans in the open minute.
-    spans: u32,
-    /// (minute start, share) of its valid minutes, in increasing minute, none older than the
-    /// window before the latest judged.
-    history: VecDeque<(i64, f64)>,
+pub(crate) struct TierMinute {
+    pub(crate) tier: usize,
+    pub(crate) members: Vec<(usize, u32)>,
+    pub(crate) tier_spans: u32,
+}
+
+/// The server spans each member of each tier serves in the open minute: what the tier share
+/// rule judges and what the tier share of the rule levels reads (`rule_levels.rs`). One
+/// definition of the count.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TierCounts {
+    /// (tier name, its members as indices in `names`), in name order.
+    tiers: Vec<(String, Vec<usize>)>,
+    /// Every member, tier after tier, as listed.
+    names: Vec<String>,
+    member_of: BTreeMap<String, usize>,
+    /// The server spans of each member in the open minute.
+    spans: Vec<u32>,
+    /// The start of the minute the spans are counted in; None before the first span after a
+    /// closed minute.
+    minute: Option<i64>,
+}
+
+impl TierCounts {
+    pub(crate) fn new(tiers: &BTreeMap<String, Vec<String>>) -> Self {
+        let names: Vec<String> = tiers.values().flatten().cloned().collect();
+        let member_of = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name.clone(), index))
+            .collect();
+        Self {
+            tiers: member_indices(tiers),
+            spans: vec![0; names.len()],
+            names,
+            member_of,
+            minute: None,
+        }
+    }
+
+    /// `span`, read at `clock_ms`: counted when it is a server span of a member.
+    pub(crate) fn read(&mut self, span: &TraceSpan, clock_ms: i64) {
+        if !span.is_server() {
+            return;
+        }
+        let Some(index) = self.member_of.get(&span.cmdb_id) else {
+            return;
+        };
+        self.minute.get_or_insert(minute_of(clock_ms));
+        if let Some(spans) = self.spans.get_mut(*index) {
+            *spans = spans.saturating_add(1);
+        }
+    }
+
+    /// The open minute and every tier's counts in it, in the order of the tiers' names, when
+    /// `clock_ms` has reached its end; the counts start again from 0.
+    pub(crate) fn close(&mut self, clock_ms: i64) -> Option<(i64, Vec<TierMinute>)> {
+        let minute = self
+            .minute
+            .filter(|minute| clock_ms >= minute.saturating_add(MS_PER_MINUTE))?;
+        self.minute = None;
+        let spans = std::mem::replace(&mut self.spans, vec![0; self.names.len()]);
+        let tiers = self
+            .tiers
+            .iter()
+            .enumerate()
+            .map(|(tier, (_, members))| {
+                let members: Vec<(usize, u32)> = members
+                    .iter()
+                    .map(|index| (*index, spans.get(*index).copied().unwrap_or(0)))
+                    .collect();
+                let tier_spans = members
+                    .iter()
+                    .map(|(_, spans)| *spans)
+                    .fold(0_u32, u32::saturating_add);
+                TierMinute {
+                    tier,
+                    members,
+                    tier_spans,
+                }
+            })
+            .collect();
+        Some((minute, tiers))
+    }
+
+    pub(crate) fn tier_name(&self, tier: usize) -> &str {
+        self.tiers.get(tier).map_or("", |(name, _)| name.as_str())
+    }
+
+    pub(crate) fn member_name(&self, member: usize) -> &str {
+        self.names.get(member).map_or("", String::as_str)
+    }
+
+    /// The number of members, the indices `close` names running from 0 under it.
+    fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// The index of member `component`; None for a component of no tier.
+    #[cfg(test)]
+    fn index_of(&self, component: &str) -> Option<usize> {
+        self.member_of.get(component).copied()
+    }
+
+    /// The open minute and the spans each member holds in it, members with none left out.
+    #[cfg(test)]
+    fn open_spans(&self) -> (Option<i64>, Vec<(&str, u32)>) {
+        let spans = self
+            .names
+            .iter()
+            .zip(&self.spans)
+            .filter(|(_, spans)| **spans > 0)
+            .map(|(name, spans)| (name.as_str(), *spans))
+            .collect();
+        (self.minute, spans)
+    }
 }
 
 /// A share of a member in a judged minute.
@@ -209,122 +331,78 @@ pub(crate) struct TierShare {
     params: TierShareParams,
     window_ms: i64,
     min_points: usize,
-    /// (tier name, its members as indices in `members`), in name order.
-    tiers: Vec<(String, Vec<usize>)>,
-    members: Vec<Member>,
-    member_of: BTreeMap<String, usize>,
-    /// The start of the minute the spans are counted in; None before the first span after a
-    /// judged minute.
-    minute: Option<i64>,
+    counts: TierCounts,
+    /// Per member, as `counts` numbers them: (minute start, share) of its valid minutes, in
+    /// increasing minute, none older than the window before the latest judged.
+    history: Vec<VecDeque<(i64, f64)>>,
 }
 
 impl TierShare {
     pub(crate) fn new(params: &TierShareParams) -> Self {
-        let members: Vec<Member> = params
-            .tiers
-            .values()
-            .flatten()
-            .map(|name| Member {
-                name: name.clone(),
-                spans: 0,
-                history: VecDeque::new(),
-            })
-            .collect();
-        let member_of = members
-            .iter()
-            .enumerate()
-            .map(|(index, member)| (member.name.clone(), index))
-            .collect();
+        let counts = TierCounts::new(&params.tiers);
         Self {
             params: params.clone(),
             window_ms: i64::from(params.window_minutes) * MS_PER_MINUTE,
             // A u32 fits a usize on every target this service builds for.
             min_points: usize::try_from(params.min_points).unwrap_or(usize::MAX),
-            tiers: member_indices(&params.tiers),
-            members,
-            member_of,
-            minute: None,
+            history: vec![VecDeque::new(); counts.len()],
+            counts,
         }
     }
 
     /// The decisions on the open minute when `clock_ms` has reached its end.
     pub(crate) fn advance(&mut self, clock_ms: i64) -> Vec<Decision> {
-        let Some(minute) = self
-            .minute
-            .filter(|minute| clock_ms >= minute.saturating_add(MS_PER_MINUTE))
-        else {
+        let Some((minute, tiers)) = self.counts.close(clock_ms) else {
             return Vec::new();
         };
-        self.minute = None;
-        let mut decisions = Vec::new();
-        for tier in 0..self.tiers.len() {
-            decisions.extend(self.judge(tier, minute));
-        }
-        for member in &mut self.members {
-            member.spans = 0;
-        }
-        decisions
+        tiers
+            .iter()
+            .flat_map(|tier| self.judge(tier, minute))
+            .collect()
     }
 
     /// `span`, read at `clock_ms`: counted when it is a server span of a member.
     pub(crate) fn read(&mut self, span: &TraceSpan, clock_ms: i64) {
-        if !span.is_server() {
-            return;
-        }
-        let Some(index) = self.member_of.get(&span.cmdb_id) else {
-            return;
-        };
-        self.minute.get_or_insert(minute_of(clock_ms));
-        if let Some(member) = self.members.get_mut(*index) {
-            member.spans = member.spans.saturating_add(1);
-        }
+        self.counts.read(span, clock_ms);
     }
 
-    /// The decisions on tier `tier` in `minute`: none when the minute is not valid.
-    fn judge(&mut self, tier: usize, minute: i64) -> Vec<Decision> {
-        let Some((_, members)) = self.tiers.get(tier) else {
-            return Vec::new();
-        };
-        let members = members.clone();
-        let tier_spans = members
-            .iter()
-            .filter_map(|index| self.members.get(*index))
-            .map(|member| member.spans)
-            .fold(0_u32, u32::saturating_add);
-        if tier_spans < self.params.min_tier_spans {
+    /// The decisions on `tier` in `minute`: none when the minute is not valid.
+    fn judge(&mut self, tier: &TierMinute, minute: i64) -> Vec<Decision> {
+        if tier.tier_spans < self.params.min_tier_spans {
             return Vec::new();
         }
-        let deviating: Vec<(usize, Share, Robust)> = members
-            .into_iter()
-            .filter_map(|index| self.test(index, minute, tier_spans))
+        let deviating: Vec<(usize, Share, Robust)> = tier
+            .members
+            .iter()
+            .filter_map(|(index, spans)| self.test(*index, minute, (*spans, tier.tier_spans)))
             .collect();
         deviating
             .into_iter()
-            .map(|scored| self.decision(tier, minute, scored))
+            .map(|scored| self.decision(tier.tier, minute, scored))
             .collect()
     }
 
-    /// The share of member `index` in `minute`, when it deviates; it then joins the member's
-    /// reference, deviating or not.
+    /// The share of member `index` in `minute`, `(spans, tier_spans)` its counts, when it
+    /// deviates; it then joins the member's reference, deviating or not.
     fn test(
         &mut self,
         index: usize,
         minute: i64,
-        tier_spans: u32,
+        (spans, tier_spans): (u32, u32),
     ) -> Option<(usize, Share, Robust)> {
         let (window_ms, min_points, z_min) = (self.window_ms, self.min_points, self.params.z_min);
-        let member = self.members.get_mut(index)?;
+        let history = self.history.get_mut(index)?;
         let share = Share {
-            spans: member.spans,
+            spans,
             tier_spans,
-            value: f64::from(member.spans) / f64::from(tier_spans),
+            value: f64::from(spans) / f64::from(tier_spans),
         };
         let oldest = minute.saturating_sub(window_ms);
-        while member.history.front().is_some_and(|(at, _)| *at < oldest) {
-            member.history.pop_front();
+        while history.front().is_some_and(|(at, _)| *at < oldest) {
+            history.pop_front();
         }
-        let reference = member.history.iter().map(|(_, value)| *value);
-        let scored = (member.history.len() >= min_points)
+        let reference = history.iter().map(|(_, value)| *value);
+        let scored = (history.len() >= min_points)
             .then(|| centre_and_scale(reference))
             .flatten()
             .map(|(median, scale)| Robust {
@@ -332,7 +410,7 @@ impl TierShare {
                 scale,
                 z: (share.value - median) / scale,
             });
-        member.history.push_back((minute, share.value));
+        history.push_back((minute, share.value));
         scored
             .filter(|robust| robust.z <= -z_min)
             .map(|robust| (index, share, robust))
@@ -341,19 +419,14 @@ impl TierShare {
     /// The decision on member `index` of `tier`, whose share deviates in `minute`.
     fn decision(&self, tier: usize, minute: i64, scored: (usize, Share, Robust)) -> Decision {
         let (index, share, robust) = scored;
-        let tier = self.tiers.get(tier).map_or("", |(name, _)| name.as_str());
-        let component = self
-            .members
-            .get(index)
-            .map_or_else(String::new, |member| member.name.clone());
         Decision {
-            component,
+            component: self.counts.member_name(index).to_owned(),
             family: self.params.family.clone(),
             evidence: json!({
                 "family": self.params.family,
                 "rule": RULE,
                 "minute": rfc3339(minute),
-                "tier": tier,
+                "tier": self.counts.tier_name(tier),
                 "share": share.value,
                 "median": robust.median,
                 "scale": robust.scale,
@@ -368,22 +441,16 @@ impl TierShare {
     /// The shares a member keeps, in order; empty for a component of no tier.
     #[cfg(test)]
     fn history(&self, component: &str) -> Vec<(i64, f64)> {
-        self.member_of
-            .get(component)
-            .map(|index| self.members[*index].history.iter().copied().collect())
+        self.counts
+            .index_of(component)
+            .map(|index| self.history[index].iter().copied().collect())
             .unwrap_or_default()
     }
 
     /// The open minute and the spans each member holds in it, members with none left out.
     #[cfg(test)]
     fn open_spans(&self) -> (Option<i64>, Vec<(&str, u32)>) {
-        let spans = self
-            .members
-            .iter()
-            .filter(|member| member.spans > 0)
-            .map(|member| (member.name.as_str(), member.spans))
-            .collect();
-        (self.minute, spans)
+        self.counts.open_spans()
     }
 }
 

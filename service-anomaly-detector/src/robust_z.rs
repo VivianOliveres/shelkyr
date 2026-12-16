@@ -93,6 +93,8 @@ use crate::min_deviation::{
     Floor, MinDeviation, MinDeviationParams, NormalStateRequest, RawMinDeviation, SeriesSpreads,
 };
 use crate::rise::{RawRises, Rise, RiseParams};
+use crate::rule_levels::{LevelTable, RawRuleLevels, RuleLevelsParams, RuleLevelsRequest};
+use crate::rule_readings::RuleLevels;
 use crate::tier_share::{RawTierShare, TierShare, TierShareParams};
 
 pub(crate) const MS_PER_MINUTE: i64 = 60_000;
@@ -150,6 +152,9 @@ pub struct RobustZParams {
     /// The log count drop rule, `[detector.log_count_drop]`; None when the section has no
     /// such table.
     pub log_count_drop: Option<LogCountDropParams>,
+    /// The rule table and its levels, `[detector.rule_levels]`; None when the section has no
+    /// such table. With it, `families` may be empty.
+    pub rule_levels: Option<RuleLevelsParams>,
 }
 
 /// What the decisions of the method are grouped by into episodes.
@@ -205,6 +210,8 @@ struct RawParams {
     tier_share: Option<RawTierShare>,
     #[serde(default, deserialize_with = "present")]
     log_count_drop: Option<RawLogCountDrop>,
+    #[serde(default, deserialize_with = "present")]
+    rule_levels: Option<RawRuleLevels>,
 }
 
 /// An optional key that is written: its value, even `null`, which is then refused like any
@@ -325,21 +332,29 @@ pub enum ParamsError {
         points: u32,
         window: u32,
     },
-    #[error("tier_share.tiers = {0}: expected a table of tier names to lists of components")]
-    TiersForm(String),
-    #[error("tier_share.tiers is empty: expected at least one tier")]
-    NoTier,
-    #[error("tier_share.tiers has a tier named \"\": expected a name")]
-    UnnamedTier,
-    #[error("tier_share.tiers.{tier} = {found}: expected a list of component names, none empty")]
-    TierForm { tier: String, found: String },
-    #[error("tier_share.tiers.{0} is empty: expected at least two components")]
-    EmptyTier(String),
+    #[error("{key} = {found}: expected a table of tier names to lists of components")]
+    TiersForm { key: &'static str, found: String },
+    #[error("{0} is empty: expected at least one tier")]
+    NoTier(&'static str),
+    #[error("{0} has a tier named \"\": expected a name")]
+    UnnamedTier(&'static str),
+    #[error("{key}.{tier} = {found}: expected a list of component names, none empty")]
+    TierForm {
+        key: &'static str,
+        tier: String,
+        found: String,
+    },
+    #[error("{key}.{tier} is empty: expected at least two components")]
+    EmptyTier { key: &'static str, tier: String },
     #[error(
-        "tier_share.tiers.{tier} holds one component, {component}: its share of the tier would \
-         always be 1; expected at least two"
+        "{key}.{tier} holds one component, {component}: its share of the tier would always be \
+         1; expected at least two"
     )]
-    OneMemberTier { tier: String, component: String },
+    OneMemberTier {
+        key: &'static str,
+        tier: String,
+        component: String,
+    },
     #[error("component {component} is listed twice in tier {tier}: expected it once")]
     ComponentTwice { component: String, tier: String },
     #[error(
@@ -359,6 +374,42 @@ pub enum ParamsError {
     LogComponentTwice {
         key: &'static str,
         component: String,
+    },
+    #[error(
+        "rule_levels.rules = {found}: expected a non-empty list of rule names, each one of {accepted}"
+    )]
+    RuleLevelsRules { found: String, accepted: String },
+    #[error("rule_levels.rules names {found}: expected one of {accepted}")]
+    RuleLevelsUnknownRule { found: String, accepted: String },
+    #[error("rule_levels.rules names {0} twice: expected each rule once")]
+    RuleLevelsRuleTwice(&'static str),
+    #[error(
+        "rule_levels.tiers.{tier} holds {component}, of a type the tier share does not read: \
+         expected components of the types {types}"
+    )]
+    RuleLevelsTierType {
+        tier: String,
+        component: String,
+        types: String,
+    },
+    #[error(
+        "rule_levels.rules enables {rule}, of family {family}, {owner}: expected a family no z \
+         family and no rise rule has, so that a detection's family says which rule decided it"
+    )]
+    RuleLevelsFamilyTaken {
+        rule: &'static str,
+        family: &'static str,
+        owner: &'static str,
+    },
+    #[error(
+        "rule_levels.rules enables {rule}, whose KPI name suffix {suffix} and {other} end one \
+         with the other: a KPI name would be read by both rules; expected neither to end with \
+         the other"
+    )]
+    RuleLevelsOverlap {
+        rule: &'static str,
+        suffix: String,
+        other: String,
     },
 }
 
@@ -381,25 +432,28 @@ impl TryFrom<RawParams> for RobustZParams {
                 .map(RawRises::rules)
                 .transpose()?
                 .unwrap_or_default(),
-            min_deviation: raw
-                .min_deviation
-                .map(MinDeviationParams::try_from)
-                .transpose()?,
-            edge_gap: raw.edge_gap.map(EdgeGapParams::try_from).transpose()?,
-            tier_share: raw.tier_share.map(TierShareParams::try_from).transpose()?,
-            log_count_drop: raw
-                .log_count_drop
-                .map(LogCountDropParams::try_from)
-                .transpose()?,
+            min_deviation: optional(raw.min_deviation)?,
+            edge_gap: optional(raw.edge_gap)?,
+            tier_share: optional(raw.tier_share)?,
+            log_count_drop: optional(raw.log_count_drop)?,
+            rule_levels: optional(raw.rule_levels)?,
         };
         params.check()?;
         Ok(params)
     }
 }
 
+/// The parameters of an optional table as written, None when it is absent.
+fn optional<R, P: TryFrom<R, Error = ParamsError>>(
+    raw: Option<R>,
+) -> Result<Option<P>, ParamsError> {
+    raw.map(P::try_from).transpose()
+}
+
 impl RobustZParams {
-    /// What no single value says: the history against the window, the families, and each
-    /// optional rule against the others.
+    /// What no single value says: the history against the window, the families (none needed
+    /// beside a rule table, whose rules then decide), and each optional rule against the
+    /// others.
     fn check(&self) -> Result<(), ParamsError> {
         if self.min_history_minutes > self.window_minutes {
             return Err(ParamsError::HistoryLongerThanWindow {
@@ -407,13 +461,10 @@ impl RobustZParams {
                 window: self.window_minutes,
             });
         }
-        check_families(&self.families)?;
-        for (index, rise) in self.rise.iter().enumerate() {
-            rise.check_against(&self.families, &self.rise[..index])?;
+        if !(self.families.is_empty() && self.rule_levels.is_some()) {
+            check_families(&self.families)?;
         }
-        if let Some(rule) = &self.min_deviation {
-            rule.check_against(&self.families, &self.rise)?;
-        }
+        self.check_metric_rules()?;
         let network = [
             self.edge_gap
                 .as_ref()
@@ -429,6 +480,21 @@ impl RobustZParams {
             .into_iter()
             .flatten()
             .try_for_each(|(key, family)| self.check_network_family(key, family))
+    }
+
+    /// The rules that read metrics beside the z families: the rises, each against those before
+    /// it, the minimum deviation and the rule table.
+    fn check_metric_rules(&self) -> Result<(), ParamsError> {
+        for (index, rise) in self.rise.iter().enumerate() {
+            rise.check_against(&self.families, &self.rise[..index])?;
+        }
+        if let Some(rule) = &self.min_deviation {
+            rule.check_against(&self.families, &self.rise)?;
+        }
+        if let Some(rules) = &self.rule_levels {
+            rules.check_against(&self.families, &self.rise)?;
+        }
+        Ok(())
     }
 
     /// The family of a network rule is neither a family of `families` nor a rise rule's;
@@ -750,10 +816,16 @@ pub struct RobustZ {
     edge_gap: Option<Box<EdgeGap>>,
     tier_share: Option<Box<TierShare>>,
     log_count_drop: Option<Box<LogCountDrop>>,
+    rule_levels: Option<Box<RuleLevels>>,
     episode_key: EpisodeKey,
     /// The episodes of each key that has decided: (component, None) under `component`,
     /// (component, family name) under `component_family`.
     episodes: BTreeMap<(String, Option<String>), Episodes>,
+}
+
+/// The state of an optional rule, from its parameters when it has some.
+fn boxed<P, R>(params: Option<&P>, new: impl Fn(&P) -> R) -> Option<Box<R>> {
+    params.map(|params| Box::new(new(params)))
 }
 
 impl RobustZ {
@@ -772,18 +844,10 @@ impl RobustZ {
             families,
             components: BTreeMap::new(),
             rise: params.rise.iter().map(Rise::new).collect(),
-            edge_gap: params
-                .edge_gap
-                .as_ref()
-                .map(|rule| Box::new(EdgeGap::new(rule))),
-            tier_share: params
-                .tier_share
-                .as_ref()
-                .map(|rule| Box::new(TierShare::new(rule))),
-            log_count_drop: params
-                .log_count_drop
-                .as_ref()
-                .map(|rule| Box::new(LogCountDrop::new(rule))),
+            edge_gap: boxed(params.edge_gap.as_ref(), EdgeGap::new),
+            tier_share: boxed(params.tier_share.as_ref(), TierShare::new),
+            log_count_drop: boxed(params.log_count_drop.as_ref(), LogCountDrop::new),
+            rule_levels: boxed(params.rule_levels.as_ref(), RuleLevels::new),
             episode_key: params.episode_key,
             episodes: BTreeMap::new(),
         }
@@ -802,6 +866,19 @@ impl RobustZ {
         }
     }
 
+    /// The levels the method must be handed before the first row of the run, until it is: the
+    /// rule table's version.
+    pub fn rule_levels_needed(&self) -> Option<RuleLevelsRequest> {
+        self.rule_levels.as_ref().and_then(|rules| rules.needed())
+    }
+
+    /// The levels of the rule table's version, read by the consumer.
+    pub fn load_rule_levels(&mut self, levels: LevelTable) {
+        if let Some(rules) = &mut self.rule_levels {
+            rules.load(levels);
+        }
+    }
+
     /// The detections at `clock_ms`, the replay clock after `message`: each decision of the
     /// method that opens a new episode of its key, in the order decided. The minutes the clock
     /// closes are judged first, edge gap, then tier share, then log count drop, before
@@ -809,6 +886,7 @@ impl RobustZ {
     /// row, may decide its component faulty (a deviation completing an agreement, or a rise).
     pub fn observe(&mut self, clock_ms: i64, message: &ReplayMessage) -> Vec<Fired> {
         let mut decisions = self.network_decisions(clock_ms, message);
+        decisions.extend(self.rule_level_decisions(clock_ms, message));
         decisions.extend(self.metric_decision(clock_ms, message));
         decisions
             .into_iter()
@@ -816,9 +894,26 @@ impl RobustZ {
             .collect()
     }
 
-    /// The spans dropped without a pair by the edge gap rule in this run; None without it.
+    /// The spans dropped without a pair in this run by the edge gap rule, or else by the
+    /// inbound gap of the rule table, which pairs the same spans; None without either.
     pub fn unpaired_spans(&self) -> Option<u64> {
-        self.edge_gap.as_ref().map(|rule| rule.unpaired_spans())
+        self.edge_gap
+            .as_ref()
+            .map(|rule| rule.unpaired_spans())
+            .or_else(|| self.rule_levels.as_ref()?.unpaired_spans())
+    }
+
+    /// The decisions of the rule table: on the trace minutes `clock_ms` closes, then on
+    /// `message`, a span read into the open minute or a container point.
+    fn rule_level_decisions(&mut self, clock_ms: i64, message: &ReplayMessage) -> Vec<Decision> {
+        let Some(rules) = self.rule_levels.as_deref_mut() else {
+            return Vec::new();
+        };
+        rules
+            .observe(clock_ms, message)
+            .into_iter()
+            .filter_map(|judged| judged.decision)
+            .collect()
     }
 
     /// The decisions of the network rules on the minutes `clock_ms` closes; then `message`,
@@ -1076,6 +1171,7 @@ pub(crate) mod tests {
             edge_gap: None,
             tier_share: None,
             log_count_drop: None,
+            rule_levels: None,
         }
     }
 

@@ -23,6 +23,7 @@ use service_anomaly_detector::message::{
 use service_anomaly_detector::min_deviation::PAYLOAD_KIND;
 use service_anomaly_detector::rise::RiseParams;
 use service_anomaly_detector::robust_z::{MAD_TO_SIGMA, MEAN_AD_TO_SIGMA};
+use service_anomaly_detector::rule_levels::{self, RuleLevelsParams};
 
 fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -290,6 +291,20 @@ fn series_spread_payload_kind_is_the_fit_step_s() {
 }
 
 #[test]
+fn rule_level_kinds_are_the_fit_step_s() {
+    // The detector refuses a version or a row of any other kind.
+    let step = read("pipelines/src/steps/fit_rule_levels.py");
+    assert_eq!(
+        python_assignment(&step, "KIND"),
+        format!("\"{}\"", rule_levels::KIND)
+    );
+    assert_eq!(
+        python_assignment(&step, "PAYLOAD_KIND"),
+        format!("\"{}\"", rule_levels::PAYLOAD_KIND)
+    );
+}
+
+#[test]
 fn topic_is_the_replayer_s() {
     let contract = read("pipelines/src/replayer/contract.py");
     assert_eq!(
@@ -409,6 +424,97 @@ fn every_single_rise_table_is_read_as_one_rule_with_its_values() {
         };
         assert_eq!(params.rise, [expected], "experiments/{name}.toml");
     }
+}
+
+/// The experiment of `name` as the service reads it.
+fn experiment(name: &str) -> Json {
+    let (_, config) = experiments()
+        .into_iter()
+        .find(|(found, _)| found == name)
+        .unwrap_or_else(|| panic!("experiments/{name}.toml is missing"));
+    config
+}
+
+const RULE_LEVEL_FILES: [&str; 2] = ["rule-levels-v2", "rule-levels-v2-memory"];
+
+#[test]
+fn the_rule_level_experiments_keep_the_frozen_rises_log_count_drop_and_episodes() {
+    let frozen = experiment("robust-z-floor1-gap1000-share20-apache03-rw50k-gate");
+    for name in RULE_LEVEL_FILES {
+        let config = experiment(name);
+        let section = config[SECTION].as_object().unwrap();
+        for key in [
+            "rise",
+            "log_count_drop",
+            "quiet_minutes",
+            "episode_key",
+            "z_min",
+        ] {
+            assert_eq!(
+                section[key], frozen[SECTION][key],
+                "experiments/{name}.toml: {key}"
+            );
+        }
+        assert_eq!(section["families"], json!({}), "experiments/{name}.toml");
+        for key in ["min_deviation", "edge_gap", "tier_share"] {
+            assert!(!section.contains_key(key), "experiments/{name}.toml: {key}");
+        }
+    }
+}
+
+/// The rule table of the experiment `name`.
+fn rule_levels_of(name: &str) -> RuleLevelsParams {
+    let Ok(Some(DetectorConfig::RobustZ(params))) = parse_config(&experiment(name).to_string())
+    else {
+        panic!("experiments/{name}.toml: expected robust_z");
+    };
+    params
+        .rule_levels
+        .unwrap_or_else(|| panic!("experiments/{name}.toml: no rule_levels"))
+}
+
+#[test]
+fn the_rule_level_experiments_have_the_parameters_the_levels_were_fitted_with() {
+    let fixture = read("service-anomaly-detector/tests/fixtures/rule_levels.json");
+    let fixture: Json = serde_json::from_str(&fixture).unwrap();
+    let fitted = &fixture["parameters"];
+    for name in RULE_LEVEL_FILES {
+        let table = rule_levels_of(name);
+        let read = json!({
+            "readings": table.hold_readings,
+            "rise_within_minutes": table.rise_within_minutes,
+            "min_calls": table.min_calls,
+            "pairing_minutes": table.pairing_minutes,
+            "min_tier_spans": table.min_tier_spans,
+            "tiers": table.tiers,
+            "relative_tolerance": fitted["relative_tolerance"],
+        });
+        assert_eq!(&read, fitted, "experiments/{name}.toml");
+        assert_eq!(table.normal_state, "rule-levels-train-v2");
+    }
+}
+
+#[test]
+fn the_memory_experiment_is_the_other_with_the_two_memory_rules() {
+    let rules = RULE_LEVEL_FILES.map(|name| {
+        let names: Vec<&str> = rule_levels_of(name)
+            .rules
+            .iter()
+            .map(|rule| rule.name())
+            .collect();
+        names
+    });
+    let four = [
+        "cpu_high",
+        "jvm_cpu_high",
+        "inbound_gap_high",
+        "tier_share_low",
+    ];
+    assert_eq!(rules[0], four);
+    assert_eq!(
+        rules[1],
+        [&four[..], &["memory_rise", "nonheap_rise"]].concat()
+    );
 }
 
 /// The lock function of a script: from its comment to the function's closing brace.

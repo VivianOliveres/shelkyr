@@ -205,19 +205,7 @@ impl Rise {
     pub(crate) fn decides(&mut self, row: &MetricContainer, point: Point) -> Option<Json> {
         let key = (row.cmdb_id.clone(), row.kpi_name.clone());
         let points = self.series.entry(key).or_default();
-        if points
-            .back()
-            .is_some_and(|(last, _)| *last >= point.event_ms)
-        {
-            return None;
-        }
-        let oldest = point.event_ms.saturating_sub(self.within_ms);
-        while points.front().is_some_and(|(at, _)| *at < oldest) {
-            points.pop_front();
-        }
-        let lowest = lowest(points);
-        points.push_back((point.event_ms, point.value));
-        let lowest = lowest?;
+        let lowest = read_rise_point(points, self.within_ms, (point.event_ms, point.value))??;
         (point.value - lowest.1 >= self.params.rise_min)
             .then(|| self.evidence(&row.kpi_name, point, lowest))
     }
@@ -238,6 +226,29 @@ impl Rise {
             "decided_at": rfc3339(point.clock_ms),
         })
     }
+}
+
+/// The point (event time, value) read into the series `points` of a rise, `within_ms` its
+/// window: None when it is not after the series' last point (no reading, nothing stored);
+/// else the lowest earlier point with event time in `[t - within, t)`, None when there is
+/// none. The points older than the window are dropped, then the point is stored. The one
+/// definition of the rise's window: the rise rules here and the rise statistic of the rule
+/// levels (`rule_levels.rs`) read it.
+pub(crate) fn read_rise_point(
+    points: &mut VecDeque<(i64, f64)>,
+    within_ms: i64,
+    (event_ms, value): (i64, f64),
+) -> Option<Option<(i64, f64)>> {
+    if points.back().is_some_and(|(last, _)| *last >= event_ms) {
+        return None;
+    }
+    let oldest = event_ms.saturating_sub(within_ms);
+    while points.front().is_some_and(|(at, _)| *at < oldest) {
+        points.pop_front();
+    }
+    let lowest = lowest(points);
+    points.push_back((event_ms, value));
+    Some(lowest)
 }
 
 /// The (event time, value) of the lowest of `points`, the earliest of equal ones; None when

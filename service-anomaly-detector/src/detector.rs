@@ -77,6 +77,19 @@
 //! log_name = "localhost_access_log"
 //! components = ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]
 //! ratio = 0.5
+//!
+//! [detector.rule_levels]
+//! normal_state = "rule-levels-train-v2"
+//! rules = ["cpu_high", "jvm_cpu_high", "inbound_gap_high", "tier_share_low"]
+//! hold_readings = 3
+//! rise_within_minutes = 5
+//! min_calls = 10
+//! pairing_minutes = 10
+//! min_tier_spans = 20
+//!
+//! [detector.rule_levels.tiers]
+//! MG = ["MG01", "MG02"]
+//! Tomcat = ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]
 //! ```
 //!
 //! An unknown algorithm, a missing or invalid parameter and an unknown key are errors of the
@@ -85,12 +98,13 @@
 //! files replayed before it existed keep their behaviour (`robust_z.rs`); `[detector.rise]`,
 //! `[detector.min_deviation]`, `[detector.edge_gap]`, `[detector.tier_share]` and
 //! `[detector.log_count_drop]` are optional tables, not defaults, and so is the latter's
-//! `[detector.log_count_drop.gate]`. `rise` may also be an array of such tables,
-//! `[[detector.rise]]`, one rule each (`rise.rs`).
+//! `[detector.log_count_drop.gate]`, and `[detector.rule_levels]` (`rule_levels.rs`), beside
+//! which `families` may be an empty table: the experiment then has no z family. `rise` may also
+//! be an array of such tables, `[[detector.rise]]`, one rule each (`rise.rs`).
 //!
 //! Pure logic: the replay clock is passed in, nothing here reads the wall clock or does I/O.
 //! The normal state a detector needs is read by the consumer and handed to it
-//! (`Detector::normal_state_needed`).
+//! (`Detector::normal_state_needed`, `Detector::rule_levels_needed`).
 
 use std::num::NonZeroU32;
 
@@ -101,6 +115,7 @@ use crate::consumer::rfc3339;
 use crate::message::ReplayMessage;
 use crate::min_deviation::{NormalStateRequest, SeriesSpreads};
 use crate::robust_z::{RobustZ, RobustZParams};
+use crate::rule_levels::{LevelTable, RuleLevelsRequest};
 use crate::static_threshold::{StaticThreshold, StaticThresholdParams};
 
 /// The section of the experiment that configures this service.
@@ -247,8 +262,24 @@ impl Detector {
         }
     }
 
+    /// The levels it must be handed before the first row of the run, until it is: the version
+    /// a `robust_z` rule table names. None for every other algorithm.
+    pub fn rule_levels_needed(&self) -> Option<RuleLevelsRequest> {
+        match self {
+            Detector::RobustZ(method) => method.rule_levels_needed(),
+            _ => None,
+        }
+    }
+
+    /// The levels of the version `rule_levels_needed` named, read by the consumer.
+    pub fn load_rule_levels(&mut self, levels: LevelTable) {
+        if let Detector::RobustZ(method) = self {
+            method.load_rule_levels(levels);
+        }
+    }
+
     /// The spans the detector dropped without their pair in this run: `robust_z`'s edge gap
-    /// rule; None for every other detector.
+    /// rule, or the inbound gap of its rule table; None for every other detector.
     pub fn unpaired_spans(&self) -> Option<u64> {
         match self {
             Detector::RobustZ(method) => method.unpaired_spans(),

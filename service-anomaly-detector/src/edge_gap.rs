@@ -26,8 +26,10 @@
 //!   window's end): the minute still open at the end of a run is never judged, and the spans
 //!   still waiting are not counted as dropped.
 //!
-//! The decision goes through the episodes of the method (`robust_z.rs`). Nothing here reads
-//! the wall clock; the maps are ordered.
+//! The decision goes through the episodes of the method (`robust_z.rs`). The pairing and the
+//! calls of each minute (`Pairing`) are also what the inbound gap of the rule levels reads
+//! (`rule_levels.rs`): one definition of a call. Nothing here reads the wall clock; the maps
+//! are ordered.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -113,9 +115,9 @@ enum Waiting {
 
 /// The calls of one edge in the open minute.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Calls {
-    gap_sum_ms: i64,
-    count: u32,
+pub(crate) struct Calls {
+    pub(crate) gap_sum_ms: i64,
+    pub(crate) count: u32,
 }
 
 /// A crossing edge of a judged minute.
@@ -140,10 +142,16 @@ impl Crossing {
 #[cfg(test)]
 type OpenCalls<'a> = (Option<i64>, Vec<(&'a str, &'a str, f64, u32)>);
 
-/// The rule, with the spans waiting for their pair and the calls of the open minute.
+/// A closed minute: its start, and the calls of each (caller, callee) edge in it, the
+/// components as indices (`Pairing::component_name`).
+pub(crate) type MinuteCalls = (i64, BTreeMap<(usize, usize), Calls>);
+
+/// The spans waiting for their pair and the calls of each edge in the open minute: what the
+/// edge gap rule judges, `P` being its parameters (`EdgeGap`), and what the inbound gap of the
+/// rule levels reads, `P` being `()` (`rule_levels.rs`). One pairing, two readers.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct EdgeGap {
-    params: EdgeGapParams,
+pub(crate) struct Pairing<P> {
+    params: P,
     pairing_ms: i64,
     /// The `cmdb_id` of each component seen, in order of first sight: the edges hold indices.
     components: Vec<String>,
@@ -162,11 +170,34 @@ pub(crate) struct EdgeGap {
     calls: BTreeMap<(usize, usize), Calls>,
 }
 
+/// The edge gap rule: the pairing, judged by its parameters.
+pub(crate) type EdgeGap = Pairing<EdgeGapParams>;
+
 impl EdgeGap {
     pub(crate) fn new(params: &EdgeGapParams) -> Self {
+        Pairing::with(params.clone(), params.pairing_minutes)
+    }
+
+    /// The decision on the open minute when `clock_ms` has reached its end; the spans waiting
+    /// longer than the pairing are dropped first.
+    pub(crate) fn advance(&mut self, clock_ms: i64) -> Option<Decision> {
+        let (minute, calls) = self.close(clock_ms)?;
+        self.judge(minute, &calls)
+    }
+}
+
+impl Pairing<()> {
+    /// The pairing alone, its spans waiting `pairing_minutes` for their pair.
+    pub(crate) fn calls_only(pairing_minutes: u32) -> Self {
+        Pairing::with((), pairing_minutes)
+    }
+}
+
+impl<P> Pairing<P> {
+    fn with(params: P, pairing_minutes: u32) -> Self {
         Self {
-            params: params.clone(),
-            pairing_ms: i64::from(params.pairing_minutes) * MS_PER_MINUTE,
+            params,
+            pairing_ms: i64::from(pairing_minutes) * MS_PER_MINUTE,
             components: Vec::new(),
             index_of: BTreeMap::new(),
             clients: BTreeMap::new(),
@@ -183,16 +214,20 @@ impl EdgeGap {
         self.unpaired
     }
 
-    /// The decision on the open minute when `clock_ms` has reached its end; the spans waiting
+    /// The open minute and its calls when `clock_ms` has reached its end; the spans waiting
     /// longer than the pairing are dropped first.
-    pub(crate) fn advance(&mut self, clock_ms: i64) -> Option<Decision> {
+    pub(crate) fn close(&mut self, clock_ms: i64) -> Option<MinuteCalls> {
         self.expire(clock_ms);
         let minute = self
             .minute
             .filter(|minute| clock_ms >= minute.saturating_add(MS_PER_MINUTE))?;
         self.minute = None;
-        let calls = std::mem::take(&mut self.calls);
-        self.judge(minute, &calls)
+        Some((minute, std::mem::take(&mut self.calls)))
+    }
+
+    /// The `cmdb_id` of component `index` of a closed minute.
+    pub(crate) fn component_name(&self, index: usize) -> Option<&str> {
+        self.components.get(index).map(String::as_str)
     }
 
     /// `span`, read at `clock_ms`: paired with what waits for it, then waiting for its pairs.
@@ -260,7 +295,7 @@ impl EdgeGap {
         self.queue.push_back((caller.read_ms, waiting));
     }
 
-    /// A call, in the open minute: the minute of the later span's clock, which `advance` was
+    /// A call, in the open minute: the minute of the later span's clock, which `close` was
     /// handed before it was read.
     fn count(&mut self, caller: Side, callee: Side) {
         let later = caller.read_ms.max(callee.read_ms);
@@ -321,7 +356,9 @@ impl EdgeGap {
             self.servers.remove(parent_id);
         }
     }
+}
 
+impl EdgeGap {
     /// The decision on the calls of `minute`: the component the most crossing edges share,
     /// when they are `min_edges` or more and no other component is shared by as many.
     fn judge(&self, minute: i64, calls: &BTreeMap<(usize, usize), Calls>) -> Option<Decision> {

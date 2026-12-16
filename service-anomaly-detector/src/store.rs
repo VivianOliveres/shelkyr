@@ -1,6 +1,6 @@
 //! The service's Postgres: one pool, the writes of the `detection` table, the read of a
-//! normal state (`series_spreads`, at the start of a run whose detector needs one) and the
-//! probe of `/ready`.
+//! normal state (`series_spreads` and `rule_levels`, at the start of a run whose detector
+//! needs one) and the probe of `/ready`.
 //!
 //! The consumer thread writes synchronously: a detection is committed before the next message
 //! is processed, so every row of a run is committed before its end marker makes it done (the
@@ -44,6 +44,7 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use tokio::runtime::Handle;
 
 use crate::min_deviation::{PAYLOAD_KIND, SeriesSpreads, spread_of};
+use crate::rule_levels::{self, LevelTable, RuleLevelsRequest, level_of, levels_of};
 use crate::tracker::Detection;
 
 /// The consumer thread is the only writer; the second connection serves `/ready`.
@@ -100,6 +101,29 @@ pub enum StoreError {
         series: String,
         reason: String,
     },
+    #[error(
+        "normal state version {0} is not in the service's database: expected a version written \
+         by the fit step (pipelines/src/steps/fit_rule_levels.py)"
+    )]
+    UnknownRuleLevels(String),
+    #[error("normal state version {version} is of kind {found}: expected {expected}")]
+    NormalStateKind {
+        version: String,
+        found: String,
+        expected: &'static str,
+    },
+    #[error("normal state version {version}, component {component}, series {series}: {reason}")]
+    RuleLevel {
+        version: String,
+        component: String,
+        series: String,
+        reason: String,
+    },
+    #[error(
+        "normal state version {version} holds no level of rule {rule}, which the experiment \
+         enables: expected at least one row of each rule of rule_levels.rules"
+    )]
+    NoRuleLevel { version: String, rule: &'static str },
 }
 
 impl From<sqlx::Error> for StoreError {
@@ -261,6 +285,55 @@ pub async fn series_spreads(
     rows.into_iter().map(|row| row.spread(version)).collect()
 }
 
+/// The levels of normal state `request.version` for the rules it enables, by (component,
+/// series). Every row of the version is checked (`rule_levels::level_of`), the rows of a rule
+/// not enabled included: an unknown version, a version of another kind, a row that is not a
+/// level of the rule of its series, or a rule enabled without any row is an error naming it,
+/// never a default.
+pub async fn rule_levels(
+    pool: &PgPool,
+    request: &RuleLevelsRequest,
+) -> Result<LevelTable, StoreError> {
+    let version = request.version.as_str();
+    check_rule_levels_kind(pool, version).await?;
+    // The rows come in no defined order: they are keyed in a map.
+    let rows = sqlx::query_as!(
+        StateRow,
+        r#"SELECT component, series, payload_kind, payload::text AS "payload!"
+           FROM normal_state WHERE version_id = $1"#,
+        version
+    )
+    .fetch_all(pool)
+    .await?;
+    let levels = rows
+        .into_iter()
+        .map(|row| row.level(version))
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    levels_of(levels, &request.rules).map_err(|rule| StoreError::NoRuleLevel {
+        version: version.to_owned(),
+        rule: rule.name(),
+    })
+}
+
+/// Version `version` exists and is of kind `rule_levels::KIND`.
+async fn check_rule_levels_kind(pool: &PgPool, version: &str) -> Result<(), StoreError> {
+    let kind = sqlx::query_scalar!(
+        "SELECT kind FROM normal_state_version WHERE version_id = $1",
+        version
+    )
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| StoreError::UnknownRuleLevels(version.to_owned()))?;
+    if kind != rule_levels::KIND {
+        return Err(StoreError::NormalStateKind {
+            version: version.to_owned(),
+            found: kind,
+            expected: rule_levels::KIND,
+        });
+    }
+    Ok(())
+}
+
 /// A `normal_state` row, its payload as JSON text.
 struct StateRow {
     component: String,
@@ -290,6 +363,24 @@ impl StateRow {
             }),
         }
     }
+
+    /// Its key and its level, when it is a level of the rule of its series, of version
+    /// `version`.
+    fn level(self, version: &str) -> Result<((String, String), rule_levels::Level), StoreError> {
+        match level_of(
+            (&self.component, &self.series),
+            &self.payload_kind,
+            &self.payload,
+        ) {
+            Ok(level) => Ok(((self.component, self.series), level)),
+            Err(reason) => Err(StoreError::RuleLevel {
+                version: version.to_owned(),
+                component: self.component,
+                series: self.series,
+                reason,
+            }),
+        }
+    }
 }
 
 /// Where the consumer thread writes a run's detections and reads its normal state. Blocking.
@@ -302,6 +393,8 @@ pub trait DetectionStore: Send {
         version: &str,
         suffixes: &[String],
     ) -> Result<SeriesSpreads, StoreError>;
+    /// `rule_levels`, at the start message of a run whose detector needs them.
+    fn rule_levels(&self, request: &RuleLevelsRequest) -> Result<LevelTable, StoreError>;
     /// Returns once the row is committed.
     fn insert(&self, detection: &Detection) -> Result<(), StoreError>;
 }
@@ -349,6 +442,11 @@ impl DetectionStore for PgStore {
             &self.pool, version, suffixes,
         )))
     }
+
+    fn rule_levels(&self, request: &RuleLevelsRequest) -> Result<LevelTable, StoreError> {
+        self.runtime
+            .block_on(within_write_timeout(rule_levels(&self.pool, request)))
+    }
 }
 
 /// Database tests: each gets an ephemeral database of the test cluster with every migration
@@ -366,6 +464,7 @@ mod tests {
     use crate::message::{
         Decoder, MetricContainer, Payload, ReplayEnd, ReplayMessage, ReplayStart, Row, SignalCounts,
     };
+    use crate::rule_levels::RuleName;
     use crate::tracker::{Status, Tracker};
 
     const MIGRATIONS: &str = "../infra-local/migrations";
@@ -955,10 +1054,20 @@ mod tests {
     /// What the fit step writes: the version row, then its rows (component, series,
     /// payload kind, payload as JSON text), in the order given.
     async fn write_version(pool: &PgPool, version: &str, rows: &[(&str, &str, &str, String)]) {
+        write_version_of_kind(pool, (version, "series_spread"), rows).await;
+    }
+
+    /// `write_version`, the version of kind `kind`.
+    async fn write_version_of_kind(
+        pool: &PgPool,
+        (version, kind): (&str, &str),
+        rows: &[(&str, &str, &str, String)],
+    ) {
         sqlx::query!(
             "INSERT INTO normal_state_version (version_id, kind, days, code_version) \
-             VALUES ($1, 'series_spread', ARRAY['2021-03-04'::date], 'test')",
-            version
+             VALUES ($1, $2, ARRAY['2021-03-04'::date], 'test')",
+            version,
+            kind
         )
         .execute(pool)
         .await
@@ -1335,5 +1444,184 @@ mod tests {
         // `just migrate` applies: no copy of it lives in this crate.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(MIGRATIONS);
         assert!(path.join("000003_detection.up.sql").is_file());
+    }
+
+    // The levels of a rule table.
+
+    const LEVELS: &str = "rule-levels-test-v1";
+    const CPU_UTIL: &str = "OSLinux-CPU_CPU_CPUCpuUtil";
+    const NOCACHE: &str = "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc";
+
+    /// A payload as the fit step of the rule levels writes it.
+    fn level(rule: &str, level: f64) -> String {
+        json!({"rule": rule, "level": level, "quantile": 0.999, "points": 2880}).to_string()
+    }
+
+    fn levels_request(rules: &[RuleName]) -> RuleLevelsRequest {
+        RuleLevelsRequest {
+            version: LEVELS.into(),
+            rules: rules.to_vec(),
+        }
+    }
+
+    async fn write_levels(pool: &PgPool, version: &str, rows: &[(&str, &str, &str, String)]) {
+        write_version_of_kind(pool, (version, rule_levels::KIND), rows).await;
+    }
+
+    fn cpu_and_memory() -> [(&'static str, &'static str, &'static str, String); 3] {
+        [
+            (
+                "Tomcat01",
+                CPU_UTIL,
+                rule_levels::PAYLOAD_KIND,
+                level("cpu_high", 80.0),
+            ),
+            (
+                "Mysql01",
+                CPU_UTIL,
+                rule_levels::PAYLOAD_KIND,
+                level("cpu_high", 60.0),
+            ),
+            (
+                "Redis01",
+                NOCACHE,
+                rule_levels::PAYLOAD_KIND,
+                level("memory_rise", 2.5),
+            ),
+        ]
+    }
+
+    database_test! {
+    async fn the_levels_of_the_rules_enabled_are_read_by_component_and_series(pool: PgPool) {
+        write_levels(&pool, LEVELS, &cpu_and_memory()).await;
+        let levels = rule_levels(&pool, &levels_request(&[RuleName::CpuHigh])).await.unwrap();
+        let read: Vec<(&(String, String), RuleName, f64)> =
+            levels.iter().map(|(key, level)| (key, level.rule, level.level)).collect();
+        let (mysql, tomcat) = (key("Mysql01", CPU_UTIL), key("Tomcat01", CPU_UTIL));
+        assert_eq!(read, [(&mysql, RuleName::CpuHigh, 60.0), (&tomcat, RuleName::CpuHigh, 80.0)]);
+        let both = [RuleName::MemoryRise, RuleName::CpuHigh];
+        let levels = rule_levels(&pool, &levels_request(&both)).await.unwrap();
+        assert_eq!(levels[&key("Redis01", NOCACHE)].quantile, 0.999);
+        assert_eq!(levels.len(), 3);
+    }
+    }
+
+    database_test! {
+    async fn rule_levels_of_an_unknown_version_are_refused_naming_it_and_the_fit_step(
+        pool: PgPool,
+    ) {
+        write_levels(&pool, LEVELS, &cpu_and_memory()).await;
+        let mut request = levels_request(&[RuleName::CpuHigh]);
+        request.version = "rule-levels-absent".into();
+        let error = rule_levels(&pool, &request).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "normal state version rule-levels-absent is not in the service's database: expected \
+             a version written by the fit step (pipelines/src/steps/fit_rule_levels.py)"
+        );
+    }
+    }
+
+    database_test! {
+    async fn rule_levels_of_a_version_of_another_kind_are_refused_naming_both_kinds(
+        pool: PgPool,
+    ) {
+        write_version(&pool, LEVELS, &[("Tomcat01", USED_MEM, PAYLOAD_KIND, spread(1.0))]).await;
+        let error = rule_levels(&pool, &levels_request(&[RuleName::CpuHigh])).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("normal state version {LEVELS} is of kind series_spread: expected rule_level")
+        );
+    }
+    }
+
+    database_test! {
+    async fn a_row_that_is_not_a_level_of_its_series_rule_is_refused_naming_it(pool: PgPool) {
+        let kind = rule_levels::PAYLOAD_KIND;
+        let cases = [
+            (("Tomcat02", CPU_UTIL, "series_spread.v1", spread(1.0)),
+             "payload_kind series_spread.v1, expected rule_level.v1"),
+            (("Tomcat02", CPU_UTIL, kind, r#"{"rule": "cpu_high", "level": 1}"#.to_owned()),
+             "the payload is not a rule_level.v1: missing field `quantile`"),
+            (("Tomcat02", CPU_UTIL, kind, level("memory_rise", 1.0)),
+             "rule = memory_rise: expected cpu_high, the rule the table assigns to this series"),
+            (("Tomcat02", NOCACHE, kind, level("cpu_high", 1.0)),
+             "rule = cpu_high: expected memory_rise, the rule the table assigns to this series"),
+        ];
+        for (index, (row, reason)) in cases.into_iter().enumerate() {
+            let version = format!("{LEVELS}-{index}");
+            let mut rows = cpu_and_memory().to_vec();
+            rows.push(row.clone());
+            write_levels(&pool, &version, &rows).await;
+            let mut request = levels_request(&[RuleName::CpuHigh]);
+            request.version = version.clone();
+            let error = rule_levels(&pool, &request).await.unwrap_err();
+            let expected = format!(
+                "normal state version {version}, component Tomcat02, series {}: {reason}",
+                row.1
+            );
+            assert!(error.to_string().starts_with(&expected), "{error}");
+        }
+    }
+    }
+
+    database_test! {
+    async fn a_rule_enabled_without_any_row_is_refused_naming_it(pool: PgPool) {
+        write_levels(&pool, LEVELS, &cpu_and_memory()).await;
+        let request = levels_request(&[RuleName::CpuHigh, RuleName::NonheapRise]);
+        let error = rule_levels(&pool, &request).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "normal state version {LEVELS} holds no level of rule nonheap_rise, which the \
+                 experiment enables: expected at least one row of each rule of rule_levels.rules"
+            )
+        );
+    }
+    }
+
+    /// A robust z experiment with no z family and the rule `cpu_high`, from `LEVELS`.
+    const RULED: &str = r#"{"detector":{"agreeing_series":2,"agreement_minutes":3,"algorithm":"robust_z","episode_key":"component_family","families":{},"min_history_minutes":30,"min_points":10,"quiet_minutes":15,"rule_levels":{"hold_readings":3,"min_calls":10,"min_tier_spans":20,"normal_state":"rule-levels-test-v1","pairing_minutes":10,"rise_within_minutes":5,"rules":["cpu_high"],"tiers":{"MG":["MG01","MG02"]}},"window_minutes":60,"z_min":10.0},"name":"x"}"#;
+
+    /// A run of `RULED`: Tomcat01's CPU at 40 for 20 minutes, then at 95 three minutes.
+    fn ruled_run(replay_run_id: &str) -> Vec<ReplayMessage> {
+        let start = ReplayStart {
+            experiment_name: "x".into(),
+            experiment_config: RULED.into(),
+            window_start_ms: WINDOW_START,
+        };
+        let mut messages = vec![envelope(replay_run_id, WINDOW_START, Payload::Start(start))];
+        let values =
+            (0..20)
+                .map(|minute| (minute, 40.0))
+                .chain([(20, 95.0), (21, 95.0), (22, 95.0)]);
+        messages.extend(
+            values.map(|(minute, value)| tomcat_metric(replay_run_id, CPU_UTIL, minute, value)),
+        );
+        let counts = SignalCounts {
+            metric_container: 23,
+            ..SignalCounts::default()
+        };
+        let end = Payload::End(ReplayEnd { counts });
+        messages.push(envelope(replay_run_id, WINDOW_START + 25 * 60_000, end));
+        messages
+    }
+
+    database_test! {
+    async fn a_rule_level_run_writes_its_detection_with_the_level_of_its_version(pool: PgPool) {
+        register_run(&pool, EXPERIMENT, RUN).await;
+        write_levels(&pool, LEVELS, &cpu_and_memory()).await;
+        let tracker = Arc::new(Mutex::new(Tracker::default()));
+        let status = read(&pool, &tracker, ruled_run(RUN)).await;
+        assert_eq!((status.done, status.detections, status.error), (true, 1, None));
+        let once = stored(&pool, RUN).await;
+        assert_eq!(once[0].detected_at, "2021-03-04T02:22:00.000Z");
+        let evidence: serde_json::Value = serde_json::from_str(&once[0].evidence).unwrap();
+        let named = (&evidence["normal_state"], &evidence["rule"], &evidence["level"]);
+        assert_eq!(named, (&json!(LEVELS), &json!("cpu_high"), &json!(80.0)));
+        let again = read(&pool, &tracker, ruled_run(RUN)).await;
+        assert_eq!((again.done, again.detections), (true, 1));
+        assert_eq!(stored(&pool, RUN).await, once, "the same rows byte for byte");
+    }
     }
 }

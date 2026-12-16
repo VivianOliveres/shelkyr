@@ -377,9 +377,37 @@ impl Reader {
         }
     }
 
-    /// The normal state the detector of run `replay_run_id` needs, read and handed to it; a
-    /// read that fails puts the run in error.
+    /// The normal state the detector of run `replay_run_id` needs, read and handed to it: the
+    /// spreads of a minimum deviation, the levels of a rule table. A read that fails puts the
+    /// run in error.
     fn load_normal_state(&self, replay_run_id: &str) {
+        self.load_series_spreads(replay_run_id);
+        self.load_rule_levels(replay_run_id);
+    }
+
+    fn load_rule_levels(&self, replay_run_id: &str) {
+        let Some(needed) = lock(&self.tracker).rule_levels_needed(replay_run_id) else {
+            return;
+        };
+        match self.store.rule_levels(&needed) {
+            Ok(levels) => {
+                info!(
+                    replay_run_id,
+                    normal_state = %needed.version,
+                    series = levels.len(),
+                    "rule levels loaded"
+                );
+                lock(&self.tracker).record_rule_levels(replay_run_id, levels);
+            }
+            Err(error) => self.fail(
+                replay_run_id,
+                format!("the normal state could not be loaded: {error}"),
+                error.detail(),
+            ),
+        }
+    }
+
+    fn load_series_spreads(&self, replay_run_id: &str) {
         let Some(needed) = lock(&self.tracker).normal_state_needed(replay_run_id) else {
             return;
         };
@@ -629,7 +657,8 @@ mod tests {
     #[derive(Debug, Default)]
     struct Calls {
         opened: Vec<String>,
-        /// Each normal state read: (version, suffixes).
+        /// Each normal state read: (version, suffixes) of spreads, (version, rule names) of
+        /// rule levels.
         loaded: Vec<(String, Vec<String>)>,
         /// Each detection, with whether the status showed its run done when it was written.
         inserted: Vec<(Detection, bool)>,
@@ -672,6 +701,25 @@ mod tests {
             let key = ("Tomcat01".into(), "OSLinux-CPU_CPU_CPUCpuUtil".into());
             (!self.refuse_normal_state)
                 .then(|| SeriesSpreads::from([(key, 0.5)]))
+                .ok_or(refused)
+        }
+
+        fn rule_levels(
+            &self,
+            request: &crate::rule_levels::RuleLevelsRequest,
+        ) -> Result<crate::rule_levels::LevelTable, crate::store::StoreError> {
+            let rules = request.rules.iter().map(|rule| rule.name().to_owned());
+            let asked = (request.version.clone(), rules.collect());
+            self.calls.lock().unwrap().loaded.push(asked);
+            let refused = crate::store::StoreError::UnknownRuleLevels(request.version.clone());
+            let level = crate::rule_levels::Level {
+                rule: crate::rule_levels::RuleName::CpuHigh,
+                level: 30.0,
+                quantile: 0.999,
+            };
+            let key = ("Tomcat01".into(), "OSLinux-CPU_CPU_CPUCpuUtil".into());
+            (!self.refuse_normal_state)
+                .then(|| crate::rule_levels::LevelTable::from([(key, level)]))
                 .ok_or(refused)
         }
 
@@ -1561,6 +1609,84 @@ mod tests {
         assert!(harness.calls.lock().unwrap().inserted.is_empty());
         let failed = lines(&logs, "the run is in error: it will not be reported done");
         assert_eq!(failed.len(), 1);
+    }
+
+    /// A robust z experiment with no z family and the rule `cpu_high` of the rule table, its
+    /// levels from normal state `rule-levels-test-v1`, deciding on one reading.
+    const RULED: &str = r#"{"detector":{"agreeing_series":1,"agreement_minutes":3,"algorithm":"robust_z","families":{},"min_history_minutes":0,"min_points":2,"quiet_minutes":15,"rule_levels":{"hold_readings":1,"min_calls":10,"min_tier_spans":20,"normal_state":"rule-levels-test-v1","pairing_minutes":10,"rise_within_minutes":5,"rules":["cpu_high"],"tiers":{"MG":["MG01","MG02"]}},"window_minutes":60,"z_min":10.0},"name":"x"}"#;
+
+    #[test]
+    fn start_of_an_open_run_reads_the_rule_levels_its_detector_needs() {
+        let harness = Harness::new();
+        let mut reader = harness.reader();
+        let logs = captured(Level::INFO, || run_of(&mut reader, RULED));
+        let loaded = harness.calls.lock().unwrap().loaded.clone();
+        let rules = vec!["cpu_high".to_owned()];
+        assert_eq!(loaded, [("rule-levels-test-v1".to_owned(), rules)]);
+        let tracker = harness.tracker.lock().unwrap();
+        assert_eq!(
+            tracker.rule_levels_needed(RUN),
+            None,
+            "handed to the detector"
+        );
+        let status = tracker.status("v");
+        assert_eq!((status.done, status.error), (true, None));
+        let inserted = harness.calls.lock().unwrap().inserted.clone();
+        let evidence: Vec<&Json> = inserted.iter().map(|(row, _)| &row.evidence).collect();
+        assert_eq!(evidence.len(), 1, "one episode: {evidence:?}");
+        assert_eq!(
+            (&evidence[0]["rule"], &evidence[0]["level"]),
+            (&Json::from("cpu_high"), &Json::from(30.0))
+        );
+        let line = lines(&logs, "rule levels loaded");
+        assert_eq!(line.len(), 1);
+        assert_eq!(
+            (&line[0]["normal_state"], &line[0]["series"]),
+            (&Json::from("rule-levels-test-v1"), &Json::from(1))
+        );
+    }
+
+    #[test]
+    fn a_run_with_a_floor_and_a_rule_table_reads_both_normal_states() {
+        let both = FLOORED.replace(
+            r#""z_min":10.0}"#,
+            r#""z_min":10.0,"rule_levels":{"hold_readings":1,"min_calls":10,"min_tier_spans":20,"normal_state":"rule-levels-test-v1","pairing_minutes":10,"rise_within_minutes":5,"rules":["memory_rise"],"tiers":{"MG":["MG01","MG02"]}}}"#,
+        );
+        let harness = Harness::new();
+        let mut reader = harness.reader();
+        run_of(&mut reader, &both);
+        let loaded = harness.calls.lock().unwrap().loaded.clone();
+        let expected = [
+            (
+                "series-spread-test-v1".to_owned(),
+                vec!["CPU_CPU_CPUCpuUtil".to_owned()],
+            ),
+            (
+                "rule-levels-test-v1".to_owned(),
+                vec!["memory_rise".to_owned()],
+            ),
+        ];
+        assert_eq!(loaded, expected);
+        let status = harness.tracker.lock().unwrap().status("v");
+        assert_eq!((status.done, status.error), (true, None));
+    }
+
+    #[test]
+    fn rule_levels_not_read_put_the_run_in_error_and_write_nothing() {
+        let mut harness = Harness::new();
+        harness.refuse_normal_state = true;
+        let mut reader = harness.reader();
+        run_of(&mut reader, RULED);
+        let status = harness.tracker.lock().unwrap().status("v");
+        let error = status.error.unwrap();
+        assert_eq!(
+            error,
+            "the normal state could not be loaded: normal state version rule-levels-test-v1 is \
+             not in the service's database: expected a version written by the fit step \
+             (pipelines/src/steps/fit_rule_levels.py)"
+        );
+        assert!(!status.done);
+        assert!(harness.calls.lock().unwrap().inserted.is_empty());
     }
 
     #[test]

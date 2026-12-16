@@ -23,6 +23,8 @@ pub mod message;
 pub mod min_deviation;
 pub mod rise;
 pub mod robust_z;
+pub mod rule_levels;
+pub mod rule_readings;
 pub mod static_threshold;
 pub mod store;
 pub mod tier_share;

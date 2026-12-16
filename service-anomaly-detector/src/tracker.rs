@@ -25,6 +25,7 @@ use crate::message::{
     Payload, ReplayEnd, ReplayMessage, ReplayStart, SCHEMA_SHA256, Signal, SignalCounts,
 };
 use crate::min_deviation::{NormalStateRequest, SeriesSpreads};
+use crate::rule_levels::{LevelTable, RuleLevelsRequest};
 
 /// One row of the `detection` table (`infra-local/migrations/000003_detection.up.sql`).
 #[derive(Clone, Debug, PartialEq)]
@@ -103,6 +104,19 @@ impl Run {
             self.latest_available_time_ms.max(message.available_time_ms);
     }
 
+    /// The version of the normal state the detector still waits for, if any.
+    fn normal_state_missing(&self) -> Option<String> {
+        let spreads = self
+            .detector
+            .normal_state_needed()
+            .map(|needed| needed.version);
+        spreads.or_else(|| {
+            self.detector
+                .rule_levels_needed()
+                .map(|needed| needed.version)
+        })
+    }
+
     /// The detector's decisions on the telemetry row `message`, at the current clock, in their
     /// order; none once the run is in error, nor for a run read without writing. A detector
     /// still waiting for its normal state puts the run in error: it would decide without it.
@@ -110,10 +124,10 @@ impl Run {
         if self.error.is_some() || self.read_only {
             return Vec::new();
         }
-        if let Some(needed) = self.detector.normal_state_needed() {
+        if let Some(version) = self.normal_state_missing() {
             self.error = Some(format!(
-                "normal state {} was not handed to the detector before the first row of the run",
-                needed.version
+                "normal state {version} was not handed to the detector before the first row of \
+                 the run"
             ));
             return Vec::new();
         }
@@ -239,6 +253,22 @@ impl Tracker {
     pub fn record_normal_state(&mut self, replay_run_id: &str, spreads: SeriesSpreads) {
         if let Some(run) = self.current_mut(replay_run_id) {
             run.detector.load_normal_state(spreads);
+        }
+    }
+
+    /// The levels the detector of run `replay_run_id` must be handed before its first row,
+    /// while it is the current run and has not been handed them.
+    pub fn rule_levels_needed(&self, replay_run_id: &str) -> Option<RuleLevelsRequest> {
+        self.run
+            .as_ref()
+            .filter(|run| run.replay_run_id == replay_run_id)
+            .and_then(|run| run.detector.rule_levels_needed())
+    }
+
+    /// The levels of run `replay_run_id` were read: its detector holds them from now.
+    pub fn record_rule_levels(&mut self, replay_run_id: &str, levels: LevelTable) {
+        if let Some(run) = self.current_mut(replay_run_id) {
+            run.detector.load_rule_levels(levels);
         }
     }
 
@@ -1148,11 +1178,65 @@ mod tests {
         assert!(status.done);
     }
 
+    /// A robust z run with no z family and the rule `cpu_high` of the rule table, its levels
+    /// from normal state `rule-levels-test-v1`.
+    const RULED: &str = r#"{"detector":{"agreeing_series":1,"agreement_minutes":3,"algorithm":"robust_z","families":{},"min_history_minutes":0,"min_points":2,"quiet_minutes":15,"rule_levels":{"hold_readings":3,"min_calls":10,"min_tier_spans":20,"normal_state":"rule-levels-test-v1","pairing_minutes":10,"rise_within_minutes":5,"rules":["cpu_high"],"tiers":{"MG":["MG01","MG02"]}},"window_minutes":60,"z_min":10.0},"name":"x"}"#;
+
+    fn ruled_request() -> RuleLevelsRequest {
+        RuleLevelsRequest {
+            version: "rule-levels-test-v1".into(),
+            rules: vec![crate::rule_levels::RuleName::CpuHigh],
+        }
+    }
+
+    #[test]
+    fn a_run_whose_detector_needs_rule_levels_names_them_until_they_are_recorded() {
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", RULED));
+        assert_eq!(tracker.rule_levels_needed("run-a"), Some(ruled_request()));
+        assert_eq!(tracker.normal_state_needed("run-a"), None);
+        assert_eq!(tracker.rule_levels_needed("run-old"), None);
+        tracker.record_rule_levels("run-old", LevelTable::new());
+        assert_eq!(tracker.rule_levels_needed("run-a"), Some(ruled_request()));
+        tracker.record_rule_levels("run-a", LevelTable::new());
+        assert_eq!(tracker.rule_levels_needed("run-a"), None);
+        tracker.apply(1, &metric("run-a", WINDOW_START + 1_000));
+        tracker.apply(2, &end("run-a", 1, 0));
+        let status = tracker.status("v");
+        assert_eq!(status.error, None);
+        assert!(status.done);
+    }
+
+    #[test]
+    fn a_row_before_the_rule_levels_are_recorded_puts_the_run_in_error() {
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", RULED));
+        let row = tracker.apply(1, &metric("run-a", WINDOW_START + 1_000));
+        assert_eq!(detection_of(row), None);
+        tracker.apply(2, &end("run-a", 1, 0));
+        let status = tracker.status("v");
+        assert_eq!(
+            status.error.as_deref(),
+            Some(
+                "normal state rule-levels-test-v1 was not handed to the detector before the \
+                 first row of the run"
+            )
+        );
+        assert!(!status.done);
+    }
+
     #[test]
     fn a_run_without_a_floor_needs_no_normal_state() {
         let mut tracker = Tracker::default();
         tracker.apply(0, &start_with("run-a", EVERY_MINUTE));
         assert_eq!(tracker.normal_state_needed("run-a"), None);
+    }
+
+    #[test]
+    fn a_run_without_a_rule_table_needs_no_rule_levels() {
+        let mut tracker = Tracker::default();
+        tracker.apply(0, &start_with("run-a", FLOORED));
+        assert_eq!(tracker.rule_levels_needed("run-a"), None);
     }
 
     #[test]
