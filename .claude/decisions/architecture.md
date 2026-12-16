@@ -588,3 +588,19 @@ through a small memory move); making them findable on the disk_io family is not 
 The train-day results of these experiments are in-sample for the spread; the tuning days
 are not. The gain expected on the tuning days (about 3 false positives of 9) is inside the
 score's interval.
+
+## 2026-12-16: The minimum deviation at 1 spread on the memory family is the base of the next experiments
+
+**Problem**: three values of `spreads` were replayed (`docs/anomaly-detector.md`, "Step 4").
+Every difference with no rule is inside the score's interval, so the replays do not choose.
+**Decided** (owner, 2026-12-16, on Claude's recommendation): the next experiments start
+from `robust-z-z20-k3-w30-rise5-floor1`. It has the highest score on the tuning days (38.4
+against 37.4 with no rule) and on the train days, and 6 false positives against 9 on the
+tuning days, for one found incident less.
+**Rejected**:
+- No rule: 3 more false positives on the tuning days; the incidents it keeps ("high disk
+  I/O read usage" on Tomcats) are found through a small memory move, by accident.
+- 0.5 spread: no false positive removed on the tuning days. 2 spreads: one more incident
+  lost for one false positive.
+**Open**: the gain is not shown outside the interval; the disk I/O incidents remain to be
+made findable on their own family.
