@@ -893,3 +893,69 @@ positives on tuning.
 IG rule was chosen among 160 candidates on 8 incidents, with the tuning numbers in view.
 The `IG02` packet loss of 03-09 moves nothing on IG. No other component's normal period
 has been checked for unlabelled faults.
+
+## 2026-12-17: The detector gets one last pass (`rule-levels-v4`), is then frozen, and the explainer starts; symptoms cannot be its basis on this dataset
+
+**Problem**: after `rule-levels-v3` (train 57.6, 40/43, 29 FP; tuning 79.9, 45/50, 9 FP;
+eval 52.3, 38/43, 31 FP) the owner asked whether the remaining false positives are a
+tuning problem, an algorithm problem or a missing module, then whether the detector should
+alert on symptoms (latency, availability) as the SRE workbook says, leaving CPU, memory
+and disk to the explainer. Three offline studies on the train and tuning days (scratch
+`false-alerts-v3/`, `sli-ceiling/`, `rule-levels-v4/`; the eval days were not read):
+- Of the 38 false positives, 18 look like a labelled incident on every KPI read (disk I/O
+  bursts, memory steps, the `IG02` CPU episodes), 14 go with a parameter, 3 with a JVM
+  restart, 3 are the same event alerted twice on one component. No margin, duration or
+  count of co-moving KPIs separates true from false alerts.
+- About 36 of the 93 incidents show on a latency or availability signal beyond chance (48
+  seen, about 12 expected by chance): 26 of 35 network faults, 22 of the 58 others. Normal
+  latency has a heavy tail (median 33 ms, mean 250 ms, 60-second timeouts), so a mean above
+  500 ms holds on 23% of normal minutes. Symptom-only detectors score -44.3 and -10.8
+  (hand values, user side) and 16.9 and 3.9 (each series against its own 99.9th
+  percentile), and a symptom does not name the faulty component.
+- The reference material of the position (the owner's primer, the job description, the
+  vendor articles) takes the trigger as given and scores the diagnosis; `record.csv` is the
+  list of injected causes, an answer key for the explainer, not a list of alerts.
+**Decided** (proposed by Claude, approved by the owner on 2026-12-17):
+- The detector stays a table of cause rules: on this dataset the labelled incidents are
+  resource faults on one instance of a redundant tier, and most reach no SLI. The target of
+  2026-12-16 (every incident found, no false positive) is not reachable here by either
+  approach; the result says how far it is.
+- One last experiment, `rule-levels-v4`, is `rule-levels-v3` with: one episode per
+  component (15 quiet minutes); an inbound gap floor of 500 ms; `tier_share_low` at a
+  static level of 0.05 held 3 readings, in place of its fitted level (`MG02`'s was 0); a
+  non-heap rise floor of 2 MB; `memory_rise` and `nonheap_rise` silent for 60 minutes after
+  a JVM restart (a `JVM_Uptime` point lower than the previous one; IG and MG only); a new
+  rule on the Apaches: an Apache's share of the pair's access-log lines at or under 0.20
+  for 3 readings while its median share over the 30 previous minutes was at least 0.25.
+  Offline estimate: train 70.2 (41/43, 20 FP), tuning 83.8 (46/50, 7 FP), no incident lost.
+- It is replayed on the train and tuning days, then the detector is frozen and the
+  explainer starts. The explainer may dismiss an alert; how a dismissed alert is scored is
+  a metric definition left to the owner.
+**Rejected**:
+- A symptom-only detector, and symptom alerts with the resource rules as evidence only:
+  the second would drop about 41 of the 85 incidents the rules find and gain at most 4.
+- A corroboration module (two rules on a component, or two components of the call path,
+  within 2 to 15 minutes): keeps at most 13 of 43 train incidents.
+- A static CPU level on one reading (80, 90, 95%), alone or beside the fitted level: no
+  incident gained, 5 train false positives added; alone it loses the Redis and Apache
+  incidents, whose faults stay under 80%.
+- A hand-set static filesystem level (80, 85, 90%): 2 to 8 more train false positives
+  (`Mysql02` stays above 90%, the MG disks fill). The disk space rise held 3 readings:
+  loses 3 of 4 incidents.
+- Leaving the abnormal episodes that set a level out of the fit (`Tomcat02` CPU 99.96,
+  `Tomcat01` gap 4,225 ms, `apache01` memory rise, 13 episodes in all): each adds false
+  positives and gains nothing, the high levels guard against other unlabelled faults. One
+  pooled level per type for every twin: loses 3 CPU incidents.
+- The callers' latency towards a component (against its own level, against its twin, or
+  in place of the gap): more false positives, no incident gained. The Apache 5xx share: it
+  appears only inside incidents already found.
+- Fitted to one or two alerts or chosen on a tuning day, left out: the CPU level times
+  1.05, the memory floor at 2.5, a 30-minute quiet period, the MG JVM CPU level times 1.1
+  (3 tuning false positives for the one incident matched by luck, `apache02` latency
+  03-10 15:19), the disk space rise held 2 readings (1 false positive for 240 s on one
+  incident), the Apache share at 0.30 (the edge of its range).
+**Open**: the gap floor and the Apache rule were chosen with the tuning days in view;
+without them tuning is estimated at 79.9 (44/50). The restart silence rests on one event
+and cannot cover the Tomcats, which report no uptime. Two Apache outages less than 15
+minutes apart now make one episode. Whether the eval days are scored again on the frozen
+detector is the owner's grant.
