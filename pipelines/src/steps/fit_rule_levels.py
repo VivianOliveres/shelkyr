@@ -2,7 +2,9 @@
 days: a normal state of kind `rule_level` (`.claude/decisions/architecture.md`, 2026-12-16,
 "The detector becomes a rule table per component type, its levels fitted on the normal period
 of the train days"; 2026-12-17, "The memory rise gets a floor, IG gets a user-CPU rule with one
-level per type, and the fit leaves out listed abnormal windows").
+level per type, and the fit leaves out listed abnormal windows"; 2026-12-17, "The detector gets
+one last pass (`rule-levels-v4`)..."). A rule the table marks not `fitted` (`tier_share_low`)
+gets no row: its level is the experiment's static level.
 
 The rules, their readings and their decisions are defined in `ml.rule_features`, the one
 definition this step and the parity fixture of the Rust service share. The level of a series
@@ -57,8 +59,8 @@ window on a tuning or eval day included).
   level this is: a loader refuses a row whose rule is not the rule the experiment assigns to
   that series. `level` is compared as described below; a level fitted per type is the same
   number in each member's row, the service reads it as any other. `quantile` (0.999 by
-  default, 0.001 for `tier_share_low`) and `points` (the normal statistics fitted on, pooled
-  for a level per type) are provenance.
+  default, its mirror for a rule firing below) and `points` (the normal statistics fitted
+  on, pooled for a level per type) are provenance. A rule not `fitted` has no row.
 - The rules (name, family, series, component types, statistic, direction), in this order:
   `cpu_high`, cpu, KPI suffix `CPU_CPU_CPUCpuUtil`, every type but IG, value, above;
   `jvm_cpu_high`, cpu, `JVM_JVM_CPULoad`, IG and MG, value, above; `inbound_gap_high`,
@@ -68,7 +70,8 @@ window on a tuning or eval day included).
   `JVM_Memory_NoHeapMemoryUsed`, IG and MG, rise, above; `user_cpu_high`, cpu,
   `CPU_CPU_CPUUserTime`, IG, value, above. Every type: apache, IG, MG, Mysql, Redis, Tomcat;
   a component's type is its `cmdb_id` without its trailing ASCII digits. A series is read by
-  one rule.
+  one rule. Every rule is `fitted` but `tier_share_low`; `memory_rise` and `nonheap_rise`
+  are `silent_after_restart`.
 - Readings. KPI: each `metric_container` point of a non-finite value excepted, at its event
   time; a point not after its series' last is no reading. Trace, by available time, UTC
   minutes, a minute judged once when the replay clock reaches its end, its reading at that
@@ -85,20 +88,29 @@ window on a tuning or eval day included).
 - Floors: `[detector.rule_levels.floors]` of the experiment, by rule name, a number (e.g.
   `memory_rise = 2.0`); an alert-design choice, never fitted and never in the normal state.
   Only a rule firing `above` may have one; a rule without one has none.
+- Static levels: `[detector.rule_levels.static_levels]`, by rule name, a number at or above
+  0 (e.g. `tier_share_low = 0.05`), the level of every series of a rule not `fitted`, in
+  place of a row of the normal state, which is not read for it. Only a rule not `fitted`
+  may have one.
+- Restart silence: `restart_silence_minutes` of `[detector.rule_levels]`, an integer of at
+  least 1, none without the key; the restarts and the silenced decisions are those of
+  `ml.rule_features` (its module docstring).
 - Decision, at the reading's time (a trace minute: the clock that closed it), with the
   rule's family: `above`, the statistic is at or above the level (`>=`), or, for a rule with
   a floor, at or above `max(level, floor)`; `below`, at or below the level (`<=`). A value
   rule decides when its reading and the 2 readings of its series before it
   all hold, whatever the time between them, and again at each later reading while they do; a
   rise rule decides on one reading. A series without a row decides nothing.
-- Grouping: the decisions go through the episodes of the method, keyed by component and
-  family (`episode_key = "component_family"`, `quiet_minutes` 15), as today.
+- Grouping: the decisions go through the episodes of the method, keyed as the experiment's
+  `episode_key` says (`component` from `rule-levels-v4` on), `quiet_minutes` 15.
+- The log share drop (`[detector.log_share_drop]`) has no level and no row:
+  `ml.rule_features.LogShareDrop`.
 - Parity fixture: `service-anomaly-detector/tests/fixtures/rule_levels.json`, written by
   `generate_rule_levels.py` beside it from `ml.rule_features`, held equal to it by
   `pipelines/tests/unit/test_rule_levels_fixture.py`.
 
 Run: `just step fit_rule_levels --start-date 2021-03-04 --end-date 2021-03-07
---version-id rule-levels-train-v3`
+--version-id rule-levels-train-v4`
 Exit codes: 0, written (or computed, under `--dry-run`); 1, a refusal (`EXPECTED_ERRORS`).
 """
 
@@ -132,6 +144,7 @@ from ml.normal_state import (
 )
 from ml.reproducibility import log_run_provenance
 from ml.rule_features import (
+    FITTED_RULES,
     MIN_CALLS,
     MIN_TIER_SPANS,
     PAIRING_MINUTES,
@@ -287,7 +300,8 @@ def is_pooled() -> pl.Expr:
 
 
 def _quantiles(normal: pl.DataFrame, by: list[str], quantile: float) -> pl.DataFrame:
-    """Per group of `by` (`rule` first): `level`, `quantile` and `points` of the statistics."""
+    """Per group of `by` (`rule` first) of a fitted rule: `level`, `quantile` and `points` of
+    the statistics."""
     frames = [
         normal.filter(pl.col("rule") == rule.name)
         .group_by(by)
@@ -298,7 +312,7 @@ def _quantiles(normal: pl.DataFrame, by: list[str], quantile: float) -> pl.DataF
             pl.lit(rule_quantile(rule.name, quantile)).alias("quantile"),
             pl.len().cast(pl.UInt32).alias("points"),
         )
-        for rule in RULES
+        for rule in FITTED_RULES
     ]
     return pl.concat(frames)
 
@@ -310,10 +324,10 @@ def fit_levels(
     quantile: float,
 ) -> pl.DataFrame:
     """One row per series fitted: `rule`, `component`, `series`, `level`, `quantile`,
-    `points`, sorted by component and series. `readings`: `READINGS_SCHEMA`, sorted. A
-    statistic is normal outside every window of `windows` and outside its component's
-    `abnormal` windows. A pooled rule's level is fitted on the normal statistics of the
-    members of the type with enough readings, and written for each of them."""
+    `points`, sorted by component and series, none of a rule not fitted. `readings`:
+    `READINGS_SCHEMA`, sorted. A statistic is normal outside every window of `windows` and
+    outside its component's `abnormal` windows. A pooled rule's level is fitted on the normal
+    statistics of the members of the type with enough readings, and written for each of them."""
     key = ["rule", "component", "series"]
     columns = [*key, "level", "quantile", "points"]
     enough = (
@@ -371,10 +385,10 @@ def state_rows(version_id: str, levels: pl.DataFrame) -> list[tuple[Any, ...]]:
 
 
 def fit_counts(levels: pl.DataFrame, removed: dict[str, int]) -> dict[str, int]:
-    """What is logged of a fit: counts only, the series of each rule and the readings the
-    abnormal windows removed per component (`removed_readings`)."""
+    """What is logged of a fit: counts only, the series of each fitted rule and the readings
+    the abnormal windows removed per component (`removed_readings`)."""
     per_rule = dict(levels.group_by("rule").len().iter_rows())
-    counts = {f"series_{rule.name}": per_rule.get(rule.name, 0) for rule in RULES}
+    counts = {f"series_{rule.name}": per_rule.get(rule.name, 0) for rule in FITTED_RULES}
     abnormal = {f"abnormal_removed_{component}": n for component, n in removed.items()}
     return {
         "series": levels.height,
@@ -393,7 +407,8 @@ def fit_params(version_id: str, days: Sequence[date], quantile: float) -> dict[s
         "days": ",".join(str(day) for day in days),
         "datasets": f"{CONTAINER},{SPANS}",
         "quantile": quantile,
-        "rules": ",".join(rule.name for rule in RULES),
+        "rules": ",".join(rule.name for rule in FITTED_RULES),
+        "rules_not_fitted": ",".join(rule.name for rule in RULES if not rule.fitted),
         "readings": READINGS,
         "rise_within_minutes": RISE_WITHIN_MINUTES,
         "min_calls": MIN_CALLS,

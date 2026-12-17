@@ -1,0 +1,107 @@
+# rule-levels-v3 with the six changes of .claude/decisions/architecture.md, 2026-12-17
+# ("The detector gets one last pass (`rule-levels-v4`), is then frozen, and the explainer
+# starts; symptoms cannot be its basis on this dataset"), measured offline together on the
+# train and tuning days (scratch rule-levels-v4/, its SAFE combination); the detector is
+# frozen after this experiment:
+# - episode_key = "component": one episode per component, 15 quiet minutes, whatever the
+#   family of the decisions (rule-levels-v3 kept one per component and family).
+# - [detector.rule_levels.floors] inbound_gap_high = 500.0 (ms) and nonheap_rise = 2000000.0
+#   (bytes, 2 MB): beside memory_rise's, each rule fires at the larger of its fitted level and
+#   its floor. Alert-design choices, written here, never fitted.
+# - [detector.rule_levels.static_levels] tier_share_low = 0.05: the tier share fires at or
+#   under 0.05 for hold_readings readings on every member of a tier, in place of a fitted level
+#   (MG02's was 0 and hid an incident). The rule table marks tier_share_low as not fitted
+#   (pipelines/src/ml/rule_features.py): the fit writes no row for it.
+# - restart_silence_minutes = 60: the decisions of memory_rise and nonheap_rise are dropped
+#   from a JVM restart of their component (a JVM_Uptime point lower than the previous one of
+#   its series; IG and MG only report it) until 60 minutes after it, the restart's own time
+#   included.
+# - [detector.log_share_drop]: an Apache's share of the access-log lines of the pair, per
+#   minute holding at least 20 of them, at or under 0.20 for 3 readings while the median of
+#   its readings over the 30 minutes before the first of them is at least 0.25 (10 readings
+#   or more): a twin that was serving and stops. No fitted level; family network, like the
+#   Apache log count drop.
+# - normal_state rule-levels-train-v4: the levels refitted on the train days by
+#   pipelines/src/steps/fit_rule_levels.py, without tier_share_low; the other levels are fitted
+#   as rule-levels-train-v3's were.
+# Everything else is rule-levels-v3's: the rules of the table, the disk rises, the Apache log
+# count drop and its gate, no z family, 15 quiet minutes. hold_readings, rise_within_minutes,
+# min_calls, pairing_minutes, min_tier_spans and tiers are the values the levels were fitted
+# with (pipelines/src/ml/rule_features.py).
+# The rule table, the restarts and the log share drop are defined in
+# pipelines/src/ml/rule_features.py, the reference the service is held to by its parity
+# fixture (service-anomaly-detector/tests/fixtures/rule_levels.json).
+# A file that has replay runs is not edited: a changed value is a new file.
+
+[detector]
+algorithm = "robust_z"
+z_min = 20.0
+agreeing_series = 3
+agreement_minutes = 3
+window_minutes = 30
+min_history_minutes = 30
+min_points = 10
+quiet_minutes = 15
+episode_key = "component"
+
+# No z family: every metric decision is a rule of the table or a rise.
+[detector.families]
+
+[[detector.rise]]
+family = "disk_space"
+suffix = "_FSCapacity"
+rise_min = 5.0
+within_minutes = 5
+
+[[detector.rise]]
+family = "disk_io"
+suffix = "LOCALDISK-sdb_DSKReadWrite"
+rise_min = 50000.0
+within_minutes = 5
+
+[detector.rule_levels]
+normal_state = "rule-levels-train-v4"
+rules = ["cpu_high", "jvm_cpu_high", "inbound_gap_high", "tier_share_low", "memory_rise", "nonheap_rise", "user_cpu_high"]
+hold_readings = 3
+rise_within_minutes = 5
+min_calls = 10
+pairing_minutes = 10
+min_tier_spans = 20
+restart_silence_minutes = 60
+
+[detector.rule_levels.tiers]
+MG = ["MG01", "MG02"]
+Tomcat = ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]
+
+[detector.rule_levels.floors]
+memory_rise = 2.0
+inbound_gap_high = 500.0
+nonheap_rise = 2000000.0
+
+[detector.rule_levels.static_levels]
+tier_share_low = 0.05
+
+[detector.log_count_drop]
+family = "network"
+log_name = "apache_access_log"
+components = ["apache01", "apache02"]
+ratio = 0.3
+min_reference = 100.0
+window_minutes = 30
+min_points = 10
+
+[detector.log_count_drop.gate]
+log_name = "localhost_access_log"
+components = ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]
+ratio = 0.5
+
+[detector.log_share_drop]
+family = "network"
+log_name = "apache_access_log"
+components = ["apache01", "apache02"]
+min_lines = 20
+level = 0.2
+hold_readings = 3
+prior_minutes = 30
+prior_level = 0.25
+min_prior_readings = 10

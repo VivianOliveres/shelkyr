@@ -18,19 +18,31 @@
 //!   the trace readings. Every key is required: the levels were fitted with given values, and
 //!   the experiment says which. An unknown key, a missing one or a value of another form is an
 //!   error of the run.
-//! - `[detector.rule_levels.floors]`, the one optional table: by rule name, a number, the floor
+//! - `[detector.rule_levels.floors]`, optional: by rule name, a number, the floor
 //!   of that rule (`.claude/decisions/architecture.md`, 2026-12-17, "The memory rise gets a
 //!   floor, IG gets a user-CPU rule with one level per type, and the fit leaves out listed
 //!   abnormal windows"). A rule with a floor decides against the larger of its series' level and
 //!   its floor; an alert-design choice, never fitted. A floor of a rule the table does not hold,
 //!   of a rule firing below its level, of a rule the experiment does not enable, or that is not
 //!   a number is an error of the run. Without the table, no rule has a floor.
+//! - `[detector.rule_levels.static_levels]`, optional (`.claude/decisions/architecture.md`,
+//!   2026-12-17, "The detector gets one last pass (`rule-levels-v4`)..."): by rule name, a
+//!   number at or above 0, the level of every series of a rule the table marks not `fitted`
+//!   (`tier_share_low`), compared in the rule's direction and held as any value rule. A static
+//!   level of a rule the table does not hold, of a fitted rule, of a rule not enabled, or that
+//!   is not a number at or above 0 is an error of the run, and so is a rule enabled that is not
+//!   fitted and has none.
+//! - `restart_silence_minutes`, optional: a whole number, at least 1, only beside a rule
+//!   enabled that the table marks `silent_after_restart` (`memory_rise`, `nonheap_rise`); the
+//!   decisions of such a rule are dropped for that long after a restart of their component
+//!   (`restart_silence.rs`). Without the key, nothing is dropped.
 //! - A normal state row is `rule_level.v1`: `{"rule", "level", "quantile", "points"}`, every
 //!   field required, none other. Its `rule` must be the rule the table assigns to its series
 //!   (`rule_of_series`), whether or not the experiment enables it. A version that is missing,
 //!   of another kind, holding a row of another payload kind or shape, or holding no row of a
-//!   rule enabled is an error of the run, never a default. A series without a row decides
-//!   nothing.
+//!   fitted rule enabled is an error of the run, never a default. A row of a rule that is not
+//!   fitted is checked, then left out: it is never read. A series of a fitted rule without a
+//!   row decides nothing.
 //!
 //! Nothing here reads the wall clock or does I/O; the maps are ordered.
 
@@ -40,7 +52,7 @@ use serde::Deserialize;
 use serde_json::Value as Json;
 
 use crate::rise::RiseParams;
-use crate::robust_z::{ParamsError, count, name};
+use crate::robust_z::{ParamsError, count, name, present};
 use crate::tier_share::tiers;
 
 /// The kind of a normal state version of rule levels: the fit step's `KIND`, held equal by
@@ -108,6 +120,12 @@ pub struct Rule {
     pub types: &'static [&'static str],
     pub statistic: Statistic,
     pub direction: Direction,
+    /// False for a rule whose level is the experiment's static level, never fitted: one level
+    /// for every series (`[detector.rule_levels.static_levels]`), no row of the normal state.
+    pub fitted: bool,
+    /// Its decisions are dropped for a while after a restart of their component
+    /// (`restart_silence_minutes`, `restart_silence.rs`).
+    pub silent_after_restart: bool,
 }
 
 /// The rule table: its one definition in the crate, held equal to the fixture's by the parity
@@ -120,6 +138,8 @@ pub const RULES: [Rule; 7] = [
         types: NOT_IG_TYPES,
         statistic: Statistic::Value,
         direction: Direction::Above,
+        fitted: true,
+        silent_after_restart: false,
     },
     Rule {
         name: RuleName::JvmCpuHigh,
@@ -128,6 +148,8 @@ pub const RULES: [Rule; 7] = [
         types: JVM_TYPES,
         statistic: Statistic::Value,
         direction: Direction::Above,
+        fitted: true,
+        silent_after_restart: false,
     },
     Rule {
         name: RuleName::InboundGapHigh,
@@ -136,7 +158,11 @@ pub const RULES: [Rule; 7] = [
         types: TRACE_TYPES,
         statistic: Statistic::Value,
         direction: Direction::Above,
+        fitted: true,
+        silent_after_restart: false,
     },
+    // A static level: MG02's fitted level was 0 and hid an incident (2026-12-17,
+    // `rule-levels-v4`).
     Rule {
         name: RuleName::TierShareLow,
         family: "network",
@@ -144,6 +170,8 @@ pub const RULES: [Rule; 7] = [
         types: TRACE_TYPES,
         statistic: Statistic::Value,
         direction: Direction::Below,
+        fitted: false,
+        silent_after_restart: false,
     },
     Rule {
         name: RuleName::MemoryRise,
@@ -152,6 +180,8 @@ pub const RULES: [Rule; 7] = [
         types: ALL_TYPES,
         statistic: Statistic::Rise,
         direction: Direction::Above,
+        fitted: true,
+        silent_after_restart: true,
     },
     Rule {
         name: RuleName::NonheapRise,
@@ -160,6 +190,8 @@ pub const RULES: [Rule; 7] = [
         types: JVM_TYPES,
         statistic: Statistic::Rise,
         direction: Direction::Above,
+        fitted: true,
+        silent_after_restart: true,
     },
     // On IG in place of `cpu_high`: total CPU also counts disk waits (2026-12-17). Its level is
     // fitted once for the type, a concern of the fit only: the row of each IG holds it.
@@ -170,6 +202,8 @@ pub const RULES: [Rule; 7] = [
         types: IG_TYPES,
         statistic: Statistic::Value,
         direction: Direction::Above,
+        fitted: true,
+        silent_after_restart: false,
     },
 ];
 
@@ -292,6 +326,12 @@ pub struct RuleLevelsParams {
     pub tiers: BTreeMap<String, Vec<String>>,
     /// The floor of a rule enabled that fires above its level, by rule; empty without the table.
     pub floors: BTreeMap<RuleName, f64>,
+    /// The level of every series of each rule enabled whose level is not fitted, by rule: one
+    /// for each such rule, none of another.
+    pub static_levels: BTreeMap<RuleName, f64>,
+    /// How long, in minutes, a decision of a rule silenced after a restart is dropped after a
+    /// restart of its component; None for no silence. At least 1, and only beside such a rule.
+    pub restart_silence_minutes: Option<u32>,
 }
 
 /// The table as written, every value checked by `TryFrom` so that a refusal names its key.
@@ -300,7 +340,7 @@ pub struct RuleLevelsParams {
     deny_unknown_fields,
     expecting = "rule_levels as a table of normal_state, rules, hold_readings, \
                  rise_within_minutes, min_calls, pairing_minutes, min_tier_spans, tiers and, \
-                 optionally, floors"
+                 optionally, floors, static_levels and restart_silence_minutes"
 )]
 pub(crate) struct RawRuleLevels {
     normal_state: Json,
@@ -312,6 +352,10 @@ pub(crate) struct RawRuleLevels {
     min_tier_spans: Json,
     tiers: Json,
     floors: Option<Json>,
+    #[serde(default, deserialize_with = "present")]
+    static_levels: Option<Json>,
+    #[serde(default, deserialize_with = "present")]
+    restart_silence_minutes: Option<Json>,
 }
 
 impl TryFrom<RawRuleLevels> for RuleLevelsParams {
@@ -322,6 +366,8 @@ impl TryFrom<RawRuleLevels> for RuleLevelsParams {
         let params = Self {
             normal_state: name(&raw.normal_state, "rule_levels.normal_state")?,
             floors: floors(raw.floors.as_ref(), &rules)?,
+            static_levels: static_levels(raw.static_levels.as_ref(), &rules)?,
+            restart_silence_minutes: restart_silence(raw.restart_silence_minutes.as_ref(), &rules)?,
             rules,
             hold_readings: count(&raw.hold_readings, "rule_levels.hold_readings", 1)?,
             rise_within_minutes: count(
@@ -335,6 +381,7 @@ impl TryFrom<RawRuleLevels> for RuleLevelsParams {
             tiers: tiers(&raw.tiers, "rule_levels.tiers")?,
         };
         params.check_tier_types()?;
+        params.check_static_levels()?;
         Ok(params)
     }
 }
@@ -410,12 +457,104 @@ fn floor_rule(name: &str, enabled: &[RuleName]) -> Result<RuleName, ParamsError>
     }
 }
 
+/// The static levels written, none without the table: each of a rule of the table whose level
+/// is not fitted, enabled, a number at or above 0. A number read from JSON is finite (`floors`).
+pub(crate) fn static_levels(
+    value: Option<&Json>,
+    enabled: &[RuleName],
+) -> Result<BTreeMap<RuleName, f64>, ParamsError> {
+    let Some(value) = value else {
+        return Ok(BTreeMap::new());
+    };
+    let table = value
+        .as_object()
+        .ok_or_else(|| ParamsError::RuleLevelsStaticLevelsForm(value.to_string()))?;
+    table
+        .iter()
+        .map(|(name, level)| {
+            let rule = static_rule(name, enabled)?;
+            let level = level
+                .as_f64()
+                .filter(|level| *level >= 0.0)
+                .ok_or_else(|| ParamsError::RuleLevelsStaticLevel {
+                    rule: rule.name(),
+                    found: level.to_string(),
+                })?;
+            Ok((rule, level))
+        })
+        .collect()
+}
+
+/// The names of the rules of the table that match `keep`, for a refusal.
+fn names_where(keep: impl Fn(&Rule) -> bool) -> String {
+    let names: Vec<&str> = RULES
+        .iter()
+        .filter(|rule| keep(rule))
+        .map(|rule| rule.name.name())
+        .collect();
+    names.join(", ")
+}
+
+/// The rule of the static level named `name`: a rule of the table whose level is not fitted,
+/// enabled.
+fn static_rule(name: &str, enabled: &[RuleName]) -> Result<RuleName, ParamsError> {
+    let rule = RuleName::of(name)
+        .filter(|rule| !rule.rule().fitted)
+        .ok_or_else(|| ParamsError::RuleLevelsStaticLevelRule {
+            found: Json::from(name).to_string(),
+            accepted: names_where(|rule| !rule.fitted),
+        })?;
+    if enabled.contains(&rule) {
+        Ok(rule)
+    } else {
+        Err(ParamsError::RuleLevelsStaticLevelNotEnabled(rule.name()))
+    }
+}
+
+/// The restart silence written, None without the key: a whole number of minutes, at least 1,
+/// beside a rule enabled that is silenced after a restart.
+pub(crate) fn restart_silence(
+    value: Option<&Json>,
+    enabled: &[RuleName],
+) -> Result<Option<u32>, ParamsError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let minutes = count(value, "rule_levels.restart_silence_minutes", 1)?;
+    if enabled.iter().any(|rule| rule.rule().silent_after_restart) {
+        Ok(Some(minutes))
+    } else {
+        Err(ParamsError::RuleLevelsSilenceUnused {
+            found: minutes,
+            accepted: names_where(|rule| rule.silent_after_restart),
+        })
+    }
+}
+
 impl RuleLevelsParams {
     /// The level `rule` decides against: its series' fitted `level`, or its floor when larger.
     pub(crate) fn threshold(&self, rule: RuleName, level: f64) -> f64 {
         self.floors
             .get(&rule)
             .map_or(level, |floor| level.max(*floor))
+    }
+
+    /// Every rule enabled whose level is not fitted has a static level: it has no other.
+    fn check_static_levels(&self) -> Result<(), ParamsError> {
+        match self
+            .rules
+            .iter()
+            .find(|rule| !rule.rule().fitted && !self.static_levels.contains_key(rule))
+        {
+            None => Ok(()),
+            Some(rule) => Err(ParamsError::RuleLevelsNoStaticLevel(rule.name())),
+        }
+    }
+
+    /// The rules enabled whose levels are fitted: those the normal state must hold.
+    pub(crate) fn fitted_rules(&self) -> Vec<RuleName> {
+        let fitted = self.rules.iter().filter(|rule| rule.rule().fitted);
+        fitted.copied().collect()
     }
 
     /// Every member of a tier is of a type the tier share reads: its readings and its levels
@@ -578,17 +717,23 @@ pub fn level_of(
     }
 }
 
-/// The levels of the rules `enabled` among `rows`, the rows of one version; the first rule
-/// enabled of which `rows` hold no level is refused.
+/// The levels of the fitted rules `enabled` among `rows`, the rows of one version; the first
+/// fitted rule enabled of which `rows` hold no level is refused. A row of a rule whose level is
+/// not fitted is left out: its level is the experiment's static level.
 pub fn levels_of(
     rows: impl IntoIterator<Item = ((String, String), Level)>,
     enabled: &[RuleName],
 ) -> Result<LevelTable, RuleName> {
+    let fitted: Vec<RuleName> = enabled
+        .iter()
+        .copied()
+        .filter(|rule| rule.rule().fitted)
+        .collect();
     let table: LevelTable = rows
         .into_iter()
-        .filter(|(_, level)| enabled.contains(&level.rule))
+        .filter(|(_, level)| fitted.contains(&level.rule))
         .collect();
-    match enabled
+    match fitted
         .iter()
         .find(|rule| !table.values().any(|level| level.rule == **rule))
     {
@@ -622,6 +767,7 @@ pub(crate) mod tests {
             "pairing_minutes": 10, "min_tier_spans": 20,
             "tiers": {"MG": ["MG01", "MG02"],
                       "Tomcat": ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]},
+            "static_levels": {"tier_share_low": 0.05},
         })
     }
 
@@ -644,6 +790,8 @@ pub(crate) mod tests {
                 ),
             ]),
             floors: BTreeMap::new(),
+            static_levels: BTreeMap::from([(RuleName::TierShareLow, 0.05)]),
+            restart_silence_minutes: None,
         }
     }
 
@@ -787,8 +935,16 @@ pub(crate) mod tests {
 
     #[test]
     fn the_rules_are_read_as_listed() {
-        let read = read(&with_key("rules", Some(json!(["memory_rise", "cpu_high"])))).unwrap();
-        assert_eq!(read.rules, [RuleName::MemoryRise, RuleName::CpuHigh]);
+        let listed = json!(["memory_rise", "tier_share_low", "cpu_high"]);
+        let read = read(&with_key("rules", Some(listed))).unwrap();
+        assert_eq!(
+            read.rules,
+            [
+                RuleName::MemoryRise,
+                RuleName::TierShareLow,
+                RuleName::CpuHigh
+            ]
+        );
     }
 
     #[test]
@@ -886,7 +1042,8 @@ pub(crate) mod tests {
             let message = refusal(&with_rule_levels(table));
             let expected = "expected rule_levels as a table of normal_state, rules, \
                             hold_readings, rise_within_minutes, min_calls, pairing_minutes, \
-                            min_tier_spans, tiers and, optionally, floors";
+                            min_tier_spans, tiers and, optionally, floors, static_levels and \
+                            restart_silence_minutes";
             assert!(message.ends_with(expected), "{message}");
         }
     }
@@ -933,7 +1090,7 @@ pub(crate) mod tests {
              families: expected a family no z family and no rise rule has, so that a \
              detection's family says which rule decided it"
         );
-        section["rule_levels"]["rules"] = json!(["cpu_high"]);
+        section["rule_levels"]["rules"] = json!(["cpu_high", "tier_share_low"]);
         assert!(read(&section).is_some(), "memory_rise not enabled");
         section["rise"] = json!({"family": "cpu", "suffix": "_FSCapacity", "rise_min": 5.0,
                                  "within_minutes": 5});
@@ -967,7 +1124,7 @@ pub(crate) mod tests {
             ),
             "{message}"
         );
-        section["rule_levels"]["rules"] = json!(["cpu_high"]);
+        section["rule_levels"]["rules"] = json!(["cpu_high", "tier_share_low"]);
         assert!(read(&section).is_some(), "nonheap_rise not enabled");
     }
 
@@ -1035,6 +1192,152 @@ pub(crate) mod tests {
             params.threshold(RuleName::NonheapRise, 0.5),
             0.5,
             "no floor"
+        );
+    }
+
+    // The static levels.
+
+    #[test]
+    fn the_table_marks_the_rules_not_fitted_and_those_silenced_after_a_restart() {
+        let names = |keep: fn(&Rule) -> bool| {
+            let kept = RULES.iter().filter(|rule| keep(rule));
+            kept.map(|rule| rule.name.name()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(|rule| !rule.fitted), ["tier_share_low"]);
+        assert_eq!(
+            names(|rule| rule.silent_after_restart),
+            ["memory_rise", "nonheap_rise"]
+        );
+    }
+
+    #[test]
+    fn the_static_levels_are_read_by_rule_and_zero_is_a_level() {
+        let read = read(&with_key(
+            "static_levels",
+            Some(json!({"tier_share_low": 0})),
+        ))
+        .unwrap();
+        assert_eq!(
+            read.static_levels,
+            BTreeMap::from([(RuleName::TierShareLow, 0.0)])
+        );
+        let mut table = rule_levels_table();
+        table["rules"] = json!(["cpu_high"]);
+        drop(table.as_object_mut().unwrap().remove("static_levels"));
+        let none = read_one(&with_rule_levels(table));
+        assert_eq!(none.static_levels, BTreeMap::new(), "no rule needs one");
+    }
+
+    #[test]
+    fn a_rule_enabled_that_is_not_fitted_without_a_static_level_is_refused_naming_it() {
+        let expected = "rule_levels.rules enables tier_share_low, whose level is not fitted: \
+                        expected its level in rule_levels.static_levels";
+        assert_eq!(refusal(&with_key("static_levels", None)), expected);
+        assert_eq!(
+            refusal(&with_key("static_levels", Some(json!({})))),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_static_level_of_a_fitted_rule_or_of_a_rule_not_enabled_is_refused_naming_it() {
+        let accepted = "expected a rule of the table whose level is not fitted, one of \
+                        tier_share_low";
+        for name in ["cpu_high", "tier_share_lo"] {
+            let levels = json!({"tier_share_low": 0.05, name: 1.0});
+            let message = refusal(&with_key("static_levels", Some(levels)));
+            assert_eq!(
+                message,
+                format!("rule_levels.static_levels names \"{name}\": {accepted}")
+            );
+        }
+        let mut table = rule_levels_table();
+        table["rules"] = json!(["cpu_high"]);
+        assert_eq!(
+            refusal(&with_rule_levels(table)),
+            "rule_levels.static_levels names tier_share_low, which rule_levels.rules does not \
+             enable: expected a static level of a rule enabled"
+        );
+    }
+
+    #[test]
+    fn a_static_level_under_0_or_not_a_number_or_a_table_of_another_form_is_refused() {
+        // JSON holds no NaN nor infinity: serde_json writes them as null.
+        let levels = [
+            json!(-0.01),
+            json!("0.05"),
+            json!(true),
+            json!(f64::NAN),
+            json!(f64::INFINITY),
+        ];
+        for level in levels {
+            let table = Some(json!({"tier_share_low": level}));
+            let message = refusal(&with_key("static_levels", table));
+            let expected = format!(
+                "rule_levels.static_levels.tier_share_low = {level}: expected a finite number at \
+                 or above 0"
+            );
+            assert_eq!(message, expected);
+        }
+        for levels in [json!(0.05), json!(["tier_share_low"]), json!(null)] {
+            let message = refusal(&with_key("static_levels", Some(levels.clone())));
+            let expected = format!(
+                "rule_levels.static_levels = {levels}: expected a table of rule names to numbers"
+            );
+            assert_eq!(message, expected);
+        }
+    }
+
+    // The restart silence.
+
+    #[test]
+    fn the_restart_silence_is_read_in_minutes_and_none_without_the_key() {
+        let read = read(&with_key("restart_silence_minutes", Some(json!(60)))).unwrap();
+        assert_eq!(read.restart_silence_minutes, Some(60));
+        let lowest = read_one(&with_key("restart_silence_minutes", Some(json!(1))));
+        assert_eq!(lowest.restart_silence_minutes, Some(1));
+        let none = read_one(&with_rule_levels(rule_levels_table()));
+        assert_eq!(none.restart_silence_minutes, None);
+    }
+
+    fn read_one(section: &Json) -> RuleLevelsParams {
+        read(section).unwrap()
+    }
+
+    #[test]
+    fn a_restart_silence_that_is_not_a_whole_number_of_minutes_from_1_is_refused() {
+        let values = [
+            json!(0),
+            json!(-60),
+            json!(60.0),
+            json!(1.5),
+            json!(true),
+            json!("60"),
+            json!(null),
+        ];
+        for value in values {
+            let message = refusal(&with_key("restart_silence_minutes", Some(value.clone())));
+            let expected = format!(
+                "rule_levels.restart_silence_minutes = {value}: expected a whole number, at least 1"
+            );
+            assert_eq!(message, expected);
+        }
+    }
+
+    #[test]
+    fn a_restart_silence_without_a_rule_silenced_after_a_restart_is_refused() {
+        let mut table = rule_levels_table();
+        table["rules"] = json!(["cpu_high", "tier_share_low", "user_cpu_high"]);
+        table["restart_silence_minutes"] = json!(60);
+        assert_eq!(
+            refusal(&with_rule_levels(table.clone())),
+            "rule_levels.restart_silence_minutes = 60, but rule_levels.rules enables no rule \
+             silenced after a restart: expected the key beside one of memory_rise, nonheap_rise"
+        );
+        table["rules"] = json!(["cpu_high", "tier_share_low", "nonheap_rise"]);
+        assert_eq!(
+            read_one(&with_rule_levels(table)).restart_silence_minutes,
+            Some(60)
         );
     }
 
@@ -1169,6 +1472,25 @@ pub(crate) mod tests {
         assert_eq!(table.keys().collect::<Vec<_>>(), [&rows[0].0]);
         let both = levels_of(rows, &[RuleName::MemoryRise, RuleName::CpuHigh]).unwrap();
         assert_eq!(both.len(), 2);
+    }
+
+    #[test]
+    fn the_rows_of_a_rule_not_fitted_are_left_out_and_not_required() {
+        let rows = [
+            row("Tomcat01", CPU_UTIL, RuleName::CpuHigh),
+            row("Tomcat04", TIER_SHARE, RuleName::TierShareLow),
+        ];
+        let enabled = [RuleName::TierShareLow, RuleName::CpuHigh];
+        let table = levels_of(rows.clone(), &enabled).unwrap();
+        assert_eq!(table.keys().collect::<Vec<_>>(), [&rows[0].0]);
+        let fitted_only = levels_of([rows[0].clone()], &enabled).unwrap();
+        assert_eq!(fitted_only, table);
+        assert_eq!(rule_levels_params().fitted_rules().len(), RULES.len() - 1);
+        assert!(
+            !rule_levels_params()
+                .fitted_rules()
+                .contains(&RuleName::TierShareLow)
+        );
     }
 
     #[test]

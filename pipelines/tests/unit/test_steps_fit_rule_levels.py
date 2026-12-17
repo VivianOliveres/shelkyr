@@ -98,14 +98,18 @@ def test_fit_levels_take_the_quantile_of_the_values_with_linear_interpolation():
     assert found["quantile"].to_list() == [0.9]
 
 
-def test_fit_levels_of_a_below_rule_take_the_mirror_quantile():
+def test_fit_levels_write_no_row_of_a_rule_whose_level_is_static():
     values = [v / 1000 for v in range(MIN_READINGS)]
+    both = pl.concat(
+        [
+            readings("tier_share_low", TIER_SHARE, values),
+            readings("cpu_high", CPU, [float(v) for v in range(MIN_READINGS)]),
+        ]
+    ).sort("rule", "component", "series", "at")
 
-    found = fit_levels(readings("tier_share_low", TIER_SHARE, values), [], (), 0.9)
+    found = fit_levels(both, [], (), 0.9)
 
-    # position 0.1 x 199 = 19.9: (19 + 0.9) / 1000
-    assert levels_of(found) == {("Tomcat01", TIER_SHARE): (pytest.approx(0.0199), MIN_READINGS)}
-    assert found["quantile"].to_list() == [0.1]
+    assert found["rule"].to_list() == ["cpu_high"]
 
 
 def test_rule_quantile_is_exact_for_the_default_below():
@@ -446,6 +450,7 @@ def test_fit_counts_count_the_series_of_each_rule_and_the_points():
     assert counts["series_memory_rise"] == 1
     assert counts["series_nonheap_rise"] == 0
     assert counts["series_user_cpu_high"] == 0
+    assert "series_tier_share_low" not in counts
     assert counts["points"] == 35
     assert counts["abnormal_removed_IG02"] == 17
     assert counts["abnormal_removed_Tomcat01"] == 0
@@ -514,9 +519,9 @@ def test_fit_params_record_what_defines_the_levels(tmp_path, monkeypatch):
     assert params["days"] == "2021-03-04,2021-03-05"
     assert params["quantile"] == 0.99
     assert params["rules"] == (
-        "cpu_high,jvm_cpu_high,inbound_gap_high,tier_share_low,memory_rise,nonheap_rise,"
-        "user_cpu_high"
+        "cpu_high,jvm_cpu_high,inbound_gap_high,memory_rise,nonheap_rise,user_cpu_high"
     )
+    assert params["rules_not_fitted"] == "tier_share_low"
     assert params["pooled_levels"] == "jvm_cpu_high=IG;user_cpu_high=IG"
     assert params["tiers"] == "MG=MG01,MG02;Tomcat=Tomcat01,Tomcat02,Tomcat03,Tomcat04"
     assert (params["min_calls"], params["pairing_minutes"], params["min_tier_spans"]) == (

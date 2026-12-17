@@ -381,8 +381,16 @@ fn experiments() -> Vec<(String, Json)> {
     found
 }
 
+/// Past experiments the current build refuses: they enable `tier_share_low` with a fitted
+/// level, which the rule table no longer reads; its level is the experiment's static level
+/// (`.claude/decisions/architecture.md`, 2026-12-17, "The detector gets one last pass
+/// (`rule-levels-v4`)..."). Their runs were made by earlier builds and stay as they are; the
+/// files are not edited.
+const REFUSED_PAST_EXPERIMENTS: [&str; 3] =
+    ["rule-levels-v2", "rule-levels-v2-memory", "rule-levels-v3"];
+
 #[test]
-fn every_experiment_configures_a_detector_this_service_accepts() {
+fn every_experiment_but_the_refused_past_ones_configures_a_detector_this_service_accepts() {
     let experiments = experiments();
     assert!(
         experiments
@@ -391,6 +399,14 @@ fn every_experiment_configures_a_detector_this_service_accepts() {
     );
     for (name, config) in experiments {
         let parsed = parse_config(&config.to_string());
+        if REFUSED_PAST_EXPERIMENTS.contains(&name.as_str()) {
+            let refusal = "the [detector] section of the experiment is invalid: \
+                           rule_levels.rules enables tier_share_low, whose level is not fitted: \
+                           expected its level in rule_levels.static_levels";
+            let message = parsed.map_err(|error| error.to_string());
+            assert_eq!(message, Err(refusal.to_owned()), "experiments/{name}.toml");
+            continue;
+        }
         assert!(parsed.is_ok(), "experiments/{name}.toml: {parsed:?}");
         assert_eq!(
             parsed.unwrap().is_some(),
@@ -436,10 +452,11 @@ fn experiment(name: &str) -> Json {
 }
 
 /// The experiments of the rule table, and the normal state each replays.
-const RULE_LEVEL_FILES: [(&str, &str); 3] = [
+const RULE_LEVEL_FILES: [(&str, &str); 4] = [
     ("rule-levels-v2", "rule-levels-train-v2"),
     ("rule-levels-v2-memory", "rule-levels-train-v2"),
     ("rule-levels-v3", "rule-levels-train-v3"),
+    ("rule-levels-v4", "rule-levels-train-v4"),
 ];
 
 #[test]
@@ -448,18 +465,22 @@ fn the_rule_level_experiments_keep_the_frozen_rises_log_count_drop_and_episodes(
     for (name, _) in RULE_LEVEL_FILES {
         let config = experiment(name);
         let section = config[SECTION].as_object().unwrap();
-        for key in [
-            "rise",
-            "log_count_drop",
-            "quiet_minutes",
-            "episode_key",
-            "z_min",
-        ] {
+        for key in ["rise", "log_count_drop", "quiet_minutes", "z_min"] {
             assert_eq!(
                 section[key], frozen[SECTION][key],
                 "experiments/{name}.toml: {key}"
             );
         }
+        // One episode per component from rule-levels-v4 on (2026-12-17).
+        let episode_key = if name == "rule-levels-v4" {
+            &json!("component")
+        } else {
+            &frozen[SECTION]["episode_key"]
+        };
+        assert_eq!(
+            &section["episode_key"], episode_key,
+            "experiments/{name}.toml"
+        );
         assert_eq!(section["families"], json!({}), "experiments/{name}.toml");
         for key in ["min_deviation", "edge_gap", "tier_share"] {
             assert!(!section.contains_key(key), "experiments/{name}.toml: {key}");
@@ -482,37 +503,47 @@ fn rule_levels_of(name: &str) -> RuleLevelsParams {
 fn the_rule_level_experiments_have_the_parameters_the_levels_were_fitted_with() {
     let fixture = read("service-anomaly-detector/tests/fixtures/rule_levels.json");
     let mut fixture: Json = serde_json::from_str(&fixture).unwrap();
-    // A floor is an alert-design choice of each experiment, never fitted; the fixture's are
-    // invented to pin the decision.
+    // A floor, a static level, the restart silence and the log share drop are alert-design
+    // choices of each experiment, never fitted; the fixture's are invented to pin the decision.
     let parameters = fixture["parameters"].as_object_mut().unwrap();
-    assert!(parameters.remove("floors").is_some());
+    for key in [
+        "floors",
+        "static_levels",
+        "restart_silence_minutes",
+        "log_share_drop",
+    ] {
+        assert!(parameters.remove(key).is_some(), "{key}");
+    }
     let fitted = &fixture["parameters"];
     for (name, normal_state) in RULE_LEVEL_FILES {
-        let table = rule_levels_of(name);
+        // As written: the past experiments are refused by this build (REFUSED_PAST_EXPERIMENTS).
+        let table = &experiment(name)[SECTION]["rule_levels"];
         let read = json!({
-            "readings": table.hold_readings,
-            "rise_within_minutes": table.rise_within_minutes,
-            "min_calls": table.min_calls,
-            "pairing_minutes": table.pairing_minutes,
-            "min_tier_spans": table.min_tier_spans,
-            "tiers": table.tiers,
+            "readings": table["hold_readings"],
+            "rise_within_minutes": table["rise_within_minutes"],
+            "min_calls": table["min_calls"],
+            "pairing_minutes": table["pairing_minutes"],
+            "min_tier_spans": table["min_tier_spans"],
+            "tiers": table["tiers"],
             "relative_tolerance": fitted["relative_tolerance"],
         });
         assert_eq!(&read, fitted, "experiments/{name}.toml");
-        assert_eq!(table.normal_state, normal_state, "experiments/{name}.toml");
+        assert_eq!(
+            table["normal_state"], normal_state,
+            "experiments/{name}.toml"
+        );
     }
+}
+
+/// The rules the experiment `name` enables, as written.
+fn rules_written(name: &str) -> Vec<String> {
+    let rules = experiment(name)[SECTION]["rule_levels"]["rules"].clone();
+    serde_json::from_value(rules).unwrap()
 }
 
 #[test]
 fn the_memory_experiment_is_the_other_with_the_two_memory_rules() {
-    let rules = RULE_LEVEL_FILES.map(|(name, _)| {
-        let names: Vec<&str> = rule_levels_of(name)
-            .rules
-            .iter()
-            .map(|rule| rule.name())
-            .collect();
-        names
-    });
+    let rules = RULE_LEVEL_FILES.map(|(name, _)| rules_written(name));
     let four = [
         "cpu_high",
         "jvm_cpu_high",
@@ -540,8 +571,42 @@ fn the_v3_experiment_is_the_memory_one_with_the_ig_user_cpu_rule_and_the_memory_
     table["floors"] = json!({"memory_rise": 2.0});
     expected["name"] = json!("rule-levels-v3");
     assert_eq!(experiment("rule-levels-v3"), expected);
-    let floors = rule_levels_of("rule-levels-v3").floors;
-    assert_eq!(floors.len(), 1, "{floors:?}");
+}
+
+#[test]
+fn the_v4_experiment_is_v3_with_the_six_changes_of_its_decision() {
+    // .claude/decisions/architecture.md, 2026-12-17, "The detector gets one last pass
+    // (`rule-levels-v4`)...".
+    let mut expected = experiment("rule-levels-v3");
+    let section = &mut expected[SECTION];
+    section["episode_key"] = json!("component");
+    let table = &mut section["rule_levels"];
+    table["normal_state"] = json!("rule-levels-train-v4");
+    table["floors"] = json!({"memory_rise": 2.0, "inbound_gap_high": 500.0,
+                             "nonheap_rise": 2_000_000.0});
+    table["static_levels"] = json!({"tier_share_low": 0.05});
+    table["restart_silence_minutes"] = json!(60);
+    section["log_share_drop"] = json!({
+        "family": "network", "log_name": "apache_access_log",
+        "components": ["apache01", "apache02"], "min_lines": 20, "level": 0.2,
+        "hold_readings": 3, "prior_minutes": 30, "prior_level": 0.25, "min_prior_readings": 10,
+    });
+    expected["name"] = json!("rule-levels-v4");
+    assert_eq!(experiment("rule-levels-v4"), expected);
+    let table = rule_levels_of("rule-levels-v4");
+    assert_eq!(
+        (table.floors.len(), table.static_levels.len()),
+        (3, 1),
+        "{table:?}"
+    );
+    assert_eq!(table.restart_silence_minutes, Some(60));
+    let Ok(Some(DetectorConfig::RobustZ(params))) =
+        parse_config(&experiment("rule-levels-v4").to_string())
+    else {
+        panic!("experiments/rule-levels-v4.toml: expected robust_z");
+    };
+    let share = params.log_share_drop.unwrap();
+    assert_eq!((share.min_lines, share.prior_minutes), (20, 30));
 }
 
 /// The lock function of a script: from its comment to the function's closing brace.

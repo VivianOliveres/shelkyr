@@ -8,23 +8,31 @@ from datetime import datetime, timedelta
 
 import polars as pl
 import pytest
-from replayer_bronze import REPO, at, container, span
+from replayer_bronze import REPO, at, container, log, span
 
 from ml import rule_features
 from ml.rule_features import (
     INBOUND_GAP,
+    LOG_SHARE_DROP,
     MIN_CALLS,
     MIN_TIER_SPANS,
     PAIRING_MINUTES,
+    READINGS,
     READINGS_SCHEMA,
     RISE_WITHIN_MINUTES,
     TIER_SHARE,
     TIERS,
+    LogShareDrop,
+    RuleSettings,
     component_type,
     decisions,
     inbound_calls,
     kpi_filter,
     kpi_readings,
+    log_share_decisions,
+    log_share_lines,
+    log_share_readings,
+    restarts,
     span_filter,
     statistics,
     tier_spans,
@@ -36,6 +44,9 @@ CPU = "OSLinux-CPU_CPU_CPUCpuUtil"
 USER_CPU = "OSLinux-CPU_CPU_CPUUserTime"
 JVM_CPU = "JVM-Operating_JVM_JVM_CPULoad"
 NOCACHE = "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc"
+NONHEAP = "JVM-Memory_7779_JVM_Memory_NoHeapMemoryUsed"
+UPTIME = "JVM-Runtime_7779_JVM_JVM_Uptime"
+OTHER_UPTIME = "JVM-Runtime_7778_JVM_JVM_Uptime"
 # The experiment whose edge gap and tier share the trace features take their parameters from.
 FROZEN = REPO / "experiments/robust-z-floor1-gap1000-share20-apache03-rw50k-gate.toml"
 
@@ -85,7 +96,14 @@ def readings(rows: list[tuple[str, str, str, int, float]]) -> pl.DataFrame:
 
 
 def levels(rows: list[tuple[str, str, float]]) -> pl.DataFrame:
-    return pl.DataFrame(rows, schema=["component", "series", "level"], orient="row")
+    return pl.DataFrame(
+        rows,
+        schema={"component": pl.String, "series": pl.String, "level": pl.Float64},
+        orient="row",
+    )
+
+
+NONE = RuleSettings()
 
 
 def minutes(frame: pl.DataFrame) -> list[int]:
@@ -345,7 +363,7 @@ def test_decisions_of_a_value_rule_need_three_readings_at_or_above_the_level():
     gapped = [0, 1, 2, 3, 4, 30, 90, 91]  # the time between readings does not matter
     rows = [("cpu_high", "Tomcat01", CPU, m, v) for m, v in zip(gapped, values, strict=True)]
 
-    found = decisions(readings(rows), levels([("Tomcat01", CPU, 10.0)]), {})
+    found = decisions(readings(rows), levels([("Tomcat01", CPU, 10.0)]), NONE)
 
     assert minutes(found) == [90, 91]
     assert found.select("rule", "family").unique().rows() == [("cpu_high", "cpu")]
@@ -355,7 +373,9 @@ def test_decisions_of_a_below_rule_need_three_readings_at_or_below_the_level():
     values = [0.2, 0.1, 0.1, 0.1, 0.3, 0.05]
     rows = [("tier_share_low", "MG01", TIER_SHARE, m, v) for m, v in enumerate(values)]
 
-    found = decisions(readings(rows), levels([("MG01", TIER_SHARE, 0.1)]), {})
+    found = decisions(
+        readings(rows), levels([]), RuleSettings(static_levels={"tier_share_low": 0.1})
+    )
 
     assert minutes(found) == [3]
     assert found["family"].to_list() == ["network"]
@@ -365,7 +385,7 @@ def test_decisions_of_a_rise_rule_need_one_rise_at_or_above_the_level():
     values = [10.0, 12.0, 11.0, 15.0]  # rises: none, 2, 1, 5
     rows = [("memory_rise", "Redis01", NOCACHE, m, v) for m, v in enumerate(values)]
 
-    found = decisions(readings(rows), levels([("Redis01", NOCACHE, 2.0)]), {})
+    found = decisions(readings(rows), levels([("Redis01", NOCACHE, 2.0)]), NONE)
 
     assert minutes(found) == [1, 3]
     assert found["family"].to_list() == ["memory", "memory"]
@@ -381,13 +401,13 @@ def test_decisions_count_the_readings_of_each_component_apart_on_one_series_name
     ]
     levels_both = levels([("Tomcat01", CPU, 10.0), ("Tomcat02", CPU, 10.0)])
 
-    assert decisions(readings(rows), levels_both, {}).is_empty()
+    assert decisions(readings(rows), levels_both, NONE).is_empty()
 
 
 def test_decisions_of_a_series_without_a_level_are_none_and_levels_are_per_series():
     rows = [("cpu_high", c, CPU, m, 50.0) for c in ("Tomcat01", "Tomcat02") for m in range(3)]
 
-    found = decisions(readings(rows), levels([("Tomcat02", CPU, 10.0)]), {})
+    found = decisions(readings(rows), levels([("Tomcat02", CPU, 10.0)]), NONE)
 
     assert found.select("component").unique().rows() == [("Tomcat02",)]
 
@@ -400,7 +420,7 @@ def test_decisions_of_a_floored_rule_compare_with_the_larger_of_its_level_and_fl
     ] + [("memory_rise", "Tomcat01", NOCACHE, m, v) for m, v in enumerate([40.0, 42.5, 43.0])]
     floored = levels([("Redis01", NOCACHE, 0.5), ("Tomcat01", NOCACHE, 3.0)])
 
-    found = decisions(readings(rows), floored, {"memory_rise": 2.0})
+    found = decisions(readings(rows), floored, RuleSettings(floors={"memory_rise": 2.0}))
 
     assert found.select("component", "at").rows() == [
         ("Redis01", minute(2)),
@@ -412,7 +432,9 @@ def test_decisions_of_a_floored_value_rule_hold_the_larger_of_level_and_floor():
     values = [50.0, 50.0, 60.0, 60.0, 60.0]
     rows = [("cpu_high", "Tomcat01", CPU, m, v) for m, v in enumerate(values)]
 
-    found = decisions(readings(rows), levels([("Tomcat01", CPU, 10.0)]), {"cpu_high": 60.0})
+    found = decisions(
+        readings(rows), levels([("Tomcat01", CPU, 10.0)]), RuleSettings(floors={"cpu_high": 60.0})
+    )
 
     assert minutes(found) == [4]
 
@@ -420,7 +442,11 @@ def test_decisions_of_a_floored_value_rule_hold_the_larger_of_level_and_floor():
 def test_decisions_floor_only_the_rule_it_names():
     rows = [("memory_rise", "Redis01", NOCACHE, m, v) for m, v in enumerate([10.0, 11.0])]
 
-    found = decisions(readings(rows), levels([("Redis01", NOCACHE, 0.5)]), {"nonheap_rise": 5.0})
+    found = decisions(
+        readings(rows),
+        levels([("Redis01", NOCACHE, 0.5)]),
+        RuleSettings(floors={"nonheap_rise": 5.0}),
+    )
 
     assert minutes(found) == [1]
 
@@ -429,18 +455,18 @@ def test_decisions_with_a_floor_of_an_unknown_rule_raise_naming_it():
     rows = [("memory_rise", "Redis01", NOCACHE, 0, 10.0)]
 
     with pytest.raises(ValueError, match="'memory_rize'") as refused:
-        decisions(readings(rows), levels([("Redis01", NOCACHE, 0.5)]), {"memory_rize": 2.0})
+        decisions(
+            readings(rows), levels([("Redis01", NOCACHE, 0.5)]), RuleSettings({"memory_rize": 2.0})
+        )
 
     # The rules that may have a floor are named: those firing above, not tier_share_low.
     assert "'memory_rise'" in str(refused.value)
     assert "'tier_share_low'" not in str(refused.value)
 
 
-def test_decisions_with_a_floor_on_a_below_rule_raise_naming_it():
-    rows = [("tier_share_low", "MG01", TIER_SHARE, 0, 0.1)]
-
+def test_rule_settings_with_a_floor_on_a_below_rule_raise_naming_it():
     with pytest.raises(ValueError, match="'tier_share_low'"):
-        decisions(readings(rows), levels([("MG01", TIER_SHARE, 0.1)]), {"tier_share_low": 0.2})
+        RuleSettings(floors={"tier_share_low": 0.2})
 
 
 # --- The parameters are the detector's ---------------------------------------------------
@@ -488,3 +514,386 @@ def test_levels_are_one_per_type_for_user_and_jvm_cpu_on_ig_only():
 
     assert pooled == {("user_cpu_high", "IG"), ("jvm_cpu_high", "IG")}
     assert all(set(rule.pooled_types) <= set(rule.types) for rule in rule_features.RULES)
+
+
+# --- Static levels -------------------------------------------------------------------------
+
+
+def test_decisions_of_a_static_rule_take_its_static_level_and_never_its_fitted_row():
+    # Tomcat03 holds 0.05 (at the level) for 3 readings; Tomcat04 holds 0.06 (just above) with
+    # a fitted row of 0.1 under which it would decide: the row is not read.
+    rows = [("tier_share_low", "Tomcat03", TIER_SHARE, m, 0.05) for m in range(3)]
+    rows += [("tier_share_low", "Tomcat04", TIER_SHARE, m, 0.06) for m in range(3)]
+    fitted = levels([("Tomcat04", TIER_SHARE, 0.1)])
+
+    found = decisions(readings(rows), fitted, RuleSettings(static_levels={"tier_share_low": 0.05}))
+
+    assert found.select("component", "at").rows() == [("Tomcat03", minute(2))]
+
+
+def test_decisions_of_a_static_rule_without_its_static_level_decide_nothing():
+    rows = [("tier_share_low", "Tomcat03", TIER_SHARE, m, 0.0) for m in range(3)]
+
+    found = decisions(readings(rows), levels([("Tomcat03", TIER_SHARE, 0.1)]), NONE)
+
+    assert found.is_empty()
+
+
+def test_rules_are_fitted_but_the_tier_share_whose_level_is_static():
+    assert [rule.name for rule in rule_features.RULES if not rule.fitted] == ["tier_share_low"]
+    assert rule_features.FITTED_RULES == tuple(r for r in rule_features.RULES if r.fitted)
+
+
+@pytest.mark.parametrize(
+    ("static_levels", "named"),
+    [
+        ({"cpu_high": 50.0}, "'cpu_high'"),  # a fitted rule
+        ({"tier_share_lo": 0.05}, "'tier_share_lo'"),  # not a rule of the table
+        ({"tier_share_low": -0.01}, "-0.01"),
+        ({"tier_share_low": math.nan}, "nan"),
+        ({"tier_share_low": math.inf}, "inf"),
+    ],
+)
+def test_rule_settings_with_a_wrong_static_level_raise_naming_it(static_levels, named):
+    with pytest.raises(ValueError, match=named):
+        RuleSettings(static_levels=static_levels)
+
+
+def test_rule_settings_accept_a_static_level_of_zero_and_a_silence_of_one_minute():
+    settings = RuleSettings(static_levels={"tier_share_low": 0.0}, restart_silence_minutes=1)
+
+    assert settings.static_levels == {"tier_share_low": 0.0}
+    assert settings.restart_silence_minutes == 1
+
+
+def test_rule_settings_with_a_static_level_of_a_fitted_rule_name_the_static_rules():
+    with pytest.raises(ValueError, match=r"Expected one of \['tier_share_low'\]"):
+        RuleSettings(static_levels={"cpu_high": 50.0})
+
+
+# --- Floors of the inbound gap and the non-heap rise ----------------------------------------
+
+
+def test_decisions_floor_the_inbound_gap_held_and_the_nonheap_rise():
+    # Gap level 450 under the floor 500: 499.5 is between the two and breaks the hold.
+    gaps = [700.0, 500.0, 499.5, 500.0, 500.0, 500.0]
+    rows = [("inbound_gap_high", "MG01", INBOUND_GAP, m, v) for m, v in enumerate(gaps)]
+    # Non-heap level 1e5 under the floor 2e6: rises none, 1e5, 2e6 - 1, 2e6.
+    heap = [5.0e7, 5.01e7, 51_999_999.0, 5.2e7]
+    rows += [("nonheap_rise", "MG01", NONHEAP, 10 + m, v) for m, v in enumerate(heap)]
+    floored = levels([("MG01", INBOUND_GAP, 450.0), ("MG01", NONHEAP, 1e5)])
+    settings = RuleSettings(floors={"inbound_gap_high": 500.0, "nonheap_rise": 2e6})
+
+    found = decisions(readings(rows), floored, settings)
+
+    assert found.select("rule", "at").rows() == [
+        ("inbound_gap_high", minute(5)),
+        ("nonheap_rise", minute(13)),
+    ]
+
+
+# --- Restarts and the silence after them -----------------------------------------------------
+
+
+def test_restarts_are_the_uptime_points_lower_than_their_series_previous_point():
+    frame = points(
+        [
+            ("MG02", UPTIME, 1, 160.0),  # out of time order: compared in time order
+            ("MG02", UPTIME, 0, 100.0),  # the first point of a series is no restart
+            ("MG02", UPTIME, 2, 160.0),  # equal: no restart
+            ("MG02", UPTIME, 3, 5.0),  # lower: a restart
+            ("MG02", UPTIME, 4, math.nan),  # not a point: 6 is compared with 5
+            ("MG02", UPTIME, 5, 6.0),
+            ("MG02", UPTIME, 6, 4.0),
+            ("MG02", f"{UPTIME}_other", 6, 1.0),  # another KPI name: not the suffix
+            ("MG02", OTHER_UPTIME, 8, 200.0),  # another series of MG02: 100 is not after it
+            ("MG01", UPTIME, 7, 500.0),  # MG01's points: 100 of MG02 is not after them
+            ("MG01", UPTIME, 8, 400.0),
+            ("Tomcat01", CPU, 7, 1.0),
+        ]
+    )
+
+    found = restarts(frame)
+
+    assert found.rows() == [
+        ("MG01", UPTIME, minute(8)),
+        ("MG02", UPTIME, minute(3)),
+        ("MG02", UPTIME, minute(6)),
+    ]
+
+
+def test_restarts_of_two_points_at_one_time_keep_the_first():
+    frame = points(
+        [("MG02", UPTIME, 0, 100.0), ("MG02", UPTIME, 1, 160.0), ("MG02", UPTIME, 1, 1.0)]
+    )
+
+    assert restarts(frame).is_empty()
+
+
+def restart_at(component: str, m: int) -> pl.DataFrame:
+    return pl.DataFrame(
+        [(component, UPTIME, minute(m))],
+        schema={"component": pl.String, "series": pl.String, "at": rule_features.TIME},
+        orient="row",
+    )
+
+
+def rises_at(component: str, at_minutes: list[int], series: str = NOCACHE) -> list[tuple]:
+    """Readings of `component` giving a rise of 3 at each of `at_minutes` (from 10 to 13)."""
+    rule = "memory_rise" if series == NOCACHE else "nonheap_rise"
+    return [
+        (rule, component, series, m, v)
+        for at in at_minutes
+        for m, v in ((at - 1, 10.0), (at, 13.0))
+    ]
+
+
+SILENCE = RuleSettings(floors={"memory_rise": 2.0}, restart_silence_minutes=60)
+
+
+def test_decisions_of_a_silent_rule_are_dropped_from_the_restart_for_the_silence():
+    # Restart at minute 3: a rise before it decides, one at its time (the restart counts
+    # first) and one 30 minutes after are silenced, one 60 minutes after decides.
+    rows = rises_at("MG02", [1, 3, 33, 63])
+
+    found = decisions(
+        readings(rows), levels([("MG02", NOCACHE, 1.0)]), SILENCE, restart_at("MG02", 3)
+    )
+
+    assert found["at"].to_list() == [minute(1), minute(63)]
+
+
+def test_decisions_of_a_silent_rule_1_ms_short_of_the_silence_are_dropped():
+    short = minute(63) - timedelta(milliseconds=1)
+    frame = pl.DataFrame(
+        [("memory_rise", "MG02", NOCACHE, t, v) for t, v in ((minute(62), 10.0), (short, 13.0))],
+        schema=READINGS_SCHEMA,
+        orient="row",
+    )
+
+    found = decisions(frame, levels([("MG02", NOCACHE, 1.0)]), SILENCE, restart_at("MG02", 3))
+
+    assert found.is_empty()
+
+
+def test_decisions_are_silenced_by_the_component_s_last_restart_at_or_before_them():
+    rows = rises_at("MG02", [80])
+    two = pl.concat([restart_at("MG02", 3), restart_at("MG02", 70)])
+
+    found = decisions(readings(rows), levels([("MG02", NOCACHE, 1.0)]), SILENCE, two)
+
+    assert found.is_empty()
+
+
+def test_decisions_keep_a_rule_not_silent_another_component_and_a_run_without_silence():
+    rows = rises_at("MG02", [5]) + rises_at("MG01", [5]) + rises_at("MG02", [6], NONHEAP)
+    rows += [("jvm_cpu_high", "MG02", JVM_CPU, m, 9.0) for m in (4, 5, 6)]
+    both = levels(
+        [("MG02", NOCACHE, 1.0), ("MG01", NOCACHE, 1.0), ("MG02", NONHEAP, 1.0)]
+        + [("MG02", JVM_CPU, 2.0)]
+    )
+
+    silenced = decisions(readings(rows), both, SILENCE, restart_at("MG02", 3))
+    loud = decisions(readings(rows), both, RuleSettings(), restart_at("MG02", 3))
+
+    assert silenced.select("rule", "component").rows() == [
+        ("memory_rise", "MG01"),
+        ("jvm_cpu_high", "MG02"),
+    ]
+    assert loud.height == 4
+
+
+def test_rules_silent_after_a_restart_are_the_memory_rises():
+    silent = {rule.name for rule in rule_features.RULES if rule.silent_after_restart}
+
+    assert silent == {"memory_rise", "nonheap_rise"}
+
+
+@pytest.mark.parametrize("minutes_", [0, -5, 1.5, True])
+def test_rule_settings_with_a_silence_that_is_not_an_integer_of_at_least_1_raise(minutes_):
+    with pytest.raises(ValueError, match=f"{minutes_!r} minutes"):
+        RuleSettings(restart_silence_minutes=minutes_)
+
+
+# --- The log share drop ----------------------------------------------------------------------
+
+DROP = LogShareDrop(
+    family="network",
+    log_name="apache_access_log",
+    components=("apache01", "apache02"),
+    min_lines=5,
+    level=0.2,
+    hold_readings=3,
+    prior_minutes=6,
+    prior_level=0.25,
+    min_prior_readings=4,
+)
+
+
+def logs(counts: dict[int, tuple[int, int]], extra: list[dict] | None = None) -> pl.DataFrame:
+    """Access-log lines of the bronze schema: by minute after 03-04 10:00 UTC+8, (apache01's,
+    apache02's) lines, at its 30th second."""
+    rows = [
+        {**log(at(4, 10, m, 30), f"{m}-{c}-{n}"), "cmdb_id": c, "log_name": "apache_access_log"}
+        for m, pair in counts.items()
+        for c, count in zip(("apache01", "apache02"), pair, strict=True)
+        for n in range(count)
+    ]
+    return build_frame("bronze_bank_log_service", rows + (extra or []))
+
+
+def test_log_share_lines_count_each_component_with_zero_for_a_silent_one_and_nothing_else():
+    others = [
+        {**log(at(4, 10, 0, 1), "x1"), "cmdb_id": "apache01", "log_name": "apache_error_log"},
+        {**log(at(4, 10, 0, 2), "x2"), "cmdb_id": "Tomcat01", "log_name": "apache_access_log"},
+        {**log(at(4, 10, 3, 2), "x3"), "cmdb_id": "Tomcat01", "log_name": "apache_access_log"},
+    ]
+
+    found = log_share_lines(logs({0: (3, 0), 1: (1, 1)}, others), DROP)
+
+    assert found.rows() == [
+        ("apache01", minute(0), 3, 3),
+        ("apache01", minute(1), 1, 2),
+        ("apache02", minute(0), 0, 3),
+        ("apache02", minute(1), 1, 2),
+    ]
+
+
+def test_log_share_readings_need_min_lines_and_sit_at_the_minute_end():
+    found = log_share_readings(logs({0: (4, 0), 1: (4, 1), 2: (0, 5)}), DROP)
+
+    assert found.select("component", "at", "value").rows() == [
+        ("apache01", minute(2), 0.8),
+        ("apache01", minute(3), 0.0),
+        ("apache02", minute(2), 0.2),
+        ("apache02", minute(3), 1.0),
+    ]
+    assert set(found["rule"]) == {LOG_SHARE_DROP}
+    assert set(found["series"]) == {"log_share:apache_access_log"}
+    assert found.schema == READINGS_SCHEMA
+
+
+def share_readings(values: dict[int, float], component: str = "apache02") -> pl.DataFrame:
+    rows = [(LOG_SHARE_DROP, component, DROP.series, m, v) for m, v in values.items()]
+    return readings(rows)
+
+
+def test_log_share_decisions_hold_the_level_after_a_prior_share_at_or_above_its_level():
+    # Prior of the first held reading (minute 10): minutes 4 to 9, six readings of 0.4.
+    values = {m: 0.4 for m in range(4, 10)} | {10: 0.2, 11: 0.0, 12: 0.2, 14: 0.2, 15: 0.3}
+
+    found = log_share_decisions(share_readings(values), DROP)
+
+    # 12: 10 to 12 held, prior 0.4; 14: 11 to 14 held, prior of 11 (5 to 10) still 0.4; 15 at 0.3.
+    assert found["at"].to_list() == [minute(12), minute(14)]
+    assert found.select("rule", "family", "component", "series").unique().rows() == [
+        (LOG_SHARE_DROP, "network", "apache02", DROP.series)
+    ]
+
+
+def test_log_share_decisions_stop_once_the_prior_share_is_under_its_level():
+    # A share that stays at 0: the prior of the first held reading falls under 0.25.
+    values = {m: 0.4 for m in range(0, 6)} | {m: 0.0 for m in range(6, 14)}
+
+    found = log_share_decisions(share_readings(values), DROP)
+
+    # Prior of 6 (0-5): 0.4; of 7 (1-6): 0.4; of 8 (2-7): median of 0.4 x4, 0 x2 = 0.4;
+    # of 9 (3-8): 0.4 x3, 0 x3 = 0.2.
+    assert found["at"].to_list() == [minute(8), minute(9), minute(10)]
+
+
+def test_log_share_decisions_need_min_prior_readings_in_the_prior_minutes():
+    # Prior of the first held reading 10: minutes 4 to 9 hold 3 readings, then 4 for reading 11.
+    values = {3: 0.4, 7: 0.4, 8: 0.4, 9: 0.4, 10: 0.2, 11: 0.2, 12: 0.2, 13: 0.2}
+
+    found = log_share_decisions(share_readings(values), DROP)
+
+    # Reading 13: first held 11, prior of 5 to 10: 0.4 x3, 0.2: 4 readings, median 0.4.
+    assert found["at"].to_list() == [minute(13)]
+
+
+def test_log_share_decisions_take_the_mean_of_the_two_middle_values_of_an_even_prior():
+    # Priors of 10 (4-9): 0.25 x2 and 0.24 x2 = 0.245, under; of 11 (5-10): 0.25 x2, 0.24, 0.2
+    # sorted 0.2, 0.24, 0.25, 0.25: (0.24 + 0.25) / 2, under.
+    values = {6: 0.24, 7: 0.25, 8: 0.24, 9: 0.25, 10: 0.2, 11: 0.2, 12: 0.2}
+    values_at = {6: 0.26, 7: 0.25, 8: 0.24, 9: 0.25, 10: 0.2, 11: 0.2, 12: 0.2}
+
+    assert log_share_decisions(share_readings(values), DROP).is_empty()
+    # 0.24, 0.25, 0.25, 0.26: (0.25 + 0.25) / 2 = 0.25, at the level.
+    assert log_share_decisions(share_readings(values_at), DROP)["at"].to_list() == [minute(12)]
+
+
+def test_log_share_decisions_count_the_series_of_each_component_apart():
+    values = {m: 0.4 for m in range(0, 6)}
+    frame = pl.concat(
+        [share_readings(values, "apache01"), share_readings({6: 0.1, 7: 0.1, 8: 0.1})]
+    ).sort("rule", "component", "series", "at")
+
+    assert log_share_decisions(frame, DROP).is_empty()
+
+
+@pytest.mark.parametrize(
+    ("change", "named"),
+    [
+        ({"min_lines": 0}, "min_lines 0"),
+        ({"hold_readings": 0}, "hold_readings 0"),
+        ({"prior_minutes": 0}, "prior_minutes 0"),
+        ({"min_prior_readings": 0}, "min_prior_readings 0"),
+        ({"min_lines": 2.5}, "min_lines 2.5"),
+        ({"family": ""}, "family and log_name"),
+        ({"log_name": ""}, "family and log_name"),
+        ({"components": ("apache01",)}, "components"),
+        ({"components": ("apache01", "apache01")}, "components"),
+        ({"level": -0.1}, "level -0.1"),
+        ({"level": 0.3}, "level 0.3"),
+        ({"level": 0.25}, "level 0.25"),
+        ({"prior_level": 1.5}, "prior_level 1.5"),
+        ({"min_prior_readings": 7}, "min_prior_readings above prior_minutes"),
+    ],
+)
+def test_log_share_drop_with_a_wrong_parameter_raises_naming_it(change, named):
+    with pytest.raises(ValueError, match=named):
+        LogShareDrop(**{**DROP.__dict__, **change})
+
+
+def test_log_share_drop_accepts_its_bounds():
+    bounds = LogShareDrop(**{**DROP.__dict__, "level": 0.0, "prior_level": 1.0})
+    shortest = LogShareDrop(**{**DROP.__dict__, "min_prior_readings": 6, "prior_minutes": 6})
+    ones = ("min_lines", "hold_readings", "prior_minutes", "min_prior_readings")
+    least = LogShareDrop(**{**DROP.__dict__, **dict.fromkeys(ones, 1)})
+
+    assert (bounds.level, bounds.prior_level, shortest.min_prior_readings) == (0.0, 1.0, 6)
+    assert (least.min_lines, least.hold_readings, least.prior_minutes) == (1, 1, 1)
+
+
+# --- The experiment of these rules -------------------------------------------------------------
+
+
+def test_rule_levels_v4_experiment_is_valid_for_the_reference():
+    detector = tomllib.loads((REPO / "experiments/rule-levels-v4.toml").read_text())["detector"]
+    table = detector["rule_levels"]
+
+    settings = RuleSettings(
+        floors=table["floors"],
+        static_levels=table["static_levels"],
+        restart_silence_minutes=table["restart_silence_minutes"],
+    )
+    drop = LogShareDrop(
+        **{
+            **detector["log_share_drop"],
+            "components": tuple(detector["log_share_drop"]["components"]),
+        }
+    )
+
+    assert table["rules"] == [rule.name for rule in rule_features.RULES]
+    assert set(settings.static_levels) == {r.name for r in rule_features.RULES if not r.fitted}
+    assert table["hold_readings"] == READINGS
+    assert (drop.family, drop.min_lines) == ("network", MIN_TIER_SPANS)
+
+
+def test_decisions_with_a_silence_and_no_restart_points_silence_nothing():
+    rows = rises_at("MG02", [5])
+
+    found = decisions(readings(rows), levels([("MG02", NOCACHE, 1.0)]), SILENCE)
+
+    assert found["at"].to_list() == [minute(5)]

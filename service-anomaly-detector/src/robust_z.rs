@@ -57,11 +57,19 @@
 //!   median of its trailing window. With its `[detector.log_count_drop.gate]`, it reads the
 //!   `trace_span` rows too: a minute whose log lines fall well under its server spans decides
 //!   nothing, the log collection looking stopped.
+//! - With a `[detector.log_share_drop]` table, the same lines are read by a fourth network
+//!   rule (`log_share_drop.rs`, `.claude/decisions/architecture.md`, 2026-12-17): the share
+//!   of the lines of a pair of twins that each writes in a minute, falling from what it was.
 //! - Each network rule judges a UTC minute when the replay clock reaches its end, so every
 //!   row, of any signal, first closes the minutes behind the clock: their decisions come
-//!   before the decision of the row itself, edge gap, then tier share, then log count drop.
+//!   before the decision of the row itself, edge gap, then tier share, then log count drop,
+//!   then log share drop. When the two log rules decide on one component at one clock, the
+//!   log count drop's decision comes first, and opens the episode under the key `component`.
 //!   Their families are neither one of `families` nor a rise rule's; the network rules may
 //!   share one. Without the tables, a span or a log line changes nothing.
+//! - With a restart silence in the rule table, the decisions it held until the clock passed
+//!   their instant (`restart_silence.rs`) come before all of these, at the clock of the first
+//!   row past it.
 //!
 //! The decisions of every rule go through the grouping layer (`grouping.rs`), one `Episodes`
 //! per key of `episode_key` (`.claude/decisions/architecture.md`, 2026-12-15): per component,
@@ -88,6 +96,7 @@ use crate::detector::Fired;
 use crate::edge_gap::{EdgeGap, EdgeGapParams, RawEdgeGap};
 use crate::grouping::Episodes;
 use crate::log_count_drop::{LogCountDrop, LogCountDropParams, RawLogCountDrop};
+use crate::log_share_drop::{LogShareDrop, LogShareDropParams, RawLogShareDrop};
 use crate::message::{LogService, MetricContainer, Payload, ReplayMessage, Row, TraceSpan};
 use crate::min_deviation::{
     Floor, MinDeviation, MinDeviationParams, NormalStateRequest, RawMinDeviation, SeriesSpreads,
@@ -152,6 +161,9 @@ pub struct RobustZParams {
     /// The log count drop rule, `[detector.log_count_drop]`; None when the section has no
     /// such table.
     pub log_count_drop: Option<LogCountDropParams>,
+    /// The log share drop rule, `[detector.log_share_drop]`; None when the section has no
+    /// such table.
+    pub log_share_drop: Option<LogShareDropParams>,
     /// The rule table and its levels, `[detector.rule_levels]`; None when the section has no
     /// such table. With it, `families` may be empty.
     pub rule_levels: Option<RuleLevelsParams>,
@@ -210,6 +222,8 @@ struct RawParams {
     tier_share: Option<RawTierShare>,
     #[serde(default, deserialize_with = "present")]
     log_count_drop: Option<RawLogCountDrop>,
+    #[serde(default, deserialize_with = "present")]
+    log_share_drop: Option<RawLogShareDrop>,
     #[serde(default, deserialize_with = "present")]
     rule_levels: Option<RawRuleLevels>,
 }
@@ -376,6 +390,23 @@ pub enum ParamsError {
         component: String,
     },
     #[error(
+        "log_share_drop.components = {0}: expected two components or more, the share of one \
+         alone being always 1"
+    )]
+    LogShareComponents(String),
+    #[error("log_share_drop.prior_level = {0}: expected a number above 0 and at most 1")]
+    LogSharePriorLevel(String),
+    #[error(
+        "log_share_drop.level = {found}: expected a number at or above 0 and under prior_level \
+         ({prior_level})"
+    )]
+    LogShareLevel { found: String, prior_level: f64 },
+    #[error(
+        "log_share_drop.min_prior_readings = {found}: expected at most prior_minutes \
+         ({prior_minutes}), since the prior holds one reading a minute"
+    )]
+    LogSharePriorReadings { found: u32, prior_minutes: u32 },
+    #[error(
         "rule_levels.rules = {found}: expected a non-empty list of rule names, each one of {accepted}"
     )]
     RuleLevelsRules { found: String, accepted: String },
@@ -397,6 +428,30 @@ pub enum ParamsError {
     RuleLevelsFloorNotEnabled(&'static str),
     #[error("rule_levels.floors.{rule} = {found}: expected a number")]
     RuleLevelsFloor { rule: &'static str, found: String },
+    #[error("rule_levels.static_levels = {0}: expected a table of rule names to numbers")]
+    RuleLevelsStaticLevelsForm(String),
+    #[error(
+        "rule_levels.static_levels names {found}: expected a rule of the table whose level is not \
+         fitted, one of {accepted}"
+    )]
+    RuleLevelsStaticLevelRule { found: String, accepted: String },
+    #[error(
+        "rule_levels.static_levels names {0}, which rule_levels.rules does not enable: expected a \
+         static level of a rule enabled"
+    )]
+    RuleLevelsStaticLevelNotEnabled(&'static str),
+    #[error("rule_levels.static_levels.{rule} = {found}: expected a finite number at or above 0")]
+    RuleLevelsStaticLevel { rule: &'static str, found: String },
+    #[error(
+        "rule_levels.rules enables {0}, whose level is not fitted: expected its level in \
+         rule_levels.static_levels"
+    )]
+    RuleLevelsNoStaticLevel(&'static str),
+    #[error(
+        "rule_levels.restart_silence_minutes = {found}, but rule_levels.rules enables no rule \
+         silenced after a restart: expected the key beside one of {accepted}"
+    )]
+    RuleLevelsSilenceUnused { found: u32, accepted: String },
     #[error(
         "rule_levels.tiers.{tier} holds {component}, of a type the tier share does not read: \
          expected components of the types {types}"
@@ -450,6 +505,7 @@ impl TryFrom<RawParams> for RobustZParams {
             edge_gap: optional(raw.edge_gap)?,
             tier_share: optional(raw.tier_share)?,
             log_count_drop: optional(raw.log_count_drop)?,
+            log_share_drop: optional(raw.log_share_drop)?,
             rule_levels: optional(raw.rule_levels)?,
         };
         params.check()?;
@@ -489,6 +545,9 @@ impl RobustZParams {
             self.log_count_drop
                 .as_ref()
                 .map(|rule| ("log_count_drop.family", &rule.family)),
+            self.log_share_drop
+                .as_ref()
+                .map(|rule| ("log_share_drop.family", &rule.family)),
         ];
         network
             .into_iter()
@@ -830,6 +889,7 @@ pub struct RobustZ {
     edge_gap: Option<Box<EdgeGap>>,
     tier_share: Option<Box<TierShare>>,
     log_count_drop: Option<Box<LogCountDrop>>,
+    log_share_drop: Option<Box<LogShareDrop>>,
     rule_levels: Option<Box<RuleLevels>>,
     episode_key: EpisodeKey,
     /// The episodes of each key that has decided: (component, None) under `component`,
@@ -861,6 +921,7 @@ impl RobustZ {
             edge_gap: boxed(params.edge_gap.as_ref(), EdgeGap::new),
             tier_share: boxed(params.tier_share.as_ref(), TierShare::new),
             log_count_drop: boxed(params.log_count_drop.as_ref(), LogCountDrop::new),
+            log_share_drop: boxed(params.log_share_drop.as_ref(), LogShareDrop::new),
             rule_levels: boxed(params.rule_levels.as_ref(), RuleLevels::new),
             episode_key: params.episode_key,
             episodes: BTreeMap::new(),
@@ -899,7 +960,8 @@ impl RobustZ {
     /// `message` is read: it belongs to a later minute. Then its point, for a container metric
     /// row, may decide its component faulty (a deviation completing an agreement, or a rise).
     pub fn observe(&mut self, clock_ms: i64, message: &ReplayMessage) -> Vec<Fired> {
-        let mut decisions = self.network_decisions(clock_ms, message);
+        let mut decisions = self.released_decisions(clock_ms);
+        decisions.extend(self.network_decisions(clock_ms, message));
         decisions.extend(self.rule_level_decisions(clock_ms, message));
         decisions.extend(self.metric_decision(clock_ms, message));
         decisions
@@ -915,6 +977,19 @@ impl RobustZ {
             .as_ref()
             .map(|rule| rule.unpaired_spans())
             .or_else(|| self.rule_levels.as_ref()?.unpaired_spans())
+    }
+
+    /// The decisions the rule table held until the clock passed their instant, released at
+    /// `clock_ms` (`restart_silence.rs`).
+    fn released_decisions(&mut self, clock_ms: i64) -> Vec<Decision> {
+        let Some(rules) = self.rule_levels.as_deref_mut() else {
+            return Vec::new();
+        };
+        rules
+            .release(clock_ms)
+            .into_iter()
+            .filter_map(|judged| judged.decision)
+            .collect()
     }
 
     /// The decisions of the rule table: on the trace minutes `clock_ms` closes, then on
@@ -945,6 +1020,9 @@ impl RobustZ {
         if let Some(rule) = self.log_count_drop.as_deref_mut() {
             decisions.extend(rule.advance(clock_ms));
         }
+        if let Some(rule) = self.log_share_drop.as_deref_mut() {
+            decisions.extend(rule.advance(clock_ms));
+        }
         match &message.payload {
             Payload::Row(Row::TraceSpan(span)) => self.read_span(span, clock_ms),
             Payload::Row(Row::LogService(line)) => self.read_line(line),
@@ -967,9 +1045,12 @@ impl RobustZ {
         }
     }
 
-    /// `line`, read by the log count drop into its open minute.
+    /// `line`, read by the log count drop and the log share drop into their open minute.
     fn read_line(&mut self, line: &LogService) {
         if let Some(rule) = self.log_count_drop.as_deref_mut() {
+            rule.read(line);
+        }
+        if let Some(rule) = self.log_share_drop.as_deref_mut() {
             rule.read(line);
         }
     }
@@ -1185,6 +1266,7 @@ pub(crate) mod tests {
             edge_gap: None,
             tier_share: None,
             log_count_drop: None,
+            log_share_drop: None,
             rule_levels: None,
         }
     }

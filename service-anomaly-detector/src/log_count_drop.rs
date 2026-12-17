@@ -172,7 +172,7 @@ fn ratio(value: &Json, key: &'static str) -> Result<f64, ParamsError> {
 }
 
 /// The components as written at `key`: a list of names, not empty, none empty nor twice.
-fn components(value: &Json, key: &'static str) -> Result<Vec<String>, ParamsError> {
+pub(crate) fn components(value: &Json, key: &'static str) -> Result<Vec<String>, ParamsError> {
     let form = || ParamsError::LogComponentsForm {
         key,
         found: value.to_string(),

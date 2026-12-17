@@ -121,7 +121,7 @@ pub enum StoreError {
     },
     #[error(
         "normal state version {version} holds no level of rule {rule}, which the experiment \
-         enables: expected at least one row of each rule of rule_levels.rules"
+         enables: expected at least one row of each fitted rule of rule_levels.rules"
     )]
     NoRuleLevel { version: String, rule: &'static str },
 }
@@ -285,11 +285,12 @@ pub async fn series_spreads(
     rows.into_iter().map(|row| row.spread(version)).collect()
 }
 
-/// The levels of normal state `request.version` for the rules it enables, by (component,
-/// series). Every row of the version is checked (`rule_levels::level_of`), the rows of a rule
-/// not enabled included: an unknown version, a version of another kind, a row that is not a
-/// level of the rule of its series, or a rule enabled without any row is an error naming it,
-/// never a default.
+/// The levels of normal state `request.version` for the fitted rules it enables, by
+/// (component, series). Every row of the version is checked (`rule_levels::level_of`), the rows
+/// of a rule not enabled or not fitted included: an unknown version, a version of another kind,
+/// a row that is not a level of the rule of its series, or a fitted rule enabled without any
+/// row is an error naming it, never a default. The rows of a rule that is not fitted are then
+/// left out (`rule_levels::levels_of`).
 pub async fn rule_levels(
     pool: &PgPool,
     request: &RuleLevelsRequest,
@@ -1574,9 +1575,32 @@ mod tests {
             error.to_string(),
             format!(
                 "normal state version {LEVELS} holds no level of rule nonheap_rise, which the \
-                 experiment enables: expected at least one row of each rule of rule_levels.rules"
+                 experiment enables: expected at least one row of each fitted rule of \
+                 rule_levels.rules"
             )
         );
+    }
+    }
+
+    database_test! {
+    async fn the_rows_of_a_rule_not_fitted_are_checked_then_left_out(pool: PgPool) {
+        let tier_share = |level: String| ("Tomcat04", rule_levels::TIER_SHARE,
+                                          rule_levels::PAYLOAD_KIND, level);
+        let mut rows = cpu_and_memory().to_vec();
+        rows.push(tier_share(level("tier_share_low", 0.1)));
+        write_levels(&pool, LEVELS, &rows).await;
+        let request = levels_request(&[RuleName::TierShareLow, RuleName::CpuHigh]);
+        let levels = rule_levels(&pool, &request).await.unwrap();
+        let rules: Vec<RuleName> = levels.values().map(|level| level.rule).collect();
+        assert_eq!(rules, [RuleName::CpuHigh, RuleName::CpuHigh]);
+        let version = format!("{LEVELS}-bad");
+        let mut rows = cpu_and_memory().to_vec();
+        rows.push(tier_share(level("cpu_high", 0.1)));
+        write_levels(&pool, &version, &rows).await;
+        let mut request = request;
+        request.version = version;
+        let error = rule_levels(&pool, &request).await.unwrap_err();
+        assert!(error.to_string().contains("rule = cpu_high: expected tier_share_low"), "{error}");
     }
     }
 

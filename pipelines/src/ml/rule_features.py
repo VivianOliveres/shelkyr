@@ -36,19 +36,42 @@ Every time is the available time (`available_time`, UTC, Datetime in ms), the re
   reading at t, its value minus the lowest reading of its series with time in
   `[t - RISE_WITHIN_MINUTES, t)`, none without an earlier reading in those minutes
   (`rise.rs`).
+- Level: a fitted rule's level is its series' row of the normal state; a rule the table marks
+  not `fitted` has one level for every series, the experiment's static level
+  (`[detector.rule_levels.static_levels]`), and a row of the normal state for it is never
+  read. A rule firing above may have a floor, an experiment parameter
+  (`[detector.rule_levels.floors]`), never a fitted value: it then compares with the larger
+  of its level and its floor (`.claude/decisions/architecture.md`, 2026-12-17).
 - Decision: a value rule decides at a reading when that reading and the `READINGS - 1`
   readings of its series before it are all at or above its level (`above`) or at or below
   it (`below`), whatever the time between them; it decides again at each reading while it
   holds. A rise rule decides at a reading whose rise is at or above its level. A series
-  without a level decides nothing. A rule firing above may have a floor, an experiment
-  parameter (`[detector.rule_levels.floors]`), never a fitted value: it then compares with
-  the larger of its series' level and its floor.
+  without a level decides nothing.
+- Restart silence (`restart_silence_minutes` of the experiment, none without it): a restart
+  is a point of a container KPI whose name ends with `RESTART_SERIES`, on any component, lower
+  than the previous point of its series (the points as a KPI rule reads them: finite, the
+  first of equal times). A decision of a rule marked `silent_after_restart`, at t, is dropped
+  when its component has a restart at r with `r <= t < r + restart_silence_minutes`: a
+  restart and a decision at one time, the restart counts first, whatever their order in the
+  stream. Only the decision is dropped: the reading still counts in its series.
 - A series is read by one rule: on a type, no two rules share a series
   (`tests/unit/test_ml_rule_features.py`).
+
+The log share drop (`[detector.log_share_drop]`, `LogShareDrop`) is not a rule of the table:
+no level is fitted. The lines of `log_name` of each of its `components` are counted in the
+UTC minute of their available time; a minute whose components hold at least `min_lines` of
+them gives one reading per component at its end: its lines over theirs, 0 for a component
+without a line. A reading at t decides when it and the `hold_readings - 1` readings of its
+series before it are all at or under `level`, and the readings of the series with time in
+`[s - prior_minutes, s)`, s the time of the first of those, are at least
+`min_prior_readings` with a median (the mean of the two middle values of an even count) at
+or above `prior_level`: a component that was taking its part and stops, not one out of the
+pool for long. It decides again at each reading while that holds.
 """
 
+import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
 
@@ -66,6 +89,10 @@ TIERS: dict[str, tuple[str, ...]] = {
     "Tomcat": ("Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"),
 }
 TRACE_PREFIX = "trace:"
+# The KPI-name suffix of a JVM's uptime: a point lower than the previous one is a restart.
+RESTART_SERIES = "JVM_Uptime"
+LOG_SHARE_DROP = "log_share_drop"
+LOG_SHARE_PREFIX = "log_share:"
 INBOUND_GAP = f"{TRACE_PREFIX}inbound_gap"
 TIER_SHARE = f"{TRACE_PREFIX}tier_share"
 ALL_TYPES = ("IG", "MG", "Mysql", "Redis", "Tomcat", "apache")
@@ -100,7 +127,9 @@ class Rule:
     """One rule of the table. `series`: the KPI-name suffix of a KPI rule, the series name of
     a trace rule (`TRACE_PREFIX`). `pooled_types`: the types, among `types`, on which the
     rule's level is fitted once for the type, on the pooled normal readings of its members
-    (`steps.fit_rule_levels`); a fit concern only, the detector reads one level per series."""
+    (`steps.fit_rule_levels`); a fit concern only, the detector reads one level per series.
+    `fitted`: false for a rule whose level is the experiment's static level, never fitted.
+    `silent_after_restart`: its decisions are dropped after a restart of their component."""
 
     name: str
     family: str
@@ -109,6 +138,8 @@ class Rule:
     statistic: Statistic
     direction: Direction
     pooled_types: tuple[str, ...] = ()
+    fitted: bool = True
+    silent_after_restart: bool = False
 
     @property
     def reads_traces(self) -> bool:
@@ -141,8 +172,15 @@ RULES: tuple[Rule, ...] = (
         Statistic.VALUE,
         Direction.ABOVE,
     ),
+    # A static level: MG02's fitted level was 0 and hid an incident (2026-12-17, rule-levels-v4).
     Rule(
-        "tier_share_low", "network", TIER_SHARE, ("MG", "Tomcat"), Statistic.VALUE, Direction.BELOW
+        "tier_share_low",
+        "network",
+        TIER_SHARE,
+        ("MG", "Tomcat"),
+        Statistic.VALUE,
+        Direction.BELOW,
+        fitted=False,
     ),
     Rule(
         "memory_rise",
@@ -151,6 +189,7 @@ RULES: tuple[Rule, ...] = (
         ALL_TYPES,
         Statistic.RISE,
         Direction.ABOVE,
+        silent_after_restart=True,
     ),
     Rule(
         "nonheap_rise",
@@ -159,6 +198,7 @@ RULES: tuple[Rule, ...] = (
         ("IG", "MG"),
         Statistic.RISE,
         Direction.ABOVE,
+        silent_after_restart=True,
     ),
     # On IG in place of `cpu_high`: total CPU also counts disk waits; the two IG are twins
     # behind the Apaches (`.claude/decisions/architecture.md`, 2026-12-17).
@@ -173,6 +213,7 @@ RULES: tuple[Rule, ...] = (
     ),
 )
 RULE_BY_NAME = {rule.name: rule for rule in RULES}
+FITTED_RULES = tuple(rule for rule in RULES if rule.fitted)
 KPI_RULES = tuple(rule for rule in RULES if not rule.reads_traces)
 
 
@@ -350,40 +391,258 @@ def check_floors(floors: Mapping[str, float]) -> None:
             )
 
 
+def check_static_levels(static_levels: Mapping[str, float]) -> None:
+    """Raise `ValueError` naming a static level of a rule that is fitted or that the table does
+    not hold, or a level that is not a finite number at or above 0."""
+    static = [rule.name for rule in RULES if not rule.fitted]
+    for name, level in static_levels.items():
+        rule = RULE_BY_NAME.get(name)
+        if rule is None or rule.fitted:
+            raise ValueError(f"Static level of rule {name!r}. Expected one of {static}")
+        if not math.isfinite(level) or level < 0:
+            raise ValueError(
+                f"Static level {level!r} of rule {name!r}. Expected a finite number at or above 0"
+            )
+
+
+@dataclass(frozen=True)
+class RuleSettings:
+    """What an experiment sets on the rule table beside the levels, never fitted:
+    `[detector.rule_levels]`'s `floors` and `static_levels` tables, by rule name, and
+    `restart_silence_minutes`, None for no silence. Checked when built (`ValueError`)."""
+
+    floors: Mapping[str, float] = field(default_factory=dict)
+    static_levels: Mapping[str, float] = field(default_factory=dict)
+    restart_silence_minutes: int | None = None
+
+    def __post_init__(self) -> None:
+        check_floors(self.floors)
+        check_static_levels(self.static_levels)
+        minutes = self.restart_silence_minutes
+        if minutes is not None and (type(minutes) is not int or minutes < 1):
+            raise ValueError(
+                f"Restart silence of {minutes!r} minutes. Expected an integer of at least 1"
+            )
+
+
+def restarts(points: pl.DataFrame) -> pl.DataFrame:
+    """The restarts in container rows (`cmdb_id`, `kpi_name`, `value`, `available_time`):
+    `component`, `series`, `at`, one row per point of a `RESTART_SERIES` series lower than its
+    series' previous point, sorted by component and time."""
+    uptime = (
+        points.filter(
+            pl.col("value").is_finite() & pl.col("kpi_name").str.ends_with(RESTART_SERIES)
+        )
+        .select(
+            pl.col("cmdb_id").alias("component"),
+            pl.col("kpi_name").alias("series"),
+            pl.col("available_time").cast(TIME).alias("at"),
+            pl.col("value").cast(pl.Float64),
+        )
+        .sort("component", "series", "at", maintain_order=True)
+        .unique(["component", "series", "at"], keep="first", maintain_order=True)
+    )
+    lower = pl.col("value") < pl.col("value").shift(1).over("component", "series")
+    return uptime.filter(lower).select("component", "series", "at").sort("component", "at")
+
+
+def _level(rule: Rule, settings: RuleSettings) -> pl.Expr | None:
+    """What `rule` compares with on a row of its readings joined to their level: its series'
+    level, or its static level; floored. None for a static rule without a static level."""
+    if rule.fitted:
+        level = pl.col("level")
+    elif rule.name in settings.static_levels:
+        level = pl.lit(settings.static_levels[rule.name], pl.Float64)
+    else:
+        return None
+    floor = settings.floors.get(rule.name)
+    return level if floor is None else level.clip(lower_bound=floor)
+
+
+def _unsilenced(decided: pl.DataFrame, restart_points: pl.DataFrame, minutes: int) -> pl.DataFrame:
+    """`decided` without the decisions within `minutes` of their component's last restart at
+    or before them (`restarts`' frame)."""
+    restart_at = restart_points.select("component", pl.col("at").alias("restart"))
+    # The last restart at or before each decision, of its component; an equal time matches.
+    last = decided.sort("at").join_asof(  # dataset-io: allow - an as-of join takes no validate
+        restart_at.sort("restart"),
+        left_on="at",
+        right_on="restart",
+        by="component",
+        strategy="backward",
+        # Both sorted by time, so by time within each component: polars cannot check it.
+        check_sortedness=False,
+    )
+    recent = pl.col("at") - pl.col("restart") < pl.duration(minutes=minutes)
+    return last.filter(~recent.fill_null(False)).drop("restart")
+
+
 def decisions(
-    readings: pl.DataFrame, levels: pl.DataFrame, floors: Mapping[str, float]
+    readings: pl.DataFrame,
+    levels: pl.DataFrame,
+    settings: RuleSettings,
+    restart_points: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """The decisions of every rule: `rule`, `family`, `component`, `series`, `at`, one row per
     reading that decides. `readings`: `READINGS_SCHEMA`, sorted. `levels`: `component`,
-    `series`, `level`, one row per series; a series without one decides nothing. `floors`: by
-    rule name, an experiment's floor (`check_floors`); a floored rule compares with the larger
-    of its series' level and its floor."""
-    check_floors(floors)
-    keyed = (
-        statistics(readings)
-        .join(
-            levels.select("component", "series", "level"),
-            on=["component", "series"],
-            how="inner",
-            validate="m:1",
-        )
-        .sort("rule", "component", "series", "at")
-    )
+    `series`, `level`, one row per series; a series of a fitted rule without one decides
+    nothing, a row of a static rule is not read. `settings`: the experiment's floors, static
+    levels and restart silence. `restart_points`: `restarts`' frame, none when None."""
+    stats = statistics(readings)
+    silence = settings.restart_silence_minutes
     frames = []
     for rule in RULES:
-        of_rule = keyed.filter(pl.col("rule") == rule.name)
+        level = _level(rule, settings)
+        if level is None:
+            continue
+        of_rule = stats.filter(pl.col("rule") == rule.name)
+        if rule.fitted:
+            of_rule = of_rule.join(
+                levels.select("component", "series", "level"),
+                on=["component", "series"],
+                how="inner",
+                validate="m:1",
+            )
+        of_rule = of_rule.sort("component", "series", "at")
         if rule.direction is Direction.ABOVE:
-            floor = floors.get(rule.name)
-            level = pl.col("level") if floor is None else pl.col("level").clip(lower_bound=floor)
             beyond = pl.col("statistic") >= level
         else:
-            beyond = pl.col("statistic") <= pl.col("level")
+            beyond = pl.col("statistic") <= level
         if rule.statistic is Statistic.VALUE:
             held = beyond.cast(pl.UInt32).rolling_sum(READINGS).over("component", "series")
             beyond = held == READINGS
-        frames.append(
-            of_rule.filter(beyond.fill_null(False)).select(
-                "rule", pl.lit(rule.family).alias("family"), "component", "series", "at"
-            )
+        decided = of_rule.filter(beyond.fill_null(False)).select(
+            "rule", pl.lit(rule.family).alias("family"), "component", "series", "at"
         )
+        if rule.silent_after_restart and silence is not None and restart_points is not None:
+            decided = _unsilenced(decided, restart_points, silence)
+        frames.append(decided)
     return pl.concat(frames).sort("at", "rule", "component", "series")
+
+
+@dataclass(frozen=True)
+class LogShareDrop:
+    """The log share drop of an experiment, `[detector.log_share_drop]` (the module docstring).
+    Checked when built (`ValueError`)."""
+
+    family: str
+    log_name: str
+    components: tuple[str, ...]
+    min_lines: int
+    level: float
+    hold_readings: int
+    prior_minutes: int
+    prior_level: float
+    min_prior_readings: int
+
+    def __post_init__(self) -> None:
+        counts = {
+            "min_lines": self.min_lines,
+            "hold_readings": self.hold_readings,
+            "prior_minutes": self.prior_minutes,
+            "min_prior_readings": self.min_prior_readings,
+        }
+        problems = [
+            f"{key} {value!r}, expected an integer of at least 1"
+            for key, value in counts.items()
+            if type(value) is not int or value < 1
+        ]
+        if not self.family or not self.log_name:
+            problems.append("family and log_name must not be empty")
+        if len(set(self.components)) != len(self.components) or len(self.components) < 2:
+            problems.append(f"components {self.components!r}, expected 2 or more distinct names")
+        if not 0 <= self.level < self.prior_level <= 1:
+            problems.append(
+                f"level {self.level!r} and prior_level {self.prior_level!r}, "
+                "expected 0 <= level < prior_level <= 1"
+            )
+        if not problems and self.min_prior_readings > self.prior_minutes:
+            problems.append("min_prior_readings above prior_minutes, expected at most")
+        if problems:
+            raise ValueError(f"log_share_drop: {'; '.join(problems)}")
+
+    @property
+    def series(self) -> str:
+        return f"{LOG_SHARE_PREFIX}{self.log_name}"
+
+
+def log_share_lines(logs: pl.DataFrame, drop: LogShareDrop) -> pl.DataFrame:
+    """Per component of `drop` and minute (`minute`, its start) in which one of them has a line
+    of its log: the component's `lines` (0 when none) and theirs, `total_lines`. `logs`: rows
+    of `bronze_bank_log_service` (`cmdb_id`, `log_name`, `available_time`)."""
+    counts = (
+        logs.filter(
+            (pl.col("log_name") == drop.log_name) & pl.col("cmdb_id").is_in(drop.components)
+        )
+        .group_by(
+            pl.col("cmdb_id").alias("component"),
+            pl.col("available_time").cast(TIME).dt.truncate("1m").alias("minute"),
+        )
+        .agg(pl.len().cast(pl.UInt32).alias("lines"))
+    )
+    grid = (
+        counts.select("minute")
+        .unique()
+        .join(pl.DataFrame({"component": list(drop.components)}), how="cross")
+    )
+    return (
+        grid.join(counts, on=["component", "minute"], how="left", validate="1:1")
+        .with_columns(pl.col("lines").fill_null(0))
+        .with_columns(pl.col("lines").sum().over("minute").alias("total_lines"))
+        .select("component", "minute", "lines", "total_lines")
+        .sort("component", "minute")
+    )
+
+
+def log_share_readings(logs: pl.DataFrame, drop: LogShareDrop) -> pl.DataFrame:
+    """The readings of the log share drop: `READINGS_SCHEMA`, rule `LOG_SHARE_DROP`, series
+    `drop.series`, at the end of each minute with at least `drop.min_lines` lines."""
+    return (
+        log_share_lines(logs, drop)
+        .filter(pl.col("total_lines") >= drop.min_lines)
+        .select(
+            pl.lit(LOG_SHARE_DROP).alias("rule"),
+            "component",
+            pl.lit(drop.series).alias("series"),
+            (pl.col("minute") + MINUTE).alias("at"),
+            (pl.col("lines") / pl.col("total_lines")).alias("value"),
+        )
+        .cast(READINGS_SCHEMA)
+        .sort("rule", "component", "series", "at")
+    )
+
+
+def log_share_decisions(readings: pl.DataFrame, drop: LogShareDrop) -> pl.DataFrame:
+    """The decisions of the log share drop on its `readings` (`log_share_readings`): `rule`,
+    `family`, `component`, `series`, `at`, one row per reading that decides."""
+    window = timedelta(minutes=drop.prior_minutes)
+    series = ("component", "series")
+    counted = pl.col("value").is_not_null().cast(pl.UInt32)
+    # The prior of the first of the readings held: `hold_readings - 1` readings back.
+    back = drop.hold_readings - 1
+    framed = (
+        readings.sort(*series, "at")
+        .with_columns(
+            (pl.col("value") <= drop.level)
+            .cast(pl.UInt32)
+            .rolling_sum(drop.hold_readings)
+            .over(*series)
+            .alias("held"),
+            pl.col("value")
+            .rolling_median_by("at", window, closed="left")
+            .over(*series)
+            .alias("prior"),
+            counted.rolling_sum_by("at", window, closed="left").over(*series).alias("priors"),
+        )
+        .with_columns(pl.col("prior", "priors").shift(back).over(*series))
+    )
+    decides = (
+        (pl.col("held") == drop.hold_readings)
+        & (pl.col("priors") >= drop.min_prior_readings)
+        & (pl.col("prior") >= drop.prior_level)
+    )
+    return (
+        framed.filter(decides.fill_null(False))
+        .select("rule", pl.lit(drop.family).alias("family"), "component", "series", "at")
+        .sort("at", "component")
+    )

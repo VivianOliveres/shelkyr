@@ -1,5 +1,5 @@
 {
- "about": "The Rust rules are built against it: synthetic container points and spans of production shape (the bronze columns, with their event and available times in ms), the `normal_state` rows of a `rule_level.v1` version, and what the Python reference computes from them: the readings of each rule with their statistic, the decisions, and the per-minute calls and tier spans behind the trace readings. Everything is computed by `ml.rule_features` and the rows by `steps.fit_rule_levels.state_rows`, the code that fits the levels; nothing here restates a rule. `pipelines/tests/unit/test_rule_levels_fixture.py` fails when the committed file differs from what this writes. From the repository root:",
+ "about": "The Rust rules are built against it: synthetic container points, spans and log lines of production shape (the bronze columns, with their event and available times in ms; a log line's text is a placeholder), the `normal_state` rows of a `rule_level.v1` version, and what the Python reference computes from them: the readings of each rule with their statistic, the restarts, the decisions, the per-minute calls and tier spans behind the trace readings, and the lines, readings and decisions of the log share drop. Everything is computed by `ml.rule_features` and the rows by `steps.fit_rule_levels.state_rows`, the code that fits the levels; nothing here restates a rule. `pipelines/tests/unit/test_rule_levels_fixture.py` fails when the committed file differs from what this writes. From the repository root:",
  "regenerate": "PYTHONPATH=pipelines/src uv run --project pipelines python service-anomaly-detector/tests/fixtures/generate_rule_levels.py",
  "kind": "rule_level",
  "parameters": {
@@ -22,7 +22,27 @@
   },
   "relative_tolerance": 1e-09,
   "floors": {
-   "memory_rise": 2.0
+   "memory_rise": 2.0,
+   "inbound_gap_high": 500.0,
+   "nonheap_rise": 2000000.0
+  },
+  "static_levels": {
+   "tier_share_low": 0.05
+  },
+  "restart_silence_minutes": 60,
+  "log_share_drop": {
+   "family": "network",
+   "log_name": "apache_access_log",
+   "components": [
+    "apache01",
+    "apache02"
+   ],
+   "min_lines": 5,
+   "level": 0.2,
+   "hold_readings": 3,
+   "prior_minutes": 6,
+   "prior_level": 0.25,
+   "min_prior_readings": 4
   }
  },
  "rules": [
@@ -38,7 +58,9 @@
     "apache"
    ],
    "statistic": "value",
-   "direction": "above"
+   "direction": "above",
+   "fitted": true,
+   "silent_after_restart": false
   },
   {
    "name": "jvm_cpu_high",
@@ -49,7 +71,9 @@
     "MG"
    ],
    "statistic": "value",
-   "direction": "above"
+   "direction": "above",
+   "fitted": true,
+   "silent_after_restart": false
   },
   {
    "name": "inbound_gap_high",
@@ -60,7 +84,9 @@
     "Tomcat"
    ],
    "statistic": "value",
-   "direction": "above"
+   "direction": "above",
+   "fitted": true,
+   "silent_after_restart": false
   },
   {
    "name": "tier_share_low",
@@ -71,7 +97,9 @@
     "Tomcat"
    ],
    "statistic": "value",
-   "direction": "below"
+   "direction": "below",
+   "fitted": false,
+   "silent_after_restart": false
   },
   {
    "name": "memory_rise",
@@ -86,7 +114,9 @@
     "apache"
    ],
    "statistic": "rise",
-   "direction": "above"
+   "direction": "above",
+   "fitted": true,
+   "silent_after_restart": true
   },
   {
    "name": "nonheap_rise",
@@ -97,7 +127,9 @@
     "MG"
    ],
    "statistic": "rise",
-   "direction": "above"
+   "direction": "above",
+   "fitted": true,
+   "silent_after_restart": true
   },
   {
    "name": "user_cpu_high",
@@ -107,9 +139,12 @@
     "IG"
    ],
    "statistic": "value",
-   "direction": "above"
+   "direction": "above",
+   "fitted": true,
+   "silent_after_restart": false
   }
  ],
+ "restart_series": "JVM_Uptime",
  "normal_state": [
   {
    "component": "Tomcat01",
@@ -134,12 +169,23 @@
    }
   },
   {
+   "component": "MG02",
+   "series": "JVM-Operating System_7779_JVM_JVM_CPULoad",
+   "payload_kind": "rule_level.v1",
+   "payload": {
+    "rule": "jvm_cpu_high",
+    "level": 2.0,
+    "quantile": 0.999,
+    "points": 2880
+   }
+  },
+  {
    "component": "MG01",
    "series": "trace:inbound_gap",
    "payload_kind": "rule_level.v1",
    "payload": {
     "rule": "inbound_gap_high",
-    "level": 500.0,
+    "level": 450.0,
     "quantile": 0.999,
     "points": 2880
    }
@@ -189,8 +235,41 @@
    }
   },
   {
+   "component": "MG01",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "payload_kind": "rule_level.v1",
+   "payload": {
+    "rule": "memory_rise",
+    "level": 1.0,
+    "quantile": 0.999,
+    "points": 2880
+   }
+  },
+  {
+   "component": "MG02",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "payload_kind": "rule_level.v1",
+   "payload": {
+    "rule": "memory_rise",
+    "level": 1.0,
+    "quantile": 0.999,
+    "points": 2880
+   }
+  },
+  {
    "component": "IG01",
    "series": "JVM-Memory_7778_JVM_Memory_NoHeapMemoryUsed",
+   "payload_kind": "rule_level.v1",
+   "payload": {
+    "rule": "nonheap_rise",
+    "level": 100000.0,
+    "quantile": 0.999,
+    "points": 2880
+   }
+  },
+  {
+   "component": "MG02",
+   "series": "JVM-Memory_7779_JVM_Memory_NoHeapMemoryUsed",
    "payload_kind": "rule_level.v1",
    "payload": {
     "rule": "nonheap_rise",
@@ -260,6 +339,22 @@
    "cmdb_id": "MG01",
    "kpi_name": "JVM-Operating System_7779_JVM_JVM_CPULoad",
    "value": 1.0,
+   "event_time_ms": 1614823200000,
+   "available_time_ms": 1614823200000
+  },
+  {
+   "timestamp": 1614823200,
+   "cmdb_id": "MG02",
+   "kpi_name": "JVM-Runtime_7779_JVM_JVM_Uptime",
+   "value": 1000.0,
+   "event_time_ms": 1614823200000,
+   "available_time_ms": 1614823200000
+  },
+  {
+   "timestamp": 1614823200,
+   "cmdb_id": "MG02",
+   "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "value": 10.0,
    "event_time_ms": 1614823200000,
    "available_time_ms": 1614823200000
   },
@@ -361,6 +456,22 @@
   },
   {
    "timestamp": 1614823260,
+   "cmdb_id": "MG02",
+   "kpi_name": "JVM-Runtime_7779_JVM_JVM_Uptime",
+   "value": 1060.0,
+   "event_time_ms": 1614823260000,
+   "available_time_ms": 1614823260000
+  },
+  {
+   "timestamp": 1614823260,
+   "cmdb_id": "MG02",
+   "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "value": 13.0,
+   "event_time_ms": 1614823260000,
+   "available_time_ms": 1614823260000
+  },
+  {
+   "timestamp": 1614823260,
    "cmdb_id": "Redis01",
    "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
    "value": 11.0,
@@ -419,7 +530,7 @@
    "timestamp": 1614823320,
    "cmdb_id": "IG01",
    "kpi_name": "JVM-Memory_7778_JVM_Memory_NoHeapMemoryUsed",
-   "value": 50050000.0,
+   "value": 51999999.0,
    "event_time_ms": 1614823320000,
    "available_time_ms": 1614823320000
   },
@@ -452,6 +563,22 @@
    "cmdb_id": "MG01",
    "kpi_name": "JVM-Operating System_7779_JVM_JVM_CPULoad",
    "value": 2.0,
+   "event_time_ms": 1614823320000,
+   "available_time_ms": 1614823320000
+  },
+  {
+   "timestamp": 1614823320,
+   "cmdb_id": "MG02",
+   "kpi_name": "JVM-Memory_7779_JVM_Memory_NoHeapMemoryUsed",
+   "value": 100000000.0,
+   "event_time_ms": 1614823320000,
+   "available_time_ms": 1614823320000
+  },
+  {
+   "timestamp": 1614823320,
+   "cmdb_id": "MG02",
+   "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "value": 10.0,
    "event_time_ms": 1614823320000,
    "available_time_ms": 1614823320000
   },
@@ -506,6 +633,14 @@
   {
    "timestamp": 1614823380,
    "cmdb_id": "IG01",
+   "kpi_name": "JVM-Memory_7778_JVM_Memory_NoHeapMemoryUsed",
+   "value": 52000000.0,
+   "event_time_ms": 1614823380000,
+   "available_time_ms": 1614823380000
+  },
+  {
+   "timestamp": 1614823380,
+   "cmdb_id": "IG01",
    "kpi_name": "OSLinux-CPU_CPU_CPUUserTime",
    "value": 27.0,
    "event_time_ms": 1614823380000,
@@ -524,6 +659,30 @@
    "cmdb_id": "MG01",
    "kpi_name": "JVM-Operating System_7779_JVM_JVM_CPULoad",
    "value": 2.0,
+   "event_time_ms": 1614823380000,
+   "available_time_ms": 1614823380000
+  },
+  {
+   "timestamp": 1614823380,
+   "cmdb_id": "MG02",
+   "kpi_name": "JVM-Memory_7779_JVM_Memory_NoHeapMemoryUsed",
+   "value": 103000000.0,
+   "event_time_ms": 1614823380000,
+   "available_time_ms": 1614823380000
+  },
+  {
+   "timestamp": 1614823380,
+   "cmdb_id": "MG02",
+   "kpi_name": "JVM-Runtime_7779_JVM_JVM_Uptime",
+   "value": 30.0,
+   "event_time_ms": 1614823380000,
+   "available_time_ms": 1614823380000
+  },
+  {
+   "timestamp": 1614823380,
+   "cmdb_id": "MG02",
+   "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "value": 13.0,
    "event_time_ms": 1614823380000,
    "available_time_ms": 1614823380000
   },
@@ -553,11 +712,35 @@
   },
   {
    "timestamp": 1614823440,
+   "cmdb_id": "MG01",
+   "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "value": 10.0,
+   "event_time_ms": 1614823440000,
+   "available_time_ms": 1614823440000
+  },
+  {
+   "timestamp": 1614823440,
+   "cmdb_id": "MG02",
+   "kpi_name": "JVM-Runtime_7779_JVM_JVM_Uptime",
+   "value": 90.0,
+   "event_time_ms": 1614823440000,
+   "available_time_ms": 1614823440000
+  },
+  {
+   "timestamp": 1614823440,
    "cmdb_id": "Tomcat01",
    "kpi_name": "OSLinux-CPU_CPU_CPUCpuUtil",
    "value": 80.0,
    "event_time_ms": 1614823440000,
    "available_time_ms": 1614823440000
+  },
+  {
+   "timestamp": 1614823500,
+   "cmdb_id": "MG01",
+   "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "value": 13.0,
+   "event_time_ms": 1614823500000,
+   "available_time_ms": 1614823500000
   },
   {
    "timestamp": 1614823500,
@@ -600,12 +783,68 @@
    "available_time_ms": 1614823740000
   },
   {
+   "timestamp": 1614823800,
+   "cmdb_id": "MG02",
+   "kpi_name": "JVM-Operating System_7779_JVM_JVM_CPULoad",
+   "value": 3.0,
+   "event_time_ms": 1614823800000,
+   "available_time_ms": 1614823800000
+  },
+  {
+   "timestamp": 1614823860,
+   "cmdb_id": "MG02",
+   "kpi_name": "JVM-Operating System_7779_JVM_JVM_CPULoad",
+   "value": 3.0,
+   "event_time_ms": 1614823860000,
+   "available_time_ms": 1614823860000
+  },
+  {
+   "timestamp": 1614823920,
+   "cmdb_id": "MG02",
+   "kpi_name": "JVM-Operating System_7779_JVM_JVM_CPULoad",
+   "value": 3.0,
+   "event_time_ms": 1614823920000,
+   "available_time_ms": 1614823920000
+  },
+  {
    "timestamp": 1614824040,
    "cmdb_id": "Redis01",
    "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
    "value": 20.0,
    "event_time_ms": 1614824040000,
    "available_time_ms": 1614824040000
+  },
+  {
+   "timestamp": 1614825120,
+   "cmdb_id": "MG02",
+   "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "value": 10.0,
+   "event_time_ms": 1614825120000,
+   "available_time_ms": 1614825120000
+  },
+  {
+   "timestamp": 1614825180,
+   "cmdb_id": "MG02",
+   "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "value": 13.0,
+   "event_time_ms": 1614825180000,
+   "available_time_ms": 1614825180000
+  },
+  {
+   "timestamp": 1614826920,
+   "cmdb_id": "MG02",
+   "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "value": 10.0,
+   "event_time_ms": 1614826920000,
+   "available_time_ms": 1614826920000
+  },
+  {
+   "timestamp": 1614826980,
+   "cmdb_id": "MG02",
+   "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "value": 13.0,
+   "event_time_ms": 1614826980000,
+   "available_time_ms": 1614826980000
   }
  ],
  "spans": [
@@ -812,9 +1051,9 @@
   {
    "timestamp": 1614823229980,
    "cmdb_id": "MG02",
-   "parent_id": "1083",
-   "span_id": "1083",
-   "trace_id": "t0000052",
+   "parent_id": "1163",
+   "span_id": "1163",
+   "trace_id": "t00000a2",
    "duration": 20,
    "event_time_ms": 1614823229980,
    "available_time_ms": 1614823230000
@@ -822,9 +1061,9 @@
   {
    "timestamp": 1614823229980,
    "cmdb_id": "MG02",
-   "parent_id": "1084",
-   "span_id": "1084",
-   "trace_id": "t0000053",
+   "parent_id": "1164",
+   "span_id": "1164",
+   "trace_id": "t00000a3",
    "duration": 20,
    "event_time_ms": 1614823229980,
    "available_time_ms": 1614823230000
@@ -832,9 +1071,9 @@
   {
    "timestamp": 1614823229980,
    "cmdb_id": "MG02",
-   "parent_id": "1085",
-   "span_id": "1085",
-   "trace_id": "t0000054",
+   "parent_id": "1165",
+   "span_id": "1165",
+   "trace_id": "t00000a4",
    "duration": 20,
    "event_time_ms": 1614823229980,
    "available_time_ms": 1614823230000
@@ -842,9 +1081,9 @@
   {
    "timestamp": 1614823229980,
    "cmdb_id": "MG02",
-   "parent_id": "1086",
-   "span_id": "1086",
-   "trace_id": "t0000055",
+   "parent_id": "1166",
+   "span_id": "1166",
+   "trace_id": "t00000a5",
    "duration": 20,
    "event_time_ms": 1614823229980,
    "available_time_ms": 1614823230000
@@ -852,9 +1091,9 @@
   {
    "timestamp": 1614823229980,
    "cmdb_id": "MG02",
-   "parent_id": "1087",
-   "span_id": "1087",
-   "trace_id": "t0000056",
+   "parent_id": "1167",
+   "span_id": "1167",
+   "trace_id": "t00000a6",
    "duration": 20,
    "event_time_ms": 1614823229980,
    "available_time_ms": 1614823230000
@@ -862,9 +1101,9 @@
   {
    "timestamp": 1614823229980,
    "cmdb_id": "MG02",
-   "parent_id": "1088",
-   "span_id": "1088",
-   "trace_id": "t0000057",
+   "parent_id": "1168",
+   "span_id": "1168",
+   "trace_id": "t00000a7",
    "duration": 20,
    "event_time_ms": 1614823229980,
    "available_time_ms": 1614823230000
@@ -872,9 +1111,9 @@
   {
    "timestamp": 1614823229980,
    "cmdb_id": "MG02",
-   "parent_id": "1089",
-   "span_id": "1089",
-   "trace_id": "t0000058",
+   "parent_id": "1169",
+   "span_id": "1169",
+   "trace_id": "t00000a8",
    "duration": 20,
    "event_time_ms": 1614823229980,
    "available_time_ms": 1614823230000
@@ -882,9 +1121,9 @@
   {
    "timestamp": 1614823229980,
    "cmdb_id": "MG02",
-   "parent_id": "1090",
-   "span_id": "1090",
-   "trace_id": "t0000059",
+   "parent_id": "1170",
+   "span_id": "1170",
+   "trace_id": "t00000a9",
    "duration": 20,
    "event_time_ms": 1614823229980,
    "available_time_ms": 1614823230000
@@ -892,9 +1131,9 @@
   {
    "timestamp": 1614823229980,
    "cmdb_id": "MG02",
-   "parent_id": "1091",
-   "span_id": "1091",
-   "trace_id": "t000005a",
+   "parent_id": "1171",
+   "span_id": "1171",
+   "trace_id": "t00000aa",
    "duration": 20,
    "event_time_ms": 1614823229980,
    "available_time_ms": 1614823230000
@@ -902,9 +1141,9 @@
   {
    "timestamp": 1614823229980,
    "cmdb_id": "MG02",
-   "parent_id": "1092",
-   "span_id": "1092",
-   "trace_id": "t000005b",
+   "parent_id": "1172",
+   "span_id": "1172",
+   "trace_id": "t00000ab",
    "duration": 20,
    "event_time_ms": 1614823229980,
    "available_time_ms": 1614823230000
@@ -1492,9 +1731,9 @@
   {
    "timestamp": 1614823499900,
    "cmdb_id": "MG02",
-   "parent_id": "c000000000000437",
-   "span_id": "1080",
-   "trace_id": "t000004f",
+   "parent_id": "c000000000000487",
+   "span_id": "1160",
+   "trace_id": "t000009f",
    "duration": 100,
    "event_time_ms": 1614823499900,
    "available_time_ms": 1614823500000
@@ -1502,69 +1741,219 @@
   {
    "timestamp": 1614823499900,
    "cmdb_id": "MG02",
-   "parent_id": "c000000000000439",
-   "span_id": "1082",
-   "trace_id": "t0000051",
+   "parent_id": "c000000000000489",
+   "span_id": "1162",
+   "trace_id": "t00000a1",
    "duration": 100,
    "event_time_ms": 1614823499900,
    "available_time_ms": 1614823500000
   },
   {
-   "timestamp": 1614823529980,
-   "cmdb_id": "Tomcat01",
-   "parent_id": "1093",
-   "span_id": "1093",
-   "trace_id": "t000005c",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "timestamp": 1614823505900,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000437",
+   "span_id": "1080",
+   "trace_id": "t000004f",
+   "duration": 100,
+   "event_time_ms": 1614823505900,
+   "available_time_ms": 1614823506000
   },
   {
-   "timestamp": 1614823529980,
+   "timestamp": 1614823505401,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1094",
+   "parent_id": "1079",
+   "span_id": "c000000000000437",
+   "trace_id": "t000004e",
+   "duration": 599,
+   "event_time_ms": 1614823505401,
+   "available_time_ms": 1614823506000
+  },
+  {
+   "timestamp": 1614823506500,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000439",
+   "span_id": "1082",
+   "trace_id": "t0000051",
+   "duration": 100,
+   "event_time_ms": 1614823506500,
+   "available_time_ms": 1614823506600
+  },
+  {
+   "timestamp": 1614823506000,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1081",
+   "span_id": "c000000000000439",
+   "trace_id": "t0000050",
+   "duration": 600,
+   "event_time_ms": 1614823506000,
+   "available_time_ms": 1614823506600
+  },
+  {
+   "timestamp": 1614823507100,
+   "cmdb_id": "MG01",
+   "parent_id": "c00000000000043b",
+   "span_id": "1084",
+   "trace_id": "t0000053",
+   "duration": 100,
+   "event_time_ms": 1614823507100,
+   "available_time_ms": 1614823507200
+  },
+  {
+   "timestamp": 1614823506601,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1083",
+   "span_id": "c00000000000043b",
+   "trace_id": "t0000052",
+   "duration": 599,
+   "event_time_ms": 1614823506601,
+   "available_time_ms": 1614823507200
+  },
+  {
+   "timestamp": 1614823507700,
+   "cmdb_id": "MG01",
+   "parent_id": "c00000000000043d",
+   "span_id": "1086",
+   "trace_id": "t0000055",
+   "duration": 100,
+   "event_time_ms": 1614823507700,
+   "available_time_ms": 1614823507800
+  },
+  {
+   "timestamp": 1614823507200,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1085",
+   "span_id": "c00000000000043d",
+   "trace_id": "t0000054",
+   "duration": 600,
+   "event_time_ms": 1614823507200,
+   "available_time_ms": 1614823507800
+  },
+  {
+   "timestamp": 1614823508300,
+   "cmdb_id": "MG01",
+   "parent_id": "c00000000000043f",
+   "span_id": "1088",
+   "trace_id": "t0000057",
+   "duration": 100,
+   "event_time_ms": 1614823508300,
+   "available_time_ms": 1614823508400
+  },
+  {
+   "timestamp": 1614823507801,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1087",
+   "span_id": "c00000000000043f",
+   "trace_id": "t0000056",
+   "duration": 599,
+   "event_time_ms": 1614823507801,
+   "available_time_ms": 1614823508400
+  },
+  {
+   "timestamp": 1614823508900,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000441",
+   "span_id": "1090",
+   "trace_id": "t0000059",
+   "duration": 100,
+   "event_time_ms": 1614823508900,
+   "available_time_ms": 1614823509000
+  },
+  {
+   "timestamp": 1614823508400,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1089",
+   "span_id": "c000000000000441",
+   "trace_id": "t0000058",
+   "duration": 600,
+   "event_time_ms": 1614823508400,
+   "available_time_ms": 1614823509000
+  },
+  {
+   "timestamp": 1614823509500,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000443",
+   "span_id": "1092",
+   "trace_id": "t000005b",
+   "duration": 100,
+   "event_time_ms": 1614823509500,
+   "available_time_ms": 1614823509600
+  },
+  {
+   "timestamp": 1614823509001,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1091",
+   "span_id": "c000000000000443",
+   "trace_id": "t000005a",
+   "duration": 599,
+   "event_time_ms": 1614823509001,
+   "available_time_ms": 1614823509600
+  },
+  {
+   "timestamp": 1614823510100,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000445",
    "span_id": "1094",
    "trace_id": "t000005d",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "duration": 100,
+   "event_time_ms": 1614823510100,
+   "available_time_ms": 1614823510200
   },
   {
-   "timestamp": 1614823529980,
+   "timestamp": 1614823509600,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1095",
-   "span_id": "1095",
-   "trace_id": "t000005e",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "parent_id": "1093",
+   "span_id": "c000000000000445",
+   "trace_id": "t000005c",
+   "duration": 600,
+   "event_time_ms": 1614823509600,
+   "available_time_ms": 1614823510200
   },
   {
-   "timestamp": 1614823529980,
-   "cmdb_id": "Tomcat01",
-   "parent_id": "1096",
+   "timestamp": 1614823510700,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000447",
    "span_id": "1096",
    "trace_id": "t000005f",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "duration": 100,
+   "event_time_ms": 1614823510700,
+   "available_time_ms": 1614823510800
   },
   {
-   "timestamp": 1614823529980,
+   "timestamp": 1614823510201,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1097",
-   "span_id": "1097",
-   "trace_id": "t0000060",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "parent_id": "1095",
+   "span_id": "c000000000000447",
+   "trace_id": "t000005e",
+   "duration": 599,
+   "event_time_ms": 1614823510201,
+   "available_time_ms": 1614823510800
   },
   {
-   "timestamp": 1614823529980,
-   "cmdb_id": "Tomcat01",
-   "parent_id": "1098",
+   "timestamp": 1614823511300,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000449",
    "span_id": "1098",
    "trace_id": "t0000061",
+   "duration": 100,
+   "event_time_ms": 1614823511300,
+   "available_time_ms": 1614823511400
+  },
+  {
+   "timestamp": 1614823510800,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1097",
+   "span_id": "c000000000000449",
+   "trace_id": "t0000060",
+   "duration": 600,
+   "event_time_ms": 1614823510800,
+   "available_time_ms": 1614823511400
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1173",
+   "span_id": "1173",
+   "trace_id": "t00000ac",
    "duration": 20,
    "event_time_ms": 1614823529980,
    "available_time_ms": 1614823530000
@@ -1572,9 +1961,9 @@
   {
    "timestamp": 1614823529980,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1099",
-   "span_id": "1099",
-   "trace_id": "t0000062",
+   "parent_id": "1174",
+   "span_id": "1174",
+   "trace_id": "t00000ad",
    "duration": 20,
    "event_time_ms": 1614823529980,
    "available_time_ms": 1614823530000
@@ -1582,189 +1971,389 @@
   {
    "timestamp": 1614823529980,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1100",
+   "parent_id": "1175",
+   "span_id": "1175",
+   "trace_id": "t00000ae",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1176",
+   "span_id": "1176",
+   "trace_id": "t00000af",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1177",
+   "span_id": "1177",
+   "trace_id": "t00000b0",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1178",
+   "span_id": "1178",
+   "trace_id": "t00000b1",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1179",
+   "span_id": "1179",
+   "trace_id": "t00000b2",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1180",
+   "span_id": "1180",
+   "trace_id": "t00000b3",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1181",
+   "span_id": "1181",
+   "trace_id": "t00000b4",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1182",
+   "span_id": "1182",
+   "trace_id": "t00000b5",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1183",
+   "span_id": "1183",
+   "trace_id": "t00000b6",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1184",
+   "span_id": "1184",
+   "trace_id": "t00000b7",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1185",
+   "span_id": "1185",
+   "trace_id": "t00000b8",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1186",
+   "span_id": "1186",
+   "trace_id": "t00000b9",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1187",
+   "span_id": "1187",
+   "trace_id": "t00000ba",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat03",
+   "parent_id": "1188",
+   "span_id": "1188",
+   "trace_id": "t00000bb",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat03",
+   "parent_id": "1189",
+   "span_id": "1189",
+   "trace_id": "t00000bc",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat03",
+   "parent_id": "1190",
+   "span_id": "1190",
+   "trace_id": "t00000bd",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat03",
+   "parent_id": "1191",
+   "span_id": "1191",
+   "trace_id": "t00000be",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823529980,
+   "cmdb_id": "Tomcat03",
+   "parent_id": "1192",
+   "span_id": "1192",
+   "trace_id": "t00000bf",
+   "duration": 20,
+   "event_time_ms": 1614823529980,
+   "available_time_ms": 1614823530000
+  },
+  {
+   "timestamp": 1614823565900,
+   "cmdb_id": "MG01",
+   "parent_id": "c00000000000044b",
    "span_id": "1100",
    "trace_id": "t0000063",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "duration": 100,
+   "event_time_ms": 1614823565900,
+   "available_time_ms": 1614823566000
   },
   {
-   "timestamp": 1614823529980,
+   "timestamp": 1614823565400,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1101",
-   "span_id": "1101",
-   "trace_id": "t0000064",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "parent_id": "1099",
+   "span_id": "c00000000000044b",
+   "trace_id": "t0000062",
+   "duration": 600,
+   "event_time_ms": 1614823565400,
+   "available_time_ms": 1614823566000
   },
   {
-   "timestamp": 1614823529980,
-   "cmdb_id": "Tomcat01",
-   "parent_id": "1102",
+   "timestamp": 1614823566500,
+   "cmdb_id": "MG01",
+   "parent_id": "c00000000000044d",
    "span_id": "1102",
    "trace_id": "t0000065",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "duration": 100,
+   "event_time_ms": 1614823566500,
+   "available_time_ms": 1614823566600
   },
   {
-   "timestamp": 1614823529980,
-   "cmdb_id": "Tomcat02",
-   "parent_id": "1103",
-   "span_id": "1103",
-   "trace_id": "t0000066",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "timestamp": 1614823566000,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1101",
+   "span_id": "c00000000000044d",
+   "trace_id": "t0000064",
+   "duration": 600,
+   "event_time_ms": 1614823566000,
+   "available_time_ms": 1614823566600
   },
   {
-   "timestamp": 1614823529980,
-   "cmdb_id": "Tomcat02",
-   "parent_id": "1104",
+   "timestamp": 1614823567100,
+   "cmdb_id": "MG01",
+   "parent_id": "c00000000000044f",
    "span_id": "1104",
    "trace_id": "t0000067",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "duration": 100,
+   "event_time_ms": 1614823567100,
+   "available_time_ms": 1614823567200
   },
   {
-   "timestamp": 1614823529980,
-   "cmdb_id": "Tomcat02",
-   "parent_id": "1105",
-   "span_id": "1105",
-   "trace_id": "t0000068",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "timestamp": 1614823566600,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1103",
+   "span_id": "c00000000000044f",
+   "trace_id": "t0000066",
+   "duration": 600,
+   "event_time_ms": 1614823566600,
+   "available_time_ms": 1614823567200
   },
   {
-   "timestamp": 1614823529980,
-   "cmdb_id": "Tomcat02",
-   "parent_id": "1106",
+   "timestamp": 1614823567700,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000451",
    "span_id": "1106",
    "trace_id": "t0000069",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "duration": 100,
+   "event_time_ms": 1614823567700,
+   "available_time_ms": 1614823567800
   },
   {
-   "timestamp": 1614823529980,
-   "cmdb_id": "Tomcat02",
-   "parent_id": "1107",
-   "span_id": "1107",
-   "trace_id": "t000006a",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "timestamp": 1614823567200,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1105",
+   "span_id": "c000000000000451",
+   "trace_id": "t0000068",
+   "duration": 600,
+   "event_time_ms": 1614823567200,
+   "available_time_ms": 1614823567800
   },
   {
-   "timestamp": 1614823529980,
-   "cmdb_id": "Tomcat03",
-   "parent_id": "1108",
+   "timestamp": 1614823568300,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000453",
    "span_id": "1108",
    "trace_id": "t000006b",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "duration": 100,
+   "event_time_ms": 1614823568300,
+   "available_time_ms": 1614823568400
   },
   {
-   "timestamp": 1614823529980,
-   "cmdb_id": "Tomcat03",
-   "parent_id": "1109",
-   "span_id": "1109",
-   "trace_id": "t000006c",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "timestamp": 1614823567800,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1107",
+   "span_id": "c000000000000453",
+   "trace_id": "t000006a",
+   "duration": 600,
+   "event_time_ms": 1614823567800,
+   "available_time_ms": 1614823568400
   },
   {
-   "timestamp": 1614823529980,
-   "cmdb_id": "Tomcat03",
-   "parent_id": "1110",
+   "timestamp": 1614823568900,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000455",
    "span_id": "1110",
    "trace_id": "t000006d",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "duration": 100,
+   "event_time_ms": 1614823568900,
+   "available_time_ms": 1614823569000
   },
   {
-   "timestamp": 1614823529980,
-   "cmdb_id": "Tomcat03",
-   "parent_id": "1111",
-   "span_id": "1111",
-   "trace_id": "t000006e",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "timestamp": 1614823568400,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1109",
+   "span_id": "c000000000000455",
+   "trace_id": "t000006c",
+   "duration": 600,
+   "event_time_ms": 1614823568400,
+   "available_time_ms": 1614823569000
   },
   {
-   "timestamp": 1614823529980,
-   "cmdb_id": "Tomcat03",
-   "parent_id": "1112",
+   "timestamp": 1614823569500,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000457",
    "span_id": "1112",
    "trace_id": "t000006f",
-   "duration": 20,
-   "event_time_ms": 1614823529980,
-   "available_time_ms": 1614823530000
+   "duration": 100,
+   "event_time_ms": 1614823569500,
+   "available_time_ms": 1614823569600
   },
   {
-   "timestamp": 1614823589980,
+   "timestamp": 1614823569000,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1113",
-   "span_id": "1113",
-   "trace_id": "t0000070",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
+   "parent_id": "1111",
+   "span_id": "c000000000000457",
+   "trace_id": "t000006e",
+   "duration": 600,
+   "event_time_ms": 1614823569000,
+   "available_time_ms": 1614823569600
   },
   {
-   "timestamp": 1614823589980,
-   "cmdb_id": "Tomcat01",
-   "parent_id": "1114",
+   "timestamp": 1614823570100,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000459",
    "span_id": "1114",
    "trace_id": "t0000071",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
+   "duration": 100,
+   "event_time_ms": 1614823570100,
+   "available_time_ms": 1614823570200
   },
   {
-   "timestamp": 1614823589980,
+   "timestamp": 1614823569600,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1115",
-   "span_id": "1115",
-   "trace_id": "t0000072",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
+   "parent_id": "1113",
+   "span_id": "c000000000000459",
+   "trace_id": "t0000070",
+   "duration": 600,
+   "event_time_ms": 1614823569600,
+   "available_time_ms": 1614823570200
   },
   {
-   "timestamp": 1614823589980,
-   "cmdb_id": "Tomcat01",
-   "parent_id": "1116",
+   "timestamp": 1614823570700,
+   "cmdb_id": "MG01",
+   "parent_id": "c00000000000045b",
    "span_id": "1116",
    "trace_id": "t0000073",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
+   "duration": 100,
+   "event_time_ms": 1614823570700,
+   "available_time_ms": 1614823570800
   },
   {
-   "timestamp": 1614823589980,
+   "timestamp": 1614823570200,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1117",
-   "span_id": "1117",
-   "trace_id": "t0000074",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
+   "parent_id": "1115",
+   "span_id": "c00000000000045b",
+   "trace_id": "t0000072",
+   "duration": 600,
+   "event_time_ms": 1614823570200,
+   "available_time_ms": 1614823570800
   },
   {
-   "timestamp": 1614823589980,
-   "cmdb_id": "Tomcat01",
-   "parent_id": "1118",
+   "timestamp": 1614823571300,
+   "cmdb_id": "MG01",
+   "parent_id": "c00000000000045d",
    "span_id": "1118",
    "trace_id": "t0000075",
+   "duration": 100,
+   "event_time_ms": 1614823571300,
+   "available_time_ms": 1614823571400
+  },
+  {
+   "timestamp": 1614823570800,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1117",
+   "span_id": "c00000000000045d",
+   "trace_id": "t0000074",
+   "duration": 600,
+   "event_time_ms": 1614823570800,
+   "available_time_ms": 1614823571400
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1193",
+   "span_id": "1193",
+   "trace_id": "t00000c0",
    "duration": 20,
    "event_time_ms": 1614823589980,
    "available_time_ms": 1614823590000
@@ -1772,9 +2361,9 @@
   {
    "timestamp": 1614823589980,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1119",
-   "span_id": "1119",
-   "trace_id": "t0000076",
+   "parent_id": "1194",
+   "span_id": "1194",
+   "trace_id": "t00000c1",
    "duration": 20,
    "event_time_ms": 1614823589980,
    "available_time_ms": 1614823590000
@@ -1782,189 +2371,379 @@
   {
    "timestamp": 1614823589980,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1120",
+   "parent_id": "1195",
+   "span_id": "1195",
+   "trace_id": "t00000c2",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1196",
+   "span_id": "1196",
+   "trace_id": "t00000c3",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1197",
+   "span_id": "1197",
+   "trace_id": "t00000c4",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1198",
+   "span_id": "1198",
+   "trace_id": "t00000c5",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1199",
+   "span_id": "1199",
+   "trace_id": "t00000c6",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1200",
+   "span_id": "1200",
+   "trace_id": "t00000c7",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1201",
+   "span_id": "1201",
+   "trace_id": "t00000c8",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1202",
+   "span_id": "1202",
+   "trace_id": "t00000c9",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1203",
+   "span_id": "1203",
+   "trace_id": "t00000ca",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1204",
+   "span_id": "1204",
+   "trace_id": "t00000cb",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1205",
+   "span_id": "1205",
+   "trace_id": "t00000cc",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1206",
+   "span_id": "1206",
+   "trace_id": "t00000cd",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat03",
+   "parent_id": "1207",
+   "span_id": "1207",
+   "trace_id": "t00000ce",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat03",
+   "parent_id": "1208",
+   "span_id": "1208",
+   "trace_id": "t00000cf",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat03",
+   "parent_id": "1209",
+   "span_id": "1209",
+   "trace_id": "t00000d0",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat03",
+   "parent_id": "1210",
+   "span_id": "1210",
+   "trace_id": "t00000d1",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823589980,
+   "cmdb_id": "Tomcat04",
+   "parent_id": "1211",
+   "span_id": "1211",
+   "trace_id": "t00000d2",
+   "duration": 20,
+   "event_time_ms": 1614823589980,
+   "available_time_ms": 1614823590000
+  },
+  {
+   "timestamp": 1614823625900,
+   "cmdb_id": "MG01",
+   "parent_id": "c00000000000045f",
    "span_id": "1120",
    "trace_id": "t0000077",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
+   "duration": 100,
+   "event_time_ms": 1614823625900,
+   "available_time_ms": 1614823626000
   },
   {
-   "timestamp": 1614823589980,
+   "timestamp": 1614823625400,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1121",
-   "span_id": "1121",
-   "trace_id": "t0000078",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
+   "parent_id": "1119",
+   "span_id": "c00000000000045f",
+   "trace_id": "t0000076",
+   "duration": 600,
+   "event_time_ms": 1614823625400,
+   "available_time_ms": 1614823626000
   },
   {
-   "timestamp": 1614823589980,
-   "cmdb_id": "Tomcat01",
-   "parent_id": "1122",
+   "timestamp": 1614823626500,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000461",
    "span_id": "1122",
    "trace_id": "t0000079",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
+   "duration": 100,
+   "event_time_ms": 1614823626500,
+   "available_time_ms": 1614823626600
   },
   {
-   "timestamp": 1614823589980,
-   "cmdb_id": "Tomcat02",
-   "parent_id": "1123",
-   "span_id": "1123",
-   "trace_id": "t000007a",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
+   "timestamp": 1614823626000,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1121",
+   "span_id": "c000000000000461",
+   "trace_id": "t0000078",
+   "duration": 600,
+   "event_time_ms": 1614823626000,
+   "available_time_ms": 1614823626600
   },
   {
-   "timestamp": 1614823589980,
-   "cmdb_id": "Tomcat02",
-   "parent_id": "1124",
+   "timestamp": 1614823627100,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000463",
    "span_id": "1124",
    "trace_id": "t000007b",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
+   "duration": 100,
+   "event_time_ms": 1614823627100,
+   "available_time_ms": 1614823627200
   },
   {
-   "timestamp": 1614823589980,
-   "cmdb_id": "Tomcat02",
-   "parent_id": "1125",
-   "span_id": "1125",
-   "trace_id": "t000007c",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
+   "timestamp": 1614823626600,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1123",
+   "span_id": "c000000000000463",
+   "trace_id": "t000007a",
+   "duration": 600,
+   "event_time_ms": 1614823626600,
+   "available_time_ms": 1614823627200
   },
   {
-   "timestamp": 1614823589980,
-   "cmdb_id": "Tomcat02",
-   "parent_id": "1126",
+   "timestamp": 1614823627700,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000465",
    "span_id": "1126",
    "trace_id": "t000007d",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
+   "duration": 100,
+   "event_time_ms": 1614823627700,
+   "available_time_ms": 1614823627800
   },
   {
-   "timestamp": 1614823589980,
-   "cmdb_id": "Tomcat03",
-   "parent_id": "1127",
-   "span_id": "1127",
-   "trace_id": "t000007e",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
+   "timestamp": 1614823627200,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1125",
+   "span_id": "c000000000000465",
+   "trace_id": "t000007c",
+   "duration": 600,
+   "event_time_ms": 1614823627200,
+   "available_time_ms": 1614823627800
   },
   {
-   "timestamp": 1614823589980,
-   "cmdb_id": "Tomcat03",
-   "parent_id": "1128",
+   "timestamp": 1614823628300,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000467",
    "span_id": "1128",
    "trace_id": "t000007f",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
+   "duration": 100,
+   "event_time_ms": 1614823628300,
+   "available_time_ms": 1614823628400
   },
   {
-   "timestamp": 1614823589980,
-   "cmdb_id": "Tomcat03",
-   "parent_id": "1129",
-   "span_id": "1129",
-   "trace_id": "t0000080",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
+   "timestamp": 1614823627800,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1127",
+   "span_id": "c000000000000467",
+   "trace_id": "t000007e",
+   "duration": 600,
+   "event_time_ms": 1614823627800,
+   "available_time_ms": 1614823628400
   },
   {
-   "timestamp": 1614823589980,
-   "cmdb_id": "Tomcat03",
-   "parent_id": "1130",
+   "timestamp": 1614823628900,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000469",
    "span_id": "1130",
    "trace_id": "t0000081",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
+   "duration": 100,
+   "event_time_ms": 1614823628900,
+   "available_time_ms": 1614823629000
   },
   {
-   "timestamp": 1614823589980,
-   "cmdb_id": "Tomcat04",
-   "parent_id": "1131",
-   "span_id": "1131",
-   "trace_id": "t0000082",
-   "duration": 20,
-   "event_time_ms": 1614823589980,
-   "available_time_ms": 1614823590000
-  },
-  {
-   "timestamp": 1614823649980,
+   "timestamp": 1614823628400,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1132",
+   "parent_id": "1129",
+   "span_id": "c000000000000469",
+   "trace_id": "t0000080",
+   "duration": 600,
+   "event_time_ms": 1614823628400,
+   "available_time_ms": 1614823629000
+  },
+  {
+   "timestamp": 1614823629500,
+   "cmdb_id": "MG01",
+   "parent_id": "c00000000000046b",
    "span_id": "1132",
    "trace_id": "t0000083",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "duration": 100,
+   "event_time_ms": 1614823629500,
+   "available_time_ms": 1614823629600
   },
   {
-   "timestamp": 1614823649980,
+   "timestamp": 1614823629000,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1133",
-   "span_id": "1133",
-   "trace_id": "t0000084",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "parent_id": "1131",
+   "span_id": "c00000000000046b",
+   "trace_id": "t0000082",
+   "duration": 600,
+   "event_time_ms": 1614823629000,
+   "available_time_ms": 1614823629600
   },
   {
-   "timestamp": 1614823649980,
-   "cmdb_id": "Tomcat01",
-   "parent_id": "1134",
+   "timestamp": 1614823630100,
+   "cmdb_id": "MG01",
+   "parent_id": "c00000000000046d",
    "span_id": "1134",
    "trace_id": "t0000085",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "duration": 100,
+   "event_time_ms": 1614823630100,
+   "available_time_ms": 1614823630200
   },
   {
-   "timestamp": 1614823649980,
+   "timestamp": 1614823629600,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1135",
-   "span_id": "1135",
-   "trace_id": "t0000086",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "parent_id": "1133",
+   "span_id": "c00000000000046d",
+   "trace_id": "t0000084",
+   "duration": 600,
+   "event_time_ms": 1614823629600,
+   "available_time_ms": 1614823630200
   },
   {
-   "timestamp": 1614823649980,
-   "cmdb_id": "Tomcat01",
-   "parent_id": "1136",
+   "timestamp": 1614823630700,
+   "cmdb_id": "MG01",
+   "parent_id": "c00000000000046f",
    "span_id": "1136",
    "trace_id": "t0000087",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "duration": 100,
+   "event_time_ms": 1614823630700,
+   "available_time_ms": 1614823630800
   },
   {
-   "timestamp": 1614823649980,
+   "timestamp": 1614823630200,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1137",
-   "span_id": "1137",
-   "trace_id": "t0000088",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "parent_id": "1135",
+   "span_id": "c00000000000046f",
+   "trace_id": "t0000086",
+   "duration": 600,
+   "event_time_ms": 1614823630200,
+   "available_time_ms": 1614823630800
   },
   {
-   "timestamp": 1614823649980,
-   "cmdb_id": "Tomcat01",
-   "parent_id": "1138",
+   "timestamp": 1614823631300,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000471",
    "span_id": "1138",
    "trace_id": "t0000089",
+   "duration": 100,
+   "event_time_ms": 1614823631300,
+   "available_time_ms": 1614823631400
+  },
+  {
+   "timestamp": 1614823630800,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1137",
+   "span_id": "c000000000000471",
+   "trace_id": "t0000088",
+   "duration": 600,
+   "event_time_ms": 1614823630800,
+   "available_time_ms": 1614823631400
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1212",
+   "span_id": "1212",
+   "trace_id": "t00000d3",
    "duration": 20,
    "event_time_ms": 1614823649980,
    "available_time_ms": 1614823650000
@@ -1972,9 +2751,9 @@
   {
    "timestamp": 1614823649980,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1139",
-   "span_id": "1139",
-   "trace_id": "t000008a",
+   "parent_id": "1213",
+   "span_id": "1213",
+   "trace_id": "t00000d4",
    "duration": 20,
    "event_time_ms": 1614823649980,
    "available_time_ms": 1614823650000
@@ -1982,189 +2761,389 @@
   {
    "timestamp": 1614823649980,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1140",
+   "parent_id": "1214",
+   "span_id": "1214",
+   "trace_id": "t00000d5",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1215",
+   "span_id": "1215",
+   "trace_id": "t00000d6",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1216",
+   "span_id": "1216",
+   "trace_id": "t00000d7",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1217",
+   "span_id": "1217",
+   "trace_id": "t00000d8",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1218",
+   "span_id": "1218",
+   "trace_id": "t00000d9",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1219",
+   "span_id": "1219",
+   "trace_id": "t00000da",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1220",
+   "span_id": "1220",
+   "trace_id": "t00000db",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1221",
+   "span_id": "1221",
+   "trace_id": "t00000dc",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1222",
+   "span_id": "1222",
+   "trace_id": "t00000dd",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1223",
+   "span_id": "1223",
+   "trace_id": "t00000de",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1224",
+   "span_id": "1224",
+   "trace_id": "t00000df",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1225",
+   "span_id": "1225",
+   "trace_id": "t00000e0",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1226",
+   "span_id": "1226",
+   "trace_id": "t00000e1",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1227",
+   "span_id": "1227",
+   "trace_id": "t00000e2",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat03",
+   "parent_id": "1228",
+   "span_id": "1228",
+   "trace_id": "t00000e3",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat03",
+   "parent_id": "1229",
+   "span_id": "1229",
+   "trace_id": "t00000e4",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat04",
+   "parent_id": "1230",
+   "span_id": "1230",
+   "trace_id": "t00000e5",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823649980,
+   "cmdb_id": "Tomcat04",
+   "parent_id": "1231",
+   "span_id": "1231",
+   "trace_id": "t00000e6",
+   "duration": 20,
+   "event_time_ms": 1614823649980,
+   "available_time_ms": 1614823650000
+  },
+  {
+   "timestamp": 1614823685900,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000473",
    "span_id": "1140",
    "trace_id": "t000008b",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "duration": 100,
+   "event_time_ms": 1614823685900,
+   "available_time_ms": 1614823686000
   },
   {
-   "timestamp": 1614823649980,
+   "timestamp": 1614823685400,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1141",
-   "span_id": "1141",
-   "trace_id": "t000008c",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "parent_id": "1139",
+   "span_id": "c000000000000473",
+   "trace_id": "t000008a",
+   "duration": 600,
+   "event_time_ms": 1614823685400,
+   "available_time_ms": 1614823686000
   },
   {
-   "timestamp": 1614823649980,
-   "cmdb_id": "Tomcat01",
-   "parent_id": "1142",
+   "timestamp": 1614823686500,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000475",
    "span_id": "1142",
    "trace_id": "t000008d",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "duration": 100,
+   "event_time_ms": 1614823686500,
+   "available_time_ms": 1614823686600
   },
   {
-   "timestamp": 1614823649980,
+   "timestamp": 1614823686000,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1143",
-   "span_id": "1143",
-   "trace_id": "t000008e",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "parent_id": "1141",
+   "span_id": "c000000000000475",
+   "trace_id": "t000008c",
+   "duration": 600,
+   "event_time_ms": 1614823686000,
+   "available_time_ms": 1614823686600
   },
   {
-   "timestamp": 1614823649980,
-   "cmdb_id": "Tomcat02",
-   "parent_id": "1144",
+   "timestamp": 1614823687100,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000477",
    "span_id": "1144",
    "trace_id": "t000008f",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "duration": 100,
+   "event_time_ms": 1614823687100,
+   "available_time_ms": 1614823687200
   },
   {
-   "timestamp": 1614823649980,
-   "cmdb_id": "Tomcat02",
-   "parent_id": "1145",
-   "span_id": "1145",
-   "trace_id": "t0000090",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "timestamp": 1614823686600,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1143",
+   "span_id": "c000000000000477",
+   "trace_id": "t000008e",
+   "duration": 600,
+   "event_time_ms": 1614823686600,
+   "available_time_ms": 1614823687200
   },
   {
-   "timestamp": 1614823649980,
-   "cmdb_id": "Tomcat02",
-   "parent_id": "1146",
+   "timestamp": 1614823687700,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000479",
    "span_id": "1146",
    "trace_id": "t0000091",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "duration": 100,
+   "event_time_ms": 1614823687700,
+   "available_time_ms": 1614823687800
   },
   {
-   "timestamp": 1614823649980,
-   "cmdb_id": "Tomcat02",
-   "parent_id": "1147",
-   "span_id": "1147",
-   "trace_id": "t0000092",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "timestamp": 1614823687200,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1145",
+   "span_id": "c000000000000479",
+   "trace_id": "t0000090",
+   "duration": 600,
+   "event_time_ms": 1614823687200,
+   "available_time_ms": 1614823687800
   },
   {
-   "timestamp": 1614823649980,
-   "cmdb_id": "Tomcat03",
-   "parent_id": "1148",
+   "timestamp": 1614823688300,
+   "cmdb_id": "MG01",
+   "parent_id": "c00000000000047b",
    "span_id": "1148",
    "trace_id": "t0000093",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "duration": 100,
+   "event_time_ms": 1614823688300,
+   "available_time_ms": 1614823688400
   },
   {
-   "timestamp": 1614823649980,
-   "cmdb_id": "Tomcat03",
-   "parent_id": "1149",
-   "span_id": "1149",
-   "trace_id": "t0000094",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "timestamp": 1614823687800,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1147",
+   "span_id": "c00000000000047b",
+   "trace_id": "t0000092",
+   "duration": 600,
+   "event_time_ms": 1614823687800,
+   "available_time_ms": 1614823688400
   },
   {
-   "timestamp": 1614823649980,
-   "cmdb_id": "Tomcat04",
-   "parent_id": "1150",
+   "timestamp": 1614823688900,
+   "cmdb_id": "MG01",
+   "parent_id": "c00000000000047d",
    "span_id": "1150",
    "trace_id": "t0000095",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
+   "duration": 100,
+   "event_time_ms": 1614823688900,
+   "available_time_ms": 1614823689000
   },
   {
-   "timestamp": 1614823649980,
-   "cmdb_id": "Tomcat04",
-   "parent_id": "1151",
-   "span_id": "1151",
-   "trace_id": "t0000096",
-   "duration": 20,
-   "event_time_ms": 1614823649980,
-   "available_time_ms": 1614823650000
-  },
-  {
-   "timestamp": 1614823709980,
+   "timestamp": 1614823688400,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1152",
+   "parent_id": "1149",
+   "span_id": "c00000000000047d",
+   "trace_id": "t0000094",
+   "duration": 600,
+   "event_time_ms": 1614823688400,
+   "available_time_ms": 1614823689000
+  },
+  {
+   "timestamp": 1614823689500,
+   "cmdb_id": "MG01",
+   "parent_id": "c00000000000047f",
    "span_id": "1152",
    "trace_id": "t0000097",
-   "duration": 20,
-   "event_time_ms": 1614823709980,
-   "available_time_ms": 1614823710000
+   "duration": 100,
+   "event_time_ms": 1614823689500,
+   "available_time_ms": 1614823689600
   },
   {
-   "timestamp": 1614823709980,
+   "timestamp": 1614823689000,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1153",
-   "span_id": "1153",
-   "trace_id": "t0000098",
-   "duration": 20,
-   "event_time_ms": 1614823709980,
-   "available_time_ms": 1614823710000
+   "parent_id": "1151",
+   "span_id": "c00000000000047f",
+   "trace_id": "t0000096",
+   "duration": 600,
+   "event_time_ms": 1614823689000,
+   "available_time_ms": 1614823689600
   },
   {
-   "timestamp": 1614823709980,
-   "cmdb_id": "Tomcat01",
-   "parent_id": "1154",
+   "timestamp": 1614823690100,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000481",
    "span_id": "1154",
    "trace_id": "t0000099",
-   "duration": 20,
-   "event_time_ms": 1614823709980,
-   "available_time_ms": 1614823710000
+   "duration": 100,
+   "event_time_ms": 1614823690100,
+   "available_time_ms": 1614823690200
   },
   {
-   "timestamp": 1614823709980,
+   "timestamp": 1614823689600,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1155",
-   "span_id": "1155",
-   "trace_id": "t000009a",
-   "duration": 20,
-   "event_time_ms": 1614823709980,
-   "available_time_ms": 1614823710000
+   "parent_id": "1153",
+   "span_id": "c000000000000481",
+   "trace_id": "t0000098",
+   "duration": 600,
+   "event_time_ms": 1614823689600,
+   "available_time_ms": 1614823690200
   },
   {
-   "timestamp": 1614823709980,
-   "cmdb_id": "Tomcat01",
-   "parent_id": "1156",
+   "timestamp": 1614823690700,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000483",
    "span_id": "1156",
    "trace_id": "t000009b",
-   "duration": 20,
-   "event_time_ms": 1614823709980,
-   "available_time_ms": 1614823710000
+   "duration": 100,
+   "event_time_ms": 1614823690700,
+   "available_time_ms": 1614823690800
   },
   {
-   "timestamp": 1614823709980,
+   "timestamp": 1614823690200,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1157",
-   "span_id": "1157",
-   "trace_id": "t000009c",
-   "duration": 20,
-   "event_time_ms": 1614823709980,
-   "available_time_ms": 1614823710000
+   "parent_id": "1155",
+   "span_id": "c000000000000483",
+   "trace_id": "t000009a",
+   "duration": 600,
+   "event_time_ms": 1614823690200,
+   "available_time_ms": 1614823690800
   },
   {
-   "timestamp": 1614823709980,
-   "cmdb_id": "Tomcat01",
-   "parent_id": "1158",
+   "timestamp": 1614823691300,
+   "cmdb_id": "MG01",
+   "parent_id": "c000000000000485",
    "span_id": "1158",
    "trace_id": "t000009d",
+   "duration": 100,
+   "event_time_ms": 1614823691300,
+   "available_time_ms": 1614823691400
+  },
+  {
+   "timestamp": 1614823690800,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1157",
+   "span_id": "c000000000000485",
+   "trace_id": "t000009c",
+   "duration": 600,
+   "event_time_ms": 1614823690800,
+   "available_time_ms": 1614823691400
+  },
+  {
+   "timestamp": 1614823709980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1232",
+   "span_id": "1232",
+   "trace_id": "t00000e7",
    "duration": 20,
    "event_time_ms": 1614823709980,
    "available_time_ms": 1614823710000
@@ -2172,9 +3151,9 @@
   {
    "timestamp": 1614823709980,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1159",
-   "span_id": "1159",
-   "trace_id": "t000009e",
+   "parent_id": "1233",
+   "span_id": "1233",
+   "trace_id": "t00000e8",
    "duration": 20,
    "event_time_ms": 1614823709980,
    "available_time_ms": 1614823710000
@@ -2182,9 +3161,9 @@
   {
    "timestamp": 1614823709980,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1160",
-   "span_id": "1160",
-   "trace_id": "t000009f",
+   "parent_id": "1234",
+   "span_id": "1234",
+   "trace_id": "t00000e9",
    "duration": 20,
    "event_time_ms": 1614823709980,
    "available_time_ms": 1614823710000
@@ -2192,9 +3171,69 @@
   {
    "timestamp": 1614823709980,
    "cmdb_id": "Tomcat01",
-   "parent_id": "1161",
-   "span_id": "1161",
-   "trace_id": "t00000a0",
+   "parent_id": "1235",
+   "span_id": "1235",
+   "trace_id": "t00000ea",
+   "duration": 20,
+   "event_time_ms": 1614823709980,
+   "available_time_ms": 1614823710000
+  },
+  {
+   "timestamp": 1614823709980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1236",
+   "span_id": "1236",
+   "trace_id": "t00000eb",
+   "duration": 20,
+   "event_time_ms": 1614823709980,
+   "available_time_ms": 1614823710000
+  },
+  {
+   "timestamp": 1614823709980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1237",
+   "span_id": "1237",
+   "trace_id": "t00000ec",
+   "duration": 20,
+   "event_time_ms": 1614823709980,
+   "available_time_ms": 1614823710000
+  },
+  {
+   "timestamp": 1614823709980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1238",
+   "span_id": "1238",
+   "trace_id": "t00000ed",
+   "duration": 20,
+   "event_time_ms": 1614823709980,
+   "available_time_ms": 1614823710000
+  },
+  {
+   "timestamp": 1614823709980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1239",
+   "span_id": "1239",
+   "trace_id": "t00000ee",
+   "duration": 20,
+   "event_time_ms": 1614823709980,
+   "available_time_ms": 1614823710000
+  },
+  {
+   "timestamp": 1614823709980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1240",
+   "span_id": "1240",
+   "trace_id": "t00000ef",
+   "duration": 20,
+   "event_time_ms": 1614823709980,
+   "available_time_ms": 1614823710000
+  },
+  {
+   "timestamp": 1614823709980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1241",
+   "span_id": "1241",
+   "trace_id": "t00000f0",
    "duration": 20,
    "event_time_ms": 1614823709980,
    "available_time_ms": 1614823710000
@@ -2202,9 +3241,9 @@
   {
    "timestamp": 1614823709980,
    "cmdb_id": "Tomcat02",
-   "parent_id": "1162",
-   "span_id": "1162",
-   "trace_id": "t00000a1",
+   "parent_id": "1242",
+   "span_id": "1242",
+   "trace_id": "t00000f1",
    "duration": 20,
    "event_time_ms": 1614823709980,
    "available_time_ms": 1614823710000
@@ -2212,9 +3251,9 @@
   {
    "timestamp": 1614823709980,
    "cmdb_id": "Tomcat02",
-   "parent_id": "1163",
-   "span_id": "1163",
-   "trace_id": "t00000a2",
+   "parent_id": "1243",
+   "span_id": "1243",
+   "trace_id": "t00000f2",
    "duration": 20,
    "event_time_ms": 1614823709980,
    "available_time_ms": 1614823710000
@@ -2222,9 +3261,9 @@
   {
    "timestamp": 1614823709980,
    "cmdb_id": "Tomcat02",
-   "parent_id": "1164",
-   "span_id": "1164",
-   "trace_id": "t00000a3",
+   "parent_id": "1244",
+   "span_id": "1244",
+   "trace_id": "t00000f3",
    "duration": 20,
    "event_time_ms": 1614823709980,
    "available_time_ms": 1614823710000
@@ -2232,9 +3271,9 @@
   {
    "timestamp": 1614823709980,
    "cmdb_id": "Tomcat02",
-   "parent_id": "1165",
-   "span_id": "1165",
-   "trace_id": "t00000a4",
+   "parent_id": "1245",
+   "span_id": "1245",
+   "trace_id": "t00000f4",
    "duration": 20,
    "event_time_ms": 1614823709980,
    "available_time_ms": 1614823710000
@@ -2242,9 +3281,9 @@
   {
    "timestamp": 1614823709980,
    "cmdb_id": "Tomcat02",
-   "parent_id": "1166",
-   "span_id": "1166",
-   "trace_id": "t00000a5",
+   "parent_id": "1246",
+   "span_id": "1246",
+   "trace_id": "t00000f5",
    "duration": 20,
    "event_time_ms": 1614823709980,
    "available_time_ms": 1614823710000
@@ -2252,9 +3291,9 @@
   {
    "timestamp": 1614823709980,
    "cmdb_id": "Tomcat03",
-   "parent_id": "1167",
-   "span_id": "1167",
-   "trace_id": "t00000a6",
+   "parent_id": "1247",
+   "span_id": "1247",
+   "trace_id": "t00000f6",
    "duration": 20,
    "event_time_ms": 1614823709980,
    "available_time_ms": 1614823710000
@@ -2262,9 +3301,9 @@
   {
    "timestamp": 1614823709980,
    "cmdb_id": "Tomcat03",
-   "parent_id": "1168",
-   "span_id": "1168",
-   "trace_id": "t00000a7",
+   "parent_id": "1248",
+   "span_id": "1248",
+   "trace_id": "t00000f7",
    "duration": 20,
    "event_time_ms": 1614823709980,
    "available_time_ms": 1614823710000
@@ -2272,9 +3311,9 @@
   {
    "timestamp": 1614823709980,
    "cmdb_id": "Tomcat03",
-   "parent_id": "1169",
-   "span_id": "1169",
-   "trace_id": "t00000a8",
+   "parent_id": "1249",
+   "span_id": "1249",
+   "trace_id": "t00000f8",
    "duration": 20,
    "event_time_ms": 1614823709980,
    "available_time_ms": 1614823710000
@@ -2282,9 +3321,9 @@
   {
    "timestamp": 1614823709980,
    "cmdb_id": "Tomcat04",
-   "parent_id": "1170",
-   "span_id": "1170",
-   "trace_id": "t00000a9",
+   "parent_id": "1250",
+   "span_id": "1250",
+   "trace_id": "t00000f9",
    "duration": 20,
    "event_time_ms": 1614823709980,
    "available_time_ms": 1614823710000
@@ -2292,19 +3331,809 @@
   {
    "timestamp": 1614823709980,
    "cmdb_id": "Tomcat04",
-   "parent_id": "1171",
-   "span_id": "1171",
-   "trace_id": "t00000aa",
+   "parent_id": "1251",
+   "span_id": "1251",
+   "trace_id": "t00000fa",
    "duration": 20,
    "event_time_ms": 1614823709980,
    "available_time_ms": 1614823710000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1252",
+   "span_id": "1252",
+   "trace_id": "t00000fb",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1253",
+   "span_id": "1253",
+   "trace_id": "t00000fc",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1254",
+   "span_id": "1254",
+   "trace_id": "t00000fd",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1255",
+   "span_id": "1255",
+   "trace_id": "t00000fe",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1256",
+   "span_id": "1256",
+   "trace_id": "t00000ff",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1257",
+   "span_id": "1257",
+   "trace_id": "t0000100",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1258",
+   "span_id": "1258",
+   "trace_id": "t0000101",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1259",
+   "span_id": "1259",
+   "trace_id": "t0000102",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1260",
+   "span_id": "1260",
+   "trace_id": "t0000103",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1261",
+   "span_id": "1261",
+   "trace_id": "t0000104",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1262",
+   "span_id": "1262",
+   "trace_id": "t0000105",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1263",
+   "span_id": "1263",
+   "trace_id": "t0000106",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1264",
+   "span_id": "1264",
+   "trace_id": "t0000107",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1265",
+   "span_id": "1265",
+   "trace_id": "t0000108",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1266",
+   "span_id": "1266",
+   "trace_id": "t0000109",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1267",
+   "span_id": "1267",
+   "trace_id": "t000010a",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1268",
+   "span_id": "1268",
+   "trace_id": "t000010b",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1269",
+   "span_id": "1269",
+   "trace_id": "t000010c",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat03",
+   "parent_id": "1270",
+   "span_id": "1270",
+   "trace_id": "t000010d",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823829980,
+   "cmdb_id": "Tomcat04",
+   "parent_id": "1271",
+   "span_id": "1271",
+   "trace_id": "t000010e",
+   "duration": 20,
+   "event_time_ms": 1614823829980,
+   "available_time_ms": 1614823830000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1272",
+   "span_id": "1272",
+   "trace_id": "t000010f",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1273",
+   "span_id": "1273",
+   "trace_id": "t0000110",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1274",
+   "span_id": "1274",
+   "trace_id": "t0000111",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1275",
+   "span_id": "1275",
+   "trace_id": "t0000112",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1276",
+   "span_id": "1276",
+   "trace_id": "t0000113",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1277",
+   "span_id": "1277",
+   "trace_id": "t0000114",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1278",
+   "span_id": "1278",
+   "trace_id": "t0000115",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1279",
+   "span_id": "1279",
+   "trace_id": "t0000116",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1280",
+   "span_id": "1280",
+   "trace_id": "t0000117",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1281",
+   "span_id": "1281",
+   "trace_id": "t0000118",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1282",
+   "span_id": "1282",
+   "trace_id": "t0000119",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1283",
+   "span_id": "1283",
+   "trace_id": "t000011a",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1284",
+   "span_id": "1284",
+   "trace_id": "t000011b",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1285",
+   "span_id": "1285",
+   "trace_id": "t000011c",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1286",
+   "span_id": "1286",
+   "trace_id": "t000011d",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1287",
+   "span_id": "1287",
+   "trace_id": "t000011e",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1288",
+   "span_id": "1288",
+   "trace_id": "t000011f",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1289",
+   "span_id": "1289",
+   "trace_id": "t0000120",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1290",
+   "span_id": "1290",
+   "trace_id": "t0000121",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1291",
+   "span_id": "1291",
+   "trace_id": "t0000122",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1292",
+   "span_id": "1292",
+   "trace_id": "t0000123",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1293",
+   "span_id": "1293",
+   "trace_id": "t0000124",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1294",
+   "span_id": "1294",
+   "trace_id": "t0000125",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1295",
+   "span_id": "1295",
+   "trace_id": "t0000126",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1296",
+   "span_id": "1296",
+   "trace_id": "t0000127",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1297",
+   "span_id": "1297",
+   "trace_id": "t0000128",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1298",
+   "span_id": "1298",
+   "trace_id": "t0000129",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1299",
+   "span_id": "1299",
+   "trace_id": "t000012a",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1300",
+   "span_id": "1300",
+   "trace_id": "t000012b",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1301",
+   "span_id": "1301",
+   "trace_id": "t000012c",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1302",
+   "span_id": "1302",
+   "trace_id": "t000012d",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1303",
+   "span_id": "1303",
+   "trace_id": "t000012e",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1304",
+   "span_id": "1304",
+   "trace_id": "t000012f",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1305",
+   "span_id": "1305",
+   "trace_id": "t0000130",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1306",
+   "span_id": "1306",
+   "trace_id": "t0000131",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1307",
+   "span_id": "1307",
+   "trace_id": "t0000132",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat03",
+   "parent_id": "1308",
+   "span_id": "1308",
+   "trace_id": "t0000133",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat03",
+   "parent_id": "1309",
+   "span_id": "1309",
+   "trace_id": "t0000134",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823889980,
+   "cmdb_id": "Tomcat04",
+   "parent_id": "1310",
+   "span_id": "1310",
+   "trace_id": "t0000135",
+   "duration": 20,
+   "event_time_ms": 1614823889980,
+   "available_time_ms": 1614823890000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1311",
+   "span_id": "1311",
+   "trace_id": "t0000136",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1312",
+   "span_id": "1312",
+   "trace_id": "t0000137",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1313",
+   "span_id": "1313",
+   "trace_id": "t0000138",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1314",
+   "span_id": "1314",
+   "trace_id": "t0000139",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1315",
+   "span_id": "1315",
+   "trace_id": "t000013a",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1316",
+   "span_id": "1316",
+   "trace_id": "t000013b",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1317",
+   "span_id": "1317",
+   "trace_id": "t000013c",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1318",
+   "span_id": "1318",
+   "trace_id": "t000013d",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat01",
+   "parent_id": "1319",
+   "span_id": "1319",
+   "trace_id": "t000013e",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1320",
+   "span_id": "1320",
+   "trace_id": "t000013f",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1321",
+   "span_id": "1321",
+   "trace_id": "t0000140",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1322",
+   "span_id": "1322",
+   "trace_id": "t0000141",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1323",
+   "span_id": "1323",
+   "trace_id": "t0000142",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1324",
+   "span_id": "1324",
+   "trace_id": "t0000143",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1325",
+   "span_id": "1325",
+   "trace_id": "t0000144",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1326",
+   "span_id": "1326",
+   "trace_id": "t0000145",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1327",
+   "span_id": "1327",
+   "trace_id": "t0000146",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat02",
+   "parent_id": "1328",
+   "span_id": "1328",
+   "trace_id": "t0000147",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat03",
+   "parent_id": "1329",
+   "span_id": "1329",
+   "trace_id": "t0000148",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
+  },
+  {
+   "timestamp": 1614823949980,
+   "cmdb_id": "Tomcat04",
+   "parent_id": "1330",
+   "span_id": "1330",
+   "trace_id": "t0000149",
+   "duration": 20,
+   "event_time_ms": 1614823949980,
+   "available_time_ms": 1614823950000
   },
   {
    "timestamp": 1614824099850,
    "cmdb_id": "Tomcat02",
-   "parent_id": "1079",
-   "span_id": "c000000000000437",
-   "trace_id": "t000004e",
+   "parent_id": "1159",
+   "span_id": "c000000000000487",
+   "trace_id": "t000009e",
    "duration": 150,
    "event_time_ms": 1614824099850,
    "available_time_ms": 1614824100000
@@ -2312,12 +4141,1013 @@
   {
    "timestamp": 1614824099851,
    "cmdb_id": "Tomcat02",
-   "parent_id": "1081",
-   "span_id": "c000000000000439",
-   "trace_id": "t0000050",
+   "parent_id": "1161",
+   "span_id": "c000000000000489",
+   "trace_id": "t00000a0",
    "duration": 150,
    "event_time_ms": 1614824099851,
    "available_time_ms": 1614824100001
+  }
+ ],
+ "logs": [
+  {
+   "log_id": "log00000",
+   "timestamp": 1614823199,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823199900,
+   "available_time_ms": 1614823200100
+  },
+  {
+   "log_id": "log00003",
+   "timestamp": 1614823199,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823199900,
+   "available_time_ms": 1614823200100
+  },
+  {
+   "log_id": "log00001",
+   "timestamp": 1614823209,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823209900,
+   "available_time_ms": 1614823210100
+  },
+  {
+   "log_id": "log00004",
+   "timestamp": 1614823209,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823209900,
+   "available_time_ms": 1614823210100
+  },
+  {
+   "log_id": "log00002",
+   "timestamp": 1614823219,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823219900,
+   "available_time_ms": 1614823220100
+  },
+  {
+   "log_id": "log00005",
+   "timestamp": 1614823259,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823259900,
+   "available_time_ms": 1614823260100
+  },
+  {
+   "log_id": "log00008",
+   "timestamp": 1614823259,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823259900,
+   "available_time_ms": 1614823260100
+  },
+  {
+   "log_id": "log00006",
+   "timestamp": 1614823269,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823269900,
+   "available_time_ms": 1614823270100
+  },
+  {
+   "log_id": "log00009",
+   "timestamp": 1614823269,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823269900,
+   "available_time_ms": 1614823270100
+  },
+  {
+   "log_id": "log00007",
+   "timestamp": 1614823279,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823279900,
+   "available_time_ms": 1614823280100
+  },
+  {
+   "log_id": "log00010",
+   "timestamp": 1614823319,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823319900,
+   "available_time_ms": 1614823320100
+  },
+  {
+   "log_id": "log00013",
+   "timestamp": 1614823319,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823319900,
+   "available_time_ms": 1614823320100
+  },
+  {
+   "log_id": "log00011",
+   "timestamp": 1614823329,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823329900,
+   "available_time_ms": 1614823330100
+  },
+  {
+   "log_id": "log00014",
+   "timestamp": 1614823329,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823329900,
+   "available_time_ms": 1614823330100
+  },
+  {
+   "log_id": "log00012",
+   "timestamp": 1614823339,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823339900,
+   "available_time_ms": 1614823340100
+  },
+  {
+   "log_id": "log00015",
+   "timestamp": 1614823379,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823379900,
+   "available_time_ms": 1614823380100
+  },
+  {
+   "log_id": "log00018",
+   "timestamp": 1614823379,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823379900,
+   "available_time_ms": 1614823380100
+  },
+  {
+   "log_id": "log00016",
+   "timestamp": 1614823389,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823389900,
+   "available_time_ms": 1614823390100
+  },
+  {
+   "log_id": "log00019",
+   "timestamp": 1614823389,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823389900,
+   "available_time_ms": 1614823390100
+  },
+  {
+   "log_id": "log00017",
+   "timestamp": 1614823399,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823399900,
+   "available_time_ms": 1614823400100
+  },
+  {
+   "log_id": "log00020",
+   "timestamp": 1614823439,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823439900,
+   "available_time_ms": 1614823440100
+  },
+  {
+   "log_id": "log00023",
+   "timestamp": 1614823439,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823439900,
+   "available_time_ms": 1614823440100
+  },
+  {
+   "log_id": "log00021",
+   "timestamp": 1614823449,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823449900,
+   "available_time_ms": 1614823450100
+  },
+  {
+   "log_id": "log00024",
+   "timestamp": 1614823449,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823449900,
+   "available_time_ms": 1614823450100
+  },
+  {
+   "log_id": "log00022",
+   "timestamp": 1614823459,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823459900,
+   "available_time_ms": 1614823460100
+  },
+  {
+   "log_id": "log00025",
+   "timestamp": 1614823499,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823499900,
+   "available_time_ms": 1614823500100
+  },
+  {
+   "log_id": "log00028",
+   "timestamp": 1614823499,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823499900,
+   "available_time_ms": 1614823500100
+  },
+  {
+   "log_id": "log00026",
+   "timestamp": 1614823509,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823509900,
+   "available_time_ms": 1614823510100
+  },
+  {
+   "log_id": "log00029",
+   "timestamp": 1614823509,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823509900,
+   "available_time_ms": 1614823510100
+  },
+  {
+   "log_id": "log00027",
+   "timestamp": 1614823519,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823519900,
+   "available_time_ms": 1614823520100
+  },
+  {
+   "log_id": "log00030",
+   "timestamp": 1614823559,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823559900,
+   "available_time_ms": 1614823560100
+  },
+  {
+   "log_id": "log00034",
+   "timestamp": 1614823559,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823559900,
+   "available_time_ms": 1614823560100
+  },
+  {
+   "log_id": "log00031",
+   "timestamp": 1614823569,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823569900,
+   "available_time_ms": 1614823570100
+  },
+  {
+   "log_id": "log00032",
+   "timestamp": 1614823579,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823579900,
+   "available_time_ms": 1614823580100
+  },
+  {
+   "log_id": "log00033",
+   "timestamp": 1614823589,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823589900,
+   "available_time_ms": 1614823590100
+  },
+  {
+   "log_id": "log00035",
+   "timestamp": 1614823619,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823619900,
+   "available_time_ms": 1614823620100
+  },
+  {
+   "log_id": "log00039",
+   "timestamp": 1614823619,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823619900,
+   "available_time_ms": 1614823620100
+  },
+  {
+   "log_id": "log00036",
+   "timestamp": 1614823629,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823629900,
+   "available_time_ms": 1614823630100
+  },
+  {
+   "log_id": "log00037",
+   "timestamp": 1614823639,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823639900,
+   "available_time_ms": 1614823640100
+  },
+  {
+   "log_id": "log00038",
+   "timestamp": 1614823649,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823649900,
+   "available_time_ms": 1614823650100
+  },
+  {
+   "log_id": "log00040",
+   "timestamp": 1614823679,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823679900,
+   "available_time_ms": 1614823680100
+  },
+  {
+   "log_id": "log00043",
+   "timestamp": 1614823679,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823679900,
+   "available_time_ms": 1614823680100
+  },
+  {
+   "log_id": "log00041",
+   "timestamp": 1614823689,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823689900,
+   "available_time_ms": 1614823690100
+  },
+  {
+   "log_id": "log00042",
+   "timestamp": 1614823699,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823699900,
+   "available_time_ms": 1614823700100
+  },
+  {
+   "log_id": "log00044",
+   "timestamp": 1614823739,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823739900,
+   "available_time_ms": 1614823740100
+  },
+  {
+   "log_id": "log00045",
+   "timestamp": 1614823749,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823749900,
+   "available_time_ms": 1614823750100
+  },
+  {
+   "log_id": "log00046",
+   "timestamp": 1614823759,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823759900,
+   "available_time_ms": 1614823760100
+  },
+  {
+   "log_id": "log00109",
+   "timestamp": 1614823769,
+   "cmdb_id": "apache02",
+   "log_name": "apache_error_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823769800,
+   "available_time_ms": 1614823770000
+  },
+  {
+   "log_id": "log00110",
+   "timestamp": 1614823769,
+   "cmdb_id": "Tomcat01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823769800,
+   "available_time_ms": 1614823770000
+  },
+  {
+   "log_id": "log00047",
+   "timestamp": 1614823769,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823769900,
+   "available_time_ms": 1614823770100
+  },
+  {
+   "log_id": "log00048",
+   "timestamp": 1614823779,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823779900,
+   "available_time_ms": 1614823780100
+  },
+  {
+   "log_id": "log00049",
+   "timestamp": 1614823799,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823799900,
+   "available_time_ms": 1614823800100
+  },
+  {
+   "log_id": "log00053",
+   "timestamp": 1614823799,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823799900,
+   "available_time_ms": 1614823800100
+  },
+  {
+   "log_id": "log00050",
+   "timestamp": 1614823809,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823809900,
+   "available_time_ms": 1614823810100
+  },
+  {
+   "log_id": "log00051",
+   "timestamp": 1614823819,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823819900,
+   "available_time_ms": 1614823820100
+  },
+  {
+   "log_id": "log00052",
+   "timestamp": 1614823829,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823829900,
+   "available_time_ms": 1614823830100
+  },
+  {
+   "log_id": "log00054",
+   "timestamp": 1614823859,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823859900,
+   "available_time_ms": 1614823860100
+  },
+  {
+   "log_id": "log00055",
+   "timestamp": 1614823869,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823869900,
+   "available_time_ms": 1614823870100
+  },
+  {
+   "log_id": "log00056",
+   "timestamp": 1614823879,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823879900,
+   "available_time_ms": 1614823880100
+  },
+  {
+   "log_id": "log00057",
+   "timestamp": 1614823889,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823889900,
+   "available_time_ms": 1614823890100
+  },
+  {
+   "log_id": "log00058",
+   "timestamp": 1614823899,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823899900,
+   "available_time_ms": 1614823900100
+  },
+  {
+   "log_id": "log00059",
+   "timestamp": 1614823919,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823919900,
+   "available_time_ms": 1614823920100
+  },
+  {
+   "log_id": "log00060",
+   "timestamp": 1614823929,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823929900,
+   "available_time_ms": 1614823930100
+  },
+  {
+   "log_id": "log00061",
+   "timestamp": 1614823939,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823939900,
+   "available_time_ms": 1614823940100
+  },
+  {
+   "log_id": "log00062",
+   "timestamp": 1614823949,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823949900,
+   "available_time_ms": 1614823950100
+  },
+  {
+   "log_id": "log00063",
+   "timestamp": 1614823959,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823959900,
+   "available_time_ms": 1614823960100
+  },
+  {
+   "log_id": "log00064",
+   "timestamp": 1614823979,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823979900,
+   "available_time_ms": 1614823980100
+  },
+  {
+   "log_id": "log00065",
+   "timestamp": 1614823989,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823989900,
+   "available_time_ms": 1614823990100
+  },
+  {
+   "log_id": "log00066",
+   "timestamp": 1614823999,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614823999900,
+   "available_time_ms": 1614824000100
+  },
+  {
+   "log_id": "log00067",
+   "timestamp": 1614824009,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824009900,
+   "available_time_ms": 1614824010100
+  },
+  {
+   "log_id": "log00068",
+   "timestamp": 1614824019,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824019900,
+   "available_time_ms": 1614824020100
+  },
+  {
+   "log_id": "log00069",
+   "timestamp": 1614824039,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824039900,
+   "available_time_ms": 1614824040100
+  },
+  {
+   "log_id": "log00070",
+   "timestamp": 1614824049,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824049900,
+   "available_time_ms": 1614824050100
+  },
+  {
+   "log_id": "log00071",
+   "timestamp": 1614824059,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824059900,
+   "available_time_ms": 1614824060100
+  },
+  {
+   "log_id": "log00072",
+   "timestamp": 1614824069,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824069900,
+   "available_time_ms": 1614824070100
+  },
+  {
+   "log_id": "log00073",
+   "timestamp": 1614824079,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824079900,
+   "available_time_ms": 1614824080100
+  },
+  {
+   "log_id": "log00074",
+   "timestamp": 1614824759,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824759900,
+   "available_time_ms": 1614824760100
+  },
+  {
+   "log_id": "log00077",
+   "timestamp": 1614824759,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824759900,
+   "available_time_ms": 1614824760100
+  },
+  {
+   "log_id": "log00075",
+   "timestamp": 1614824769,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824769900,
+   "available_time_ms": 1614824770100
+  },
+  {
+   "log_id": "log00078",
+   "timestamp": 1614824769,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824769900,
+   "available_time_ms": 1614824770100
+  },
+  {
+   "log_id": "log00076",
+   "timestamp": 1614824779,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824779900,
+   "available_time_ms": 1614824780100
+  },
+  {
+   "log_id": "log00079",
+   "timestamp": 1614824819,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824819900,
+   "available_time_ms": 1614824820100
+  },
+  {
+   "log_id": "log00082",
+   "timestamp": 1614824819,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824819900,
+   "available_time_ms": 1614824820100
+  },
+  {
+   "log_id": "log00080",
+   "timestamp": 1614824829,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824829900,
+   "available_time_ms": 1614824830100
+  },
+  {
+   "log_id": "log00083",
+   "timestamp": 1614824829,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824829900,
+   "available_time_ms": 1614824830100
+  },
+  {
+   "log_id": "log00081",
+   "timestamp": 1614824839,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824839900,
+   "available_time_ms": 1614824840100
+  },
+  {
+   "log_id": "log00084",
+   "timestamp": 1614824879,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824879900,
+   "available_time_ms": 1614824880100
+  },
+  {
+   "log_id": "log00087",
+   "timestamp": 1614824879,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824879900,
+   "available_time_ms": 1614824880100
+  },
+  {
+   "log_id": "log00085",
+   "timestamp": 1614824889,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824889900,
+   "available_time_ms": 1614824890100
+  },
+  {
+   "log_id": "log00088",
+   "timestamp": 1614824889,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824889900,
+   "available_time_ms": 1614824890100
+  },
+  {
+   "log_id": "log00086",
+   "timestamp": 1614824899,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824899900,
+   "available_time_ms": 1614824900100
+  },
+  {
+   "log_id": "log00089",
+   "timestamp": 1614824939,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824939900,
+   "available_time_ms": 1614824940100
+  },
+  {
+   "log_id": "log00093",
+   "timestamp": 1614824939,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824939900,
+   "available_time_ms": 1614824940100
+  },
+  {
+   "log_id": "log00090",
+   "timestamp": 1614824949,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824949900,
+   "available_time_ms": 1614824950100
+  },
+  {
+   "log_id": "log00091",
+   "timestamp": 1614824959,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824959900,
+   "available_time_ms": 1614824960100
+  },
+  {
+   "log_id": "log00092",
+   "timestamp": 1614824969,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824969900,
+   "available_time_ms": 1614824970100
+  },
+  {
+   "log_id": "log00094",
+   "timestamp": 1614824999,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824999900,
+   "available_time_ms": 1614825000100
+  },
+  {
+   "log_id": "log00098",
+   "timestamp": 1614824999,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614824999900,
+   "available_time_ms": 1614825000100
+  },
+  {
+   "log_id": "log00095",
+   "timestamp": 1614825009,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614825009900,
+   "available_time_ms": 1614825010100
+  },
+  {
+   "log_id": "log00096",
+   "timestamp": 1614825019,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614825019900,
+   "available_time_ms": 1614825020100
+  },
+  {
+   "log_id": "log00097",
+   "timestamp": 1614825029,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614825029900,
+   "available_time_ms": 1614825030100
+  },
+  {
+   "log_id": "log00099",
+   "timestamp": 1614825059,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614825059900,
+   "available_time_ms": 1614825060100
+  },
+  {
+   "log_id": "log00103",
+   "timestamp": 1614825059,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614825059900,
+   "available_time_ms": 1614825060100
+  },
+  {
+   "log_id": "log00100",
+   "timestamp": 1614825069,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614825069900,
+   "available_time_ms": 1614825070100
+  },
+  {
+   "log_id": "log00101",
+   "timestamp": 1614825079,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614825079900,
+   "available_time_ms": 1614825080100
+  },
+  {
+   "log_id": "log00102",
+   "timestamp": 1614825089,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614825089900,
+   "available_time_ms": 1614825090100
+  },
+  {
+   "log_id": "log00104",
+   "timestamp": 1614825119,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614825119900,
+   "available_time_ms": 1614825120100
+  },
+  {
+   "log_id": "log00108",
+   "timestamp": 1614825119,
+   "cmdb_id": "apache02",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614825119900,
+   "available_time_ms": 1614825120100
+  },
+  {
+   "log_id": "log00105",
+   "timestamp": 1614825129,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614825129900,
+   "available_time_ms": 1614825130100
+  },
+  {
+   "log_id": "log00106",
+   "timestamp": 1614825139,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614825139900,
+   "available_time_ms": 1614825140100
+  },
+  {
+   "log_id": "log00107",
+   "timestamp": 1614825149,
+   "cmdb_id": "apache01",
+   "log_name": "apache_access_log",
+   "value": "synthetic line",
+   "event_time_ms": 1614825149900,
+   "available_time_ms": 1614825150100
   }
  ],
  "inbound_calls": [
@@ -2344,6 +5174,30 @@
    "minute_ms": 1614823380000,
    "calls": 10,
    "gap": 700.0
+  },
+  {
+   "component": "MG01",
+   "minute_ms": 1614823500000,
+   "calls": 10,
+   "gap": 499.5
+  },
+  {
+   "component": "MG01",
+   "minute_ms": 1614823560000,
+   "calls": 10,
+   "gap": 500.0
+  },
+  {
+   "component": "MG01",
+   "minute_ms": 1614823620000,
+   "calls": 10,
+   "gap": 500.0
+  },
+  {
+   "component": "MG01",
+   "minute_ms": 1614823680000,
+   "calls": 10,
+   "gap": 500.0
   },
   {
    "component": "MG02",
@@ -2385,8 +5239,29 @@
    "tier": "MG",
    "component": "MG01",
    "minute_ms": 1614823500000,
-   "spans": 0,
-   "tier_spans": 2
+   "spans": 10,
+   "tier_spans": 12
+  },
+  {
+   "tier": "MG",
+   "component": "MG01",
+   "minute_ms": 1614823560000,
+   "spans": 10,
+   "tier_spans": 10
+  },
+  {
+   "tier": "MG",
+   "component": "MG01",
+   "minute_ms": 1614823620000,
+   "spans": 10,
+   "tier_spans": 10
+  },
+  {
+   "tier": "MG",
+   "component": "MG01",
+   "minute_ms": 1614823680000,
+   "spans": 10,
+   "tier_spans": 10
   },
   {
    "tier": "MG",
@@ -2421,7 +5296,28 @@
    "component": "MG02",
    "minute_ms": 1614823500000,
    "spans": 2,
-   "tier_spans": 2
+   "tier_spans": 12
+  },
+  {
+   "tier": "MG",
+   "component": "MG02",
+   "minute_ms": 1614823560000,
+   "spans": 0,
+   "tier_spans": 10
+  },
+  {
+   "tier": "MG",
+   "component": "MG02",
+   "minute_ms": 1614823620000,
+   "spans": 0,
+   "tier_spans": 10
+  },
+  {
+   "tier": "MG",
+   "component": "MG02",
+   "minute_ms": 1614823680000,
+   "spans": 0,
+   "tier_spans": 10
   },
   {
    "tier": "Tomcat",
@@ -2453,6 +5349,27 @@
   },
   {
    "tier": "Tomcat",
+   "component": "Tomcat01",
+   "minute_ms": 1614823800000,
+   "spans": 9,
+   "tier_spans": 20
+  },
+  {
+   "tier": "Tomcat",
+   "component": "Tomcat01",
+   "minute_ms": 1614823860000,
+   "spans": 18,
+   "tier_spans": 39
+  },
+  {
+   "tier": "Tomcat",
+   "component": "Tomcat01",
+   "minute_ms": 1614823920000,
+   "spans": 9,
+   "tier_spans": 20
+  },
+  {
+   "tier": "Tomcat",
    "component": "Tomcat02",
    "minute_ms": 1614823500000,
    "spans": 5,
@@ -2477,6 +5394,27 @@
    "component": "Tomcat02",
    "minute_ms": 1614823680000,
    "spans": 5,
+   "tier_spans": 20
+  },
+  {
+   "tier": "Tomcat",
+   "component": "Tomcat02",
+   "minute_ms": 1614823800000,
+   "spans": 9,
+   "tier_spans": 20
+  },
+  {
+   "tier": "Tomcat",
+   "component": "Tomcat02",
+   "minute_ms": 1614823860000,
+   "spans": 18,
+   "tier_spans": 39
+  },
+  {
+   "tier": "Tomcat",
+   "component": "Tomcat02",
+   "minute_ms": 1614823920000,
+   "spans": 9,
    "tier_spans": 20
   },
   {
@@ -2509,6 +5447,27 @@
   },
   {
    "tier": "Tomcat",
+   "component": "Tomcat03",
+   "minute_ms": 1614823800000,
+   "spans": 1,
+   "tier_spans": 20
+  },
+  {
+   "tier": "Tomcat",
+   "component": "Tomcat03",
+   "minute_ms": 1614823860000,
+   "spans": 2,
+   "tier_spans": 39
+  },
+  {
+   "tier": "Tomcat",
+   "component": "Tomcat03",
+   "minute_ms": 1614823920000,
+   "spans": 1,
+   "tier_spans": 20
+  },
+  {
+   "tier": "Tomcat",
    "component": "Tomcat04",
    "minute_ms": 1614823500000,
    "spans": 0,
@@ -2533,6 +5492,27 @@
    "component": "Tomcat04",
    "minute_ms": 1614823680000,
    "spans": 2,
+   "tier_spans": 20
+  },
+  {
+   "tier": "Tomcat",
+   "component": "Tomcat04",
+   "minute_ms": 1614823800000,
+   "spans": 1,
+   "tier_spans": 20
+  },
+  {
+   "tier": "Tomcat",
+   "component": "Tomcat04",
+   "minute_ms": 1614823860000,
+   "spans": 1,
+   "tier_spans": 39
+  },
+  {
+   "tier": "Tomcat",
+   "component": "Tomcat04",
+   "minute_ms": 1614823920000,
+   "spans": 1,
    "tier_spans": 20
   }
  ],
@@ -2634,6 +5614,38 @@
    "statistic": 700.0
   },
   {
+   "rule": "inbound_gap_high",
+   "component": "MG01",
+   "series": "trace:inbound_gap",
+   "at_ms": 1614823560000,
+   "value": 499.5,
+   "statistic": 499.5
+  },
+  {
+   "rule": "inbound_gap_high",
+   "component": "MG01",
+   "series": "trace:inbound_gap",
+   "at_ms": 1614823620000,
+   "value": 500.0,
+   "statistic": 500.0
+  },
+  {
+   "rule": "inbound_gap_high",
+   "component": "MG01",
+   "series": "trace:inbound_gap",
+   "at_ms": 1614823680000,
+   "value": 500.0,
+   "statistic": 500.0
+  },
+  {
+   "rule": "inbound_gap_high",
+   "component": "MG01",
+   "series": "trace:inbound_gap",
+   "at_ms": 1614823740000,
+   "value": 500.0,
+   "statistic": 500.0
+  },
+  {
    "rule": "jvm_cpu_high",
    "component": "MG01",
    "series": "JVM-Operating System_7779_JVM_JVM_CPULoad",
@@ -2664,6 +5676,110 @@
    "at_ms": 1614823380000,
    "value": 2.0,
    "statistic": 2.0
+  },
+  {
+   "rule": "jvm_cpu_high",
+   "component": "MG02",
+   "series": "JVM-Operating System_7779_JVM_JVM_CPULoad",
+   "at_ms": 1614823800000,
+   "value": 3.0,
+   "statistic": 3.0
+  },
+  {
+   "rule": "jvm_cpu_high",
+   "component": "MG02",
+   "series": "JVM-Operating System_7779_JVM_JVM_CPULoad",
+   "at_ms": 1614823860000,
+   "value": 3.0,
+   "statistic": 3.0
+  },
+  {
+   "rule": "jvm_cpu_high",
+   "component": "MG02",
+   "series": "JVM-Operating System_7779_JVM_JVM_CPULoad",
+   "at_ms": 1614823920000,
+   "value": 3.0,
+   "statistic": 3.0
+  },
+  {
+   "rule": "memory_rise",
+   "component": "MG01",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "at_ms": 1614823440000,
+   "value": 10.0,
+   "statistic": null
+  },
+  {
+   "rule": "memory_rise",
+   "component": "MG01",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "at_ms": 1614823500000,
+   "value": 13.0,
+   "statistic": 3.0
+  },
+  {
+   "rule": "memory_rise",
+   "component": "MG02",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "at_ms": 1614823200000,
+   "value": 10.0,
+   "statistic": null
+  },
+  {
+   "rule": "memory_rise",
+   "component": "MG02",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "at_ms": 1614823260000,
+   "value": 13.0,
+   "statistic": 3.0
+  },
+  {
+   "rule": "memory_rise",
+   "component": "MG02",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "at_ms": 1614823320000,
+   "value": 10.0,
+   "statistic": 0.0
+  },
+  {
+   "rule": "memory_rise",
+   "component": "MG02",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "at_ms": 1614823380000,
+   "value": 13.0,
+   "statistic": 3.0
+  },
+  {
+   "rule": "memory_rise",
+   "component": "MG02",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "at_ms": 1614825120000,
+   "value": 10.0,
+   "statistic": null
+  },
+  {
+   "rule": "memory_rise",
+   "component": "MG02",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "at_ms": 1614825180000,
+   "value": 13.0,
+   "statistic": 3.0
+  },
+  {
+   "rule": "memory_rise",
+   "component": "MG02",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "at_ms": 1614826920000,
+   "value": 10.0,
+   "statistic": null
+  },
+  {
+   "rule": "memory_rise",
+   "component": "MG02",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "at_ms": 1614826980000,
+   "value": 13.0,
+   "statistic": 3.0
   },
   {
    "rule": "memory_rise",
@@ -2774,8 +5890,32 @@
    "component": "IG01",
    "series": "JVM-Memory_7778_JVM_Memory_NoHeapMemoryUsed",
    "at_ms": 1614823320000,
-   "value": 50050000.0,
-   "statistic": 50000.0
+   "value": 51999999.0,
+   "statistic": 1999999.0
+  },
+  {
+   "rule": "nonheap_rise",
+   "component": "IG01",
+   "series": "JVM-Memory_7778_JVM_Memory_NoHeapMemoryUsed",
+   "at_ms": 1614823380000,
+   "value": 52000000.0,
+   "statistic": 2000000.0
+  },
+  {
+   "rule": "nonheap_rise",
+   "component": "MG02",
+   "series": "JVM-Memory_7779_JVM_Memory_NoHeapMemoryUsed",
+   "at_ms": 1614823320000,
+   "value": 100000000.0,
+   "statistic": null
+  },
+  {
+   "rule": "nonheap_rise",
+   "component": "MG02",
+   "series": "JVM-Memory_7779_JVM_Memory_NoHeapMemoryUsed",
+   "at_ms": 1614823380000,
+   "value": 103000000.0,
+   "statistic": 3000000.0
   },
   {
    "rule": "tier_share_low",
@@ -2819,6 +5959,30 @@
   },
   {
    "rule": "tier_share_low",
+   "component": "Tomcat01",
+   "series": "trace:tier_share",
+   "at_ms": 1614823860000,
+   "value": 0.45,
+   "statistic": 0.45
+  },
+  {
+   "rule": "tier_share_low",
+   "component": "Tomcat01",
+   "series": "trace:tier_share",
+   "at_ms": 1614823920000,
+   "value": 0.46153846153846156,
+   "statistic": 0.46153846153846156
+  },
+  {
+   "rule": "tier_share_low",
+   "component": "Tomcat01",
+   "series": "trace:tier_share",
+   "at_ms": 1614823980000,
+   "value": 0.45,
+   "statistic": 0.45
+  },
+  {
+   "rule": "tier_share_low",
    "component": "Tomcat02",
    "series": "trace:tier_share",
    "at_ms": 1614823560000,
@@ -2840,6 +6004,30 @@
    "at_ms": 1614823740000,
    "value": 0.25,
    "statistic": 0.25
+  },
+  {
+   "rule": "tier_share_low",
+   "component": "Tomcat02",
+   "series": "trace:tier_share",
+   "at_ms": 1614823860000,
+   "value": 0.45,
+   "statistic": 0.45
+  },
+  {
+   "rule": "tier_share_low",
+   "component": "Tomcat02",
+   "series": "trace:tier_share",
+   "at_ms": 1614823920000,
+   "value": 0.46153846153846156,
+   "statistic": 0.46153846153846156
+  },
+  {
+   "rule": "tier_share_low",
+   "component": "Tomcat02",
+   "series": "trace:tier_share",
+   "at_ms": 1614823980000,
+   "value": 0.45,
+   "statistic": 0.45
   },
   {
    "rule": "tier_share_low",
@@ -2867,6 +6055,30 @@
   },
   {
    "rule": "tier_share_low",
+   "component": "Tomcat03",
+   "series": "trace:tier_share",
+   "at_ms": 1614823860000,
+   "value": 0.05,
+   "statistic": 0.05
+  },
+  {
+   "rule": "tier_share_low",
+   "component": "Tomcat03",
+   "series": "trace:tier_share",
+   "at_ms": 1614823920000,
+   "value": 0.05128205128205128,
+   "statistic": 0.05128205128205128
+  },
+  {
+   "rule": "tier_share_low",
+   "component": "Tomcat03",
+   "series": "trace:tier_share",
+   "at_ms": 1614823980000,
+   "value": 0.05,
+   "statistic": 0.05
+  },
+  {
+   "rule": "tier_share_low",
    "component": "Tomcat04",
    "series": "trace:tier_share",
    "at_ms": 1614823560000,
@@ -2888,6 +6100,30 @@
    "at_ms": 1614823740000,
    "value": 0.1,
    "statistic": 0.1
+  },
+  {
+   "rule": "tier_share_low",
+   "component": "Tomcat04",
+   "series": "trace:tier_share",
+   "at_ms": 1614823860000,
+   "value": 0.05,
+   "statistic": 0.05
+  },
+  {
+   "rule": "tier_share_low",
+   "component": "Tomcat04",
+   "series": "trace:tier_share",
+   "at_ms": 1614823920000,
+   "value": 0.02564102564102564,
+   "statistic": 0.02564102564102564
+  },
+  {
+   "rule": "tier_share_low",
+   "component": "Tomcat04",
+   "series": "trace:tier_share",
+   "at_ms": 1614823980000,
+   "value": 0.05,
+   "statistic": 0.05
   },
   {
    "rule": "user_cpu_high",
@@ -2962,12 +6198,19 @@
    "statistic": 26.0
   }
  ],
+ "restarts": [
+  {
+   "component": "MG02",
+   "series": "JVM-Runtime_7779_JVM_JVM_Uptime",
+   "at_ms": 1614823380000
+  }
+ ],
  "decisions": [
   {
-   "rule": "nonheap_rise",
+   "rule": "memory_rise",
    "family": "memory",
-   "component": "IG01",
-   "series": "JVM-Memory_7778_JVM_Memory_NoHeapMemoryUsed",
+   "component": "MG02",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
    "at_ms": 1614823260000
   },
   {
@@ -2992,6 +6235,13 @@
    "at_ms": 1614823380000
   },
   {
+   "rule": "nonheap_rise",
+   "family": "memory",
+   "component": "IG01",
+   "series": "JVM-Memory_7778_JVM_Memory_NoHeapMemoryUsed",
+   "at_ms": 1614823380000
+  },
+  {
    "rule": "user_cpu_high",
    "family": "cpu",
    "component": "IG01",
@@ -3004,6 +6254,13 @@
    "component": "MG01",
    "series": "trace:inbound_gap",
    "at_ms": 1614823440000
+  },
+  {
+   "rule": "memory_rise",
+   "family": "memory",
+   "component": "MG01",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "at_ms": 1614823500000
   },
   {
    "rule": "cpu_high",
@@ -3027,11 +6284,624 @@
    "at_ms": 1614823680000
   },
   {
+   "rule": "inbound_gap_high",
+   "family": "network",
+   "component": "MG01",
+   "series": "trace:inbound_gap",
+   "at_ms": 1614823740000
+  },
+  {
+   "rule": "jvm_cpu_high",
+   "family": "cpu",
+   "component": "MG02",
+   "series": "JVM-Operating System_7779_JVM_JVM_CPULoad",
+   "at_ms": 1614823920000
+  },
+  {
    "rule": "tier_share_low",
    "family": "network",
    "component": "Tomcat04",
    "series": "trace:tier_share",
-   "at_ms": 1614823740000
+   "at_ms": 1614823980000
+  },
+  {
+   "rule": "memory_rise",
+   "family": "memory",
+   "component": "MG02",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "at_ms": 1614826980000
+  }
+ ],
+ "log_share_lines": [
+  {
+   "component": "apache01",
+   "minute_ms": 1614823200000,
+   "lines": 3,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614823260000,
+   "lines": 3,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614823320000,
+   "lines": 3,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614823380000,
+   "lines": 3,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614823440000,
+   "lines": 3,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614823500000,
+   "lines": 3,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614823560000,
+   "lines": 4,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614823620000,
+   "lines": 4,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614823680000,
+   "lines": 3,
+   "total_lines": 4
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614823740000,
+   "lines": 5,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614823800000,
+   "lines": 4,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614823860000,
+   "lines": 5,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614823920000,
+   "lines": 5,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614823980000,
+   "lines": 5,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614824040000,
+   "lines": 5,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614824760000,
+   "lines": 3,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614824820000,
+   "lines": 3,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614824880000,
+   "lines": 3,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614824940000,
+   "lines": 4,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614825000000,
+   "lines": 4,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614825060000,
+   "lines": 4,
+   "total_lines": 5
+  },
+  {
+   "component": "apache01",
+   "minute_ms": 1614825120000,
+   "lines": 4,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614823200000,
+   "lines": 2,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614823260000,
+   "lines": 2,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614823320000,
+   "lines": 2,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614823380000,
+   "lines": 2,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614823440000,
+   "lines": 2,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614823500000,
+   "lines": 2,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614823560000,
+   "lines": 1,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614823620000,
+   "lines": 1,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614823680000,
+   "lines": 1,
+   "total_lines": 4
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614823740000,
+   "lines": 0,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614823800000,
+   "lines": 1,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614823860000,
+   "lines": 0,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614823920000,
+   "lines": 0,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614823980000,
+   "lines": 0,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614824040000,
+   "lines": 0,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614824760000,
+   "lines": 2,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614824820000,
+   "lines": 2,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614824880000,
+   "lines": 2,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614824940000,
+   "lines": 1,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614825000000,
+   "lines": 1,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614825060000,
+   "lines": 1,
+   "total_lines": 5
+  },
+  {
+   "component": "apache02",
+   "minute_ms": 1614825120000,
+   "lines": 1,
+   "total_lines": 5
+  }
+ ],
+ "log_share_readings": [
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823260000,
+   "value": 0.6
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823320000,
+   "value": 0.6
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823380000,
+   "value": 0.6
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823440000,
+   "value": 0.6
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823500000,
+   "value": 0.6
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823560000,
+   "value": 0.6
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823620000,
+   "value": 0.8
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823680000,
+   "value": 0.8
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823800000,
+   "value": 1.0
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823860000,
+   "value": 0.8
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823920000,
+   "value": 1.0
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823980000,
+   "value": 1.0
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614824040000,
+   "value": 1.0
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614824100000,
+   "value": 1.0
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614824820000,
+   "value": 0.6
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614824880000,
+   "value": 0.6
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614824940000,
+   "value": 0.6
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614825000000,
+   "value": 0.8
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614825060000,
+   "value": 0.8
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614825120000,
+   "value": 0.8
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache01",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614825180000,
+   "value": 0.8
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823260000,
+   "value": 0.4
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823320000,
+   "value": 0.4
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823380000,
+   "value": 0.4
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823440000,
+   "value": 0.4
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823500000,
+   "value": 0.4
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823560000,
+   "value": 0.4
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823620000,
+   "value": 0.2
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823680000,
+   "value": 0.2
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823800000,
+   "value": 0.0
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823860000,
+   "value": 0.2
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823920000,
+   "value": 0.0
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823980000,
+   "value": 0.0
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614824040000,
+   "value": 0.0
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614824100000,
+   "value": 0.0
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614824820000,
+   "value": 0.4
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614824880000,
+   "value": 0.4
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614824940000,
+   "value": 0.4
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614825000000,
+   "value": 0.2
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614825060000,
+   "value": 0.2
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614825120000,
+   "value": 0.2
+  },
+  {
+   "rule": "log_share_drop",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614825180000,
+   "value": 0.2
+  }
+ ],
+ "log_share_decisions": [
+  {
+   "rule": "log_share_drop",
+   "family": "network",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823800000
+  },
+  {
+   "rule": "log_share_drop",
+   "family": "network",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823860000
+  },
+  {
+   "rule": "log_share_drop",
+   "family": "network",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614823920000
+  },
+  {
+   "rule": "log_share_drop",
+   "family": "network",
+   "component": "apache02",
+   "series": "log_share:apache_access_log",
+   "at_ms": 1614825180000
   }
  ]
 }

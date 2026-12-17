@@ -79,13 +79,14 @@
 //! ratio = 0.5
 //!
 //! [detector.rule_levels]
-//! normal_state = "rule-levels-train-v2"
-//! rules = ["cpu_high", "jvm_cpu_high", "inbound_gap_high", "tier_share_low"]
+//! normal_state = "rule-levels-train-v4"
+//! rules = ["cpu_high", "inbound_gap_high", "tier_share_low", "memory_rise"]
 //! hold_readings = 3
 //! rise_within_minutes = 5
 //! min_calls = 10
 //! pairing_minutes = 10
 //! min_tier_spans = 20
+//! restart_silence_minutes = 60
 //!
 //! [detector.rule_levels.tiers]
 //! MG = ["MG01", "MG02"]
@@ -93,6 +94,20 @@
 //!
 //! [detector.rule_levels.floors]
 //! memory_rise = 2.0
+//!
+//! [detector.rule_levels.static_levels]
+//! tier_share_low = 0.05
+//!
+//! [detector.log_share_drop]
+//! family = "network"
+//! log_name = "apache_access_log"
+//! components = ["apache01", "apache02"]
+//! min_lines = 20
+//! level = 0.2
+//! hold_readings = 3
+//! prior_minutes = 30
+//! prior_level = 0.25
+//! min_prior_readings = 10
 //! ```
 //!
 //! An unknown algorithm, a missing or invalid parameter and an unknown key are errors of the
@@ -101,8 +116,9 @@
 //! files replayed before it existed keep their behaviour (`robust_z.rs`); `[detector.rise]`,
 //! `[detector.min_deviation]`, `[detector.edge_gap]`, `[detector.tier_share]` and
 //! `[detector.log_count_drop]` are optional tables, not defaults, and so is the latter's
-//! `[detector.log_count_drop.gate]`, and `[detector.rule_levels]` (`rule_levels.rs`) with its
-//! `[detector.rule_levels.floors]`, beside
+//! `[detector.log_count_drop.gate]`, `[detector.log_share_drop]` (`log_share_drop.rs`), and
+//! `[detector.rule_levels]` (`rule_levels.rs`) with its `[detector.rule_levels.floors]` and
+//! `[detector.rule_levels.static_levels]` and its key `restart_silence_minutes`, beside
 //! which `families` may be an empty table: the experiment then has no z family. `rise` may also
 //! be an array of such tables, `[[detector.rise]]`, one rule each (`rise.rs`).
 //!

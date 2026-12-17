@@ -19,13 +19,20 @@
 //! - Statistic: a value rule's is the reading; a rise rule's is the reading minus the lowest
 //!   reading of its series in `[t - rise_within_minutes, t)`, none without one (`rise.rs`,
 //!   `read_rise_point`).
+//! - Level: a fitted rule's is its series' row of the normal state; a rule the table marks not
+//!   `fitted` has one level for every series, the experiment's static level (`static_levels`),
+//!   and its evidence says so in place of the normal state and the quantile.
 //! - Decision, at the reading, with the rule's family: the statistic holds when it is at or
-//!   above the series' level (`above`), at or under it (`below`); a rule with a floor (`floors`,
+//!   above the level (`above`), at or under it (`below`); a rule with a floor (`floors`,
 //!   above only) compares with the larger of the level and the floor, and its evidence names
 //!   the floor. A value rule decides when its reading and the `hold_readings - 1` readings of
 //!   its series before it all hold, whatever the time between them, and again at each later
-//!   reading while they do; a rise rule decides on one reading. A series without a level
-//!   decides nothing; it is still read.
+//!   reading while they do; a rise rule decides on one reading. A series of a fitted rule
+//!   without a level decides nothing; it is still read.
+//! - With `restart_silence_minutes`, the container points of the JVM uptimes are read for
+//!   restarts, and a decision of a rule silenced after a restart is held until the clock passes
+//!   its instant, then dropped or released (`restart_silence.rs`): `observe` returns its
+//!   reading without it, `release` returns it.
 //! - Order: the trace minutes a clock closes come first, inbound gap then tier share, each in
 //!   the order of components and of tiers and members as listed; then the row's own reading.
 //!
@@ -40,6 +47,7 @@ use serde_json::{Value as Json, json};
 use crate::consumer::rfc3339;
 use crate::edge_gap::{Calls, Pairing};
 use crate::message::{MetricContainer, Payload, ReplayMessage, Row, TraceSpan};
+use crate::restart_silence::RestartSilence;
 use crate::rise::read_rise_point;
 use crate::robust_z::{Decision, MS_PER_MINUTE};
 use crate::rule_levels::{
@@ -82,6 +90,22 @@ pub(crate) struct Reading {
     pub(crate) basis: Basis,
 }
 
+/// What a reading is compared with: its series' fitted level, or its rule's static level.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Threshold {
+    Fitted(Level),
+    Static(f64),
+}
+
+impl Threshold {
+    fn level(self) -> f64 {
+        match self {
+            Threshold::Fitted(level) => level.level,
+            Threshold::Static(level) => level,
+        }
+    }
+}
+
 /// A reading and the decision it makes, if any.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Judged {
@@ -113,6 +137,8 @@ pub(crate) struct RuleLevels {
     pairing: Option<Pairing<()>>,
     /// The tier counts, when the tier share is enabled.
     tiers: Option<TierCounts>,
+    /// The restarts and the decisions held, with `restart_silence_minutes`.
+    silence: Option<RestartSilence>,
 }
 
 /// The inbound calls of each callee component of a closed minute, by `cmdb_id`.
@@ -129,14 +155,15 @@ impl RuleLevels {
             pairing: enabled(RuleName::InboundGapHigh)
                 .then(|| Pairing::calls_only(params.pairing_minutes)),
             tiers: enabled(RuleName::TierShareLow).then(|| TierCounts::new(&params.tiers)),
+            silence: params.restart_silence_minutes.map(RestartSilence::new),
         }
     }
 
-    /// The version to read, until it is loaded.
+    /// The version to read and the fitted rules it must hold, until it is loaded.
     pub(crate) fn needed(&self) -> Option<RuleLevelsRequest> {
         self.levels.is_none().then(|| RuleLevelsRequest {
             version: self.params.normal_state.clone(),
-            rules: self.params.rules.clone(),
+            rules: self.params.fitted_rules(),
         })
     }
 
@@ -151,20 +178,54 @@ impl RuleLevels {
 
     /// The readings at `clock_ms`, the replay clock after `message`, each with its decision:
     /// those of the trace minutes the clock closes, then `message`'s, a container point. A span
-    /// is read into the open minute.
+    /// is read into the open minute. A decision of a rule silenced after a restart is held,
+    /// with a restart silence: its reading is returned without it (`release`).
     pub(crate) fn observe(&mut self, clock_ms: i64, message: &ReplayMessage) -> Vec<Judged> {
         let mut readings = self.minute_readings(clock_ms);
         match &message.payload {
             Payload::Row(Row::TraceSpan(span)) => self.read_span(span, clock_ms),
             Payload::Row(Row::MetricContainer(row)) => {
+                self.read_restart(row, message.available_time_ms);
                 readings.extend(self.read_point(row, message.event_time_ms));
             }
             _ => {}
         }
         readings
             .into_iter()
-            .map(|reading| self.judge(reading, clock_ms))
+            .map(|reading| {
+                let judged = self.judge(reading, clock_ms);
+                self.held_back(judged, clock_ms)
+            })
             .collect()
+    }
+
+    /// The decisions held that `clock_ms` has passed and that no restart silences, in the
+    /// order taken: called before the row of that clock is read. None without a silence.
+    pub(crate) fn release(&mut self, clock_ms: i64) -> Vec<Judged> {
+        self.silence
+            .as_mut()
+            .map(|silence| silence.release(clock_ms))
+            .unwrap_or_default()
+    }
+
+    /// The container point `row`, available at `available_ms`, read for a restart, with a
+    /// restart silence.
+    fn read_restart(&mut self, row: &MetricContainer, available_ms: i64) {
+        if let Some(silence) = self.silence.as_mut() {
+            silence.read(row, available_ms);
+        }
+    }
+
+    /// `judged`, its decision taken out and held when it has one, its rule is silenced after a
+    /// restart and the run has a silence.
+    fn held_back(&mut self, mut judged: Judged, clock_ms: i64) -> Judged {
+        let silenced = judged.reading.rule.rule().silent_after_restart;
+        let holds = silenced && judged.decision.is_some();
+        if let Some(silence) = self.silence.as_mut().filter(|_| holds) {
+            silence.hold(clock_ms, judged.clone());
+            judged.decision = None;
+        }
+        judged
     }
 
     /// The readings of the trace minutes `clock_ms` closes: inbound gap, then tier share.
@@ -280,15 +341,11 @@ impl RuleLevels {
     /// on, and it decides when its rule says it does.
     fn judge(&mut self, reading: Reading, clock_ms: i64) -> Judged {
         let rule = reading.rule.rule();
-        let level = self
-            .levels
-            .as_ref()
-            .and_then(|levels| levels.get(&(reading.component.clone(), reading.series.clone())))
-            .copied();
+        let level = self.threshold_of(&reading);
         let holds = level
             .zip(reading.statistic)
             .is_some_and(|(level, statistic)| {
-                let threshold = self.params.threshold(rule.name, level.level);
+                let threshold = self.params.threshold(rule.name, level.level());
                 rule.direction.holds(statistic, threshold)
             });
         let key = (
@@ -311,12 +368,24 @@ impl RuleLevels {
         Judged { reading, decision }
     }
 
+    /// What `reading` is compared with: its rule's static level, or its series' level once
+    /// loaded; None for a series of a fitted rule without one.
+    fn threshold_of(&self, reading: &Reading) -> Option<Threshold> {
+        if !reading.rule.rule().fitted {
+            let level = self.params.static_levels.get(&reading.rule);
+            return level.copied().map(Threshold::Static);
+        }
+        let key = (reading.component.clone(), reading.series.clone());
+        let level = self.levels.as_ref()?.get(&key);
+        level.copied().map(Threshold::Fitted)
+    }
+
     /// The decision of `reading` against `level` at `clock_ms`, `held` its series' run of
     /// readings that hold (how many, since when).
     fn decision(
         &self,
         reading: &Reading,
-        (level, held): (Level, (u32, i64)),
+        (level, held): (Threshold, (u32, i64)),
         clock_ms: i64,
     ) -> Decision {
         let rule = reading.rule.rule();
@@ -324,16 +393,19 @@ impl RuleLevels {
             "family": rule.family,
             "rule": rule.name.name(),
             "series": reading.series,
-            "normal_state": self.params.normal_state,
             "statistic": rule.statistic.name(),
             "direction": rule.direction.name(),
-            "level": level.level,
-            "quantile": level.quantile,
+            "level": level.level(),
             "value": reading.value,
             "decided_at": rfc3339(clock_ms),
         });
         let [held, floor] = self.rule_evidence(rule, held);
-        let extra = [Some(self.basis_evidence(reading)), held, floor];
+        let extra = [
+            Some(self.level_evidence(level)),
+            Some(self.basis_evidence(reading)),
+            held,
+            floor,
+        ];
         if let Some(fields) = evidence.as_object_mut() {
             fields.extend(extra.into_iter().flatten().filter_map(object).flatten());
         }
@@ -341,6 +413,18 @@ impl RuleLevels {
             component: reading.component.clone(),
             family: rule.family.to_owned(),
             evidence,
+        }
+    }
+
+    /// What the evidence names of where `level` comes from: the normal state and the quantile
+    /// of a fitted level, the experiment's static levels.
+    fn level_evidence(&self, level: Threshold) -> Json {
+        match level {
+            Threshold::Fitted(level) => json!({
+                "normal_state": self.params.normal_state,
+                "quantile": level.quantile,
+            }),
+            Threshold::Static(_) => json!({"level_source": "static_levels"}),
         }
     }
 
@@ -452,8 +536,10 @@ fn tier_shares(tiers: &TierCounts, tier: &TierMinute, at_ms: i64) -> Vec<Reading
 pub(crate) mod tests {
     use super::*;
     use crate::edge_gap::tests::span_of;
+    use crate::message::LogService;
     use crate::message::Row;
-    use crate::rule_levels::{RULES, floors, level_of};
+    use crate::restart_silence::RESTART_SERIES;
+    use crate::rule_levels::{RULES, floors, level_of, restart_silence, static_levels};
 
     /// The parity fixture of the contract, written by the Python reference
     /// (`tests/fixtures/generate_rule_levels.py`).
@@ -483,6 +569,16 @@ pub(crate) mod tests {
             tiers: serde_json::from_value(parameters["tiers"].clone()).unwrap(),
             // Read as an experiment's are, so that the fixture's pass their checks.
             floors: floors(Some(&parameters["floors"]), &RULES.map(|rule| rule.name)).unwrap(),
+            static_levels: static_levels(
+                Some(&parameters["static_levels"]),
+                &RULES.map(|rule| rule.name),
+            )
+            .unwrap(),
+            restart_silence_minutes: restart_silence(
+                Some(&parameters["restart_silence_minutes"]),
+                &RULES.map(|rule| rule.name),
+            )
+            .unwrap(),
         }
     }
 
@@ -516,8 +612,9 @@ pub(crate) mod tests {
         row[key].as_str().unwrap().to_owned()
     }
 
-    /// The fixture's container points and spans as the replay publishes them: in available
-    /// time, points before spans at the same instant.
+    /// The fixture's container points, log lines and spans as the replay publishes them: in
+    /// available time, then in the order of the signals (`contract.SIGNALS`), each list being
+    /// in the stream's order already.
     pub(crate) fn fixture_stream(fixture: &Json) -> Vec<ReplayMessage> {
         let points = fixture["container"].as_array().unwrap().iter().map(|row| {
             let point = MetricContainer {
@@ -539,9 +636,22 @@ pub(crate) mod tests {
             };
             message(row, Row::TraceSpan(span))
         });
-        let mut stream: Vec<ReplayMessage> = points.chain(spans).collect();
+        let lines = fixture["logs"].as_array().unwrap().iter().map(log_line);
+        let mut stream: Vec<ReplayMessage> = points.chain(lines).chain(spans).collect();
         stream.sort_by_key(|message| message.available_time_ms);
         stream
+    }
+
+    /// The fixture's log line `row` as the replay publishes it.
+    fn log_line(row: &Json) -> ReplayMessage {
+        let line = LogService {
+            log_id: text(row, "log_id"),
+            timestamp: row["timestamp"].as_i64().unwrap(),
+            cmdb_id: text(row, "cmdb_id"),
+            log_name: text(row, "log_name"),
+            value: text(row, "value"),
+        };
+        message(row, Row::LogService(line))
     }
 
     /// The end of the last minute of `stream`, and one minute more: every trace minute is
@@ -555,20 +665,32 @@ pub(crate) mod tests {
         crate::robust_z::minute_of(last) + 2 * MS_PER_MINUTE
     }
 
+    /// A reading judged, or a decision held then released (`released` true).
+    struct Seen {
+        released: bool,
+        judged: Judged,
+    }
+
     /// What `rules`, holding the fixture's levels, judges on `stream`, the clock being each
-    /// message's available time, then a clock past the last minute.
-    fn judged_on(rules: &mut RuleLevels, stream: &[ReplayMessage]) -> Vec<Judged> {
-        let mut judged: Vec<Judged> = stream
-            .iter()
-            .flat_map(|message| rules.observe(message.available_time_ms, message))
-            .collect();
+    /// message's available time, then a clock past the last minute: the decisions held are
+    /// released before each message is read, as the method does.
+    fn judged_on(rules: &mut RuleLevels, stream: &[ReplayMessage]) -> Vec<Seen> {
+        let seen = |released: bool| move |judged: Judged| Seen { released, judged };
+        let mut judged: Vec<Seen> = Vec::new();
+        for message in stream {
+            let clock = message.available_time_ms;
+            judged.extend(rules.release(clock).into_iter().map(seen(true)));
+            judged.extend(rules.observe(clock, message).into_iter().map(seen(false)));
+        }
         let end = after_the_last_minute(stream);
+        judged.extend(rules.release(end).into_iter().map(seen(true)));
         let closed = rules.minute_readings(end);
-        judged.extend(closed.into_iter().map(|reading| rules.judge(reading, end)));
+        let closed = closed.into_iter().map(|reading| rules.judge(reading, end));
+        judged.extend(closed.map(seen(false)));
         judged
     }
 
-    fn fixture_judged() -> Vec<Judged> {
+    fn fixture_judged() -> Vec<Seen> {
         let fixture = fixture();
         let mut rules = RuleLevels::new(&fixture_params(&fixture));
         rules.load(fixture_levels(&fixture));
@@ -645,9 +767,8 @@ pub(crate) mod tests {
         (inbound, tiers)
     }
 
-    #[test]
-    fn the_rule_table_and_parameters_are_the_fixture_s() {
-        let fixture = fixture();
+    /// The rule table as the fixture writes it.
+    fn rule_table() -> Json {
         let table: Vec<Json> = RULES
             .iter()
             .map(|rule| {
@@ -658,25 +779,45 @@ pub(crate) mod tests {
                     "types": rule.types,
                     "statistic": rule.statistic.name(),
                     "direction": rule.direction.name(),
+                    "fitted": rule.fitted,
+                    "silent_after_restart": rule.silent_after_restart,
                 })
             })
             .collect();
-        assert_eq!(Json::from(table), fixture["rules"]);
+        Json::from(table)
+    }
+
+    #[test]
+    fn the_rule_table_and_parameters_are_the_fixture_s() {
+        let fixture = fixture();
+        assert_eq!(rule_table(), fixture["rules"]);
+        assert_eq!(fixture["restart_series"], RESTART_SERIES);
         assert_eq!(fixture["kind"], crate::rule_levels::KIND);
         let params = fixture_params(&fixture);
         assert_eq!(fixture["parameters"]["tiers"], json!(params.tiers));
         let keys: Vec<&String> = fixture["parameters"].as_object().unwrap().keys().collect();
         let expected = [
             "floors",
+            "log_share_drop",
             "min_calls",
             "min_tier_spans",
             "pairing_minutes",
             "readings",
             "relative_tolerance",
+            "restart_silence_minutes",
             "rise_within_minutes",
+            "static_levels",
             "tiers",
         ];
         assert_eq!(keys, expected, "a parameter the fixture adds is read here");
+    }
+
+    #[test]
+    fn the_static_levels_and_the_restart_silence_of_the_fixture_are_read() {
+        let params = fixture_params(&fixture());
+        let read = (params.static_levels, params.restart_silence_minutes);
+        assert_eq!(read.0.len(), 1, "{read:?}");
+        assert!(read.1.is_some(), "{read:?}");
     }
 
     #[test]
@@ -742,7 +883,8 @@ pub(crate) mod tests {
     fn found_readings() -> Vec<ComparedReading> {
         let mut found: Vec<ComparedReading> = fixture_judged()
             .into_iter()
-            .map(|judged| judged.reading)
+            .filter(|seen| !seen.released)
+            .map(|seen| seen.judged.reading)
             .map(|read| {
                 let key = (
                     read.rule.name().to_owned(),
@@ -804,9 +946,9 @@ pub(crate) mod tests {
     fn the_decisions_are_the_reference_s() {
         let found: Vec<Json> = fixture_judged()
             .into_iter()
-            .filter_map(|judged| {
-                let decision = judged.decision?;
-                let reading = judged.reading;
+            .filter_map(|seen| {
+                let decision = seen.judged.decision?;
+                let reading = seen.judged.reading;
                 Some(json!({
                     "rule": reading.rule.name(), "family": decision.family,
                     "component": decision.component, "series": reading.series,
@@ -829,6 +971,24 @@ pub(crate) mod tests {
         assert_eq!(found, expected);
     }
 
+    #[test]
+    fn the_restarts_are_the_reference_s() {
+        let fixture = fixture();
+        let mut silence = RestartSilence::new(60);
+        let found: Vec<Json> = fixture_stream(&fixture)
+            .iter()
+            .filter_map(|message| match &message.payload {
+                Payload::Row(Row::MetricContainer(row)) => Some((row, message.available_time_ms)),
+                _ => None,
+            })
+            .filter(|(row, at)| silence.read(row, *at))
+            .map(|(row, at)| json!({"component": row.cmdb_id, "series": row.kpi_name, "at_ms": at}))
+            .collect();
+        let expected = fixture["restarts"].as_array().unwrap();
+        assert!(!expected.is_empty());
+        assert_eq!(&found, expected);
+    }
+
     // The behaviours, one by one.
 
     use crate::edge_gap::tests::{calls, in_order, server};
@@ -839,11 +999,12 @@ pub(crate) mod tests {
     const MINUTE: i64 = MS_PER_MINUTE;
     const SECOND: i64 = 1_000;
 
-    /// The rules `enabled` of the fixture's parameters, holding `levels` (component, series,
-    /// rule, level).
+    /// The rules `enabled` of the fixture's parameters without a restart silence, holding
+    /// `levels` (component, series, rule, level).
     fn rules_with(enabled: &[RuleName], levels: &[(&str, &str, RuleName, f64)]) -> RuleLevels {
         let mut params = fixture_params(&fixture());
         params.rules = enabled.to_vec();
+        params.restart_silence_minutes = None;
         let mut rules = RuleLevels::new(&params);
         let table = levels.iter().map(|(component, series, rule, level)| {
             let level = Level {
@@ -1058,8 +1219,98 @@ pub(crate) mod tests {
         let rules = RuleLevels::new(&fixture_params(&fixture()));
         let needed = rules.needed().unwrap();
         assert_eq!(needed.version, "rule-levels-fixture");
-        assert_eq!(needed.rules, RULES.map(|rule| rule.name));
+        let fitted: Vec<RuleName> = RULES
+            .iter()
+            .filter(|rule| rule.name != RuleName::TierShareLow)
+            .map(|rule| rule.name)
+            .collect();
+        assert_eq!(needed.rules, fitted, "a static rule needs no row");
         assert_eq!(cpu_rule().needed(), None);
+    }
+
+    // The restart silence.
+
+    const UPTIME: &str = "JVM-Runtime_7779_JVM_JVM_Uptime";
+
+    /// The memory rise and cpu rules, MG02's memory and Tomcat01's cpu at the fixture's levels,
+    /// with a restart silence of `minutes`.
+    fn silenced_rules(minutes: u32) -> RuleLevels {
+        let mut params = fixture_params(&fixture());
+        params.rules = vec![RuleName::MemoryRise, RuleName::CpuHigh];
+        params.restart_silence_minutes = Some(minutes);
+        let mut rules = RuleLevels::new(&params);
+        let level = |rule, level| Level {
+            rule,
+            level,
+            quantile: 0.999,
+        };
+        rules.load(LevelTable::from([
+            (
+                ("MG02".to_owned(), NOCACHE.to_owned()),
+                level(RuleName::MemoryRise, 1.0),
+            ),
+            (
+                ("Tomcat01".to_owned(), CPU_UTIL.to_owned()),
+                level(RuleName::CpuHigh, 80.0),
+            ),
+        ]));
+        rules
+    }
+
+    /// (clock, reading time, rule) of each decision of `rules` on `messages`, the decisions
+    /// held released before each message is read, as the method does.
+    fn decisions_released(
+        rules: &mut RuleLevels,
+        messages: &[ReplayMessage],
+    ) -> Vec<(i64, i64, RuleName)> {
+        let mut decided = Vec::new();
+        for message in messages {
+            let clock = message.available_time_ms;
+            let judged = rules.release(clock).into_iter();
+            let judged = judged.chain(rules.observe(clock, message));
+            let decides = judged.filter(|judged| judged.decision.is_some());
+            decided
+                .extend(decides.map(|judged| (clock, judged.reading.at_ms, judged.reading.rule)));
+        }
+        decided
+    }
+
+    #[test]
+    fn a_silenced_rule_s_decision_is_held_until_the_clock_passes_its_instant() {
+        let mut rules = silenced_rules(60);
+        let mut messages = points("MG02", NOCACHE, &[10.0, 13.0]);
+        messages.extend(points("Tomcat01", CPU_UTIL, &[90.0, 90.0, 90.0]));
+        messages.sort_by_key(|message| message.available_time_ms);
+        messages.push(metric("Redis01", CPU_UTIL, T + 2 * MINUTE + 1, 1.0));
+        let decided = decisions_released(&mut rules, &messages);
+        let expected = [
+            (T + 2 * MINUTE, T + MINUTE, RuleName::MemoryRise),
+            (T + 2 * MINUTE, T + 2 * MINUTE, RuleName::CpuHigh),
+        ];
+        assert_eq!(decided, expected, "the cpu rule is not silenced: not held");
+    }
+
+    #[test]
+    fn a_restart_counts_before_a_decision_of_its_instant_whatever_their_order_in_the_stream() {
+        let mut rules = silenced_rules(5);
+        let messages = [
+            metric("MG02", UPTIME, T, 1000.0),
+            metric("MG02", NOCACHE, T, 10.0),
+            // A rise of 3 at the restart's instant, read before it: dropped.
+            metric("MG02", NOCACHE, T + 3 * MINUTE, 13.0),
+            metric("MG02", UPTIME, T + 3 * MINUTE, 30.0),
+            // A rise of 2 over the reading of 3, whose decision was dropped: dropped, 3 minutes
+            // after the restart.
+            metric("MG02", NOCACHE, T + 6 * MINUTE, 15.0),
+            // A rise of 3 over the reading of 3 again, 5 minutes after the restart: decides.
+            metric("MG02", NOCACHE, T + 8 * MINUTE, 16.0),
+            metric("Redis01", CPU_UTIL, T + 9 * MINUTE, 1.0),
+        ];
+        let decided = decisions_released(&mut rules, &messages);
+        assert_eq!(
+            decided,
+            [(T + 9 * MINUTE, T + 8 * MINUTE, RuleName::MemoryRise)]
+        );
     }
 
     // The evidence.
@@ -1111,10 +1362,11 @@ pub(crate) mod tests {
         messages.extend(served(T + MINUTE, 100, &[("Tomcat01", 20)]));
         messages.extend(served(T + 2 * MINUTE, 200, &[("Tomcat01", 20)]));
         messages.extend(served(T + 3 * MINUTE, 300, &[("Tomcat01", 1)]));
+        // The level is the static one: a row of the normal state of a static rule is not read.
         let expected = json!({
             "family": "network", "rule": "tier_share_low", "series": TIER_SHARE,
-            "normal_state": "rule-levels-fixture", "statistic": "value", "direction": "below",
-            "level": 0.0, "quantile": 0.999, "value": 0.0,
+            "level_source": "static_levels", "statistic": "value", "direction": "below",
+            "level": 0.05, "value": 0.0,
             "decided_at": "2021-03-04T02:03:01.000Z", "minute": "2021-03-04T02:02:00.000Z",
             "tier": "Tomcat", "spans": 0, "tier_spans": 20,
             "held_readings": 3, "held_since": "2021-03-04T02:01:00.000Z", "hold_readings": 3,
@@ -1163,7 +1415,10 @@ pub(crate) mod tests {
 
     #[test]
     fn the_decisions_fire_through_episodes_of_a_component_and_a_family() {
-        let all = fired_on_fixture();
+        let mut stream = fixture_stream(&fixture());
+        let last = stream.last().unwrap().available_time_ms;
+        stream.push(metric("Redis01", CPU_UTIL, last + 7 * MINUTE, 1.0));
+        let all = crate::robust_z::tests::feed(&mut fixture_method(), &stream);
         let mut fired: Vec<(i64, &str, &str, &str)> = Vec::new();
         for detection in &all {
             let evidence = &detection.evidence;
@@ -1176,17 +1431,25 @@ pub(crate) mod tests {
             assert_eq!(evidence["episode_key"], "component_family");
         }
         // A point decides at its own clock, a trace minute at the first clock at or past its
-        // end (here a point at that end); the decisions of Redis01's memory and Tomcat01's cpu
-        // at 8 are in the episodes they extend. Tomcat01's memory and cpu are two families.
+        // end (here a point at that end, or a log line 100 ms after it); the decisions of
+        // Redis01's memory and Tomcat01's cpu at 8 are in the episodes they extend. Tomcat01's
+        // memory and cpu are two families. A memory decision is held until the clock passes its
+        // instant, released by the next row, a log line 100 ms later, or the last row of the
+        // stream, 7 minutes after MG02's rise at 63; MG02's decisions at 3 and 33 are silenced
+        // by its restart at 3.
         let expected = [
-            (MINUTE, "IG01", "memory", "nonheap_rise"),
-            (2 * MINUTE, "Redis01", "memory", "memory_rise"),
-            (2 * MINUTE, "Tomcat01", "memory", "memory_rise"),
+            (MINUTE + 100, "MG02", "memory", "memory_rise"),
+            (2 * MINUTE + 100, "Redis01", "memory", "memory_rise"),
+            (2 * MINUTE + 100, "Tomcat01", "memory", "memory_rise"),
             (3 * MINUTE, "IG01", "cpu", "user_cpu_high"),
             (3 * MINUTE, "MG01", "cpu", "jvm_cpu_high"),
+            (3 * MINUTE + 100, "IG01", "memory", "nonheap_rise"),
             (4 * MINUTE, "MG01", "network", "inbound_gap_high"),
+            (5 * MINUTE + 100, "MG01", "memory", "memory_rise"),
             (7 * MINUTE, "Tomcat01", "cpu", "cpu_high"),
-            (9 * MINUTE, "Tomcat04", "network", "tier_share_low"),
+            (12 * MINUTE, "MG02", "cpu", "jvm_cpu_high"),
+            (13 * MINUTE + 100, "Tomcat04", "network", "tier_share_low"),
+            (70 * MINUTE, "MG02", "memory", "memory_rise"),
         ];
         assert_eq!(fired, expected);
     }
