@@ -40,9 +40,14 @@ Every time is the available time (`available_time`, UTC, Datetime in ms), the re
   readings of its series before it are all at or above its level (`above`) or at or below
   it (`below`), whatever the time between them; it decides again at each reading while it
   holds. A rise rule decides at a reading whose rise is at or above its level. A series
-  without a level decides nothing.
+  without a level decides nothing. A rule firing above may have a floor, an experiment
+  parameter (`[detector.rule_levels.floors]`), never a fitted value: it then compares with
+  the larger of its series' level and its floor.
+- A series is read by one rule: on a type, no two rules share a series
+  (`tests/unit/test_ml_rule_features.py`).
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
@@ -93,7 +98,9 @@ class Direction(StrEnum):
 @dataclass(frozen=True)
 class Rule:
     """One rule of the table. `series`: the KPI-name suffix of a KPI rule, the series name of
-    a trace rule (`TRACE_PREFIX`)."""
+    a trace rule (`TRACE_PREFIX`). `pooled_types`: the types, among `types`, on which the
+    rule's level is fitted once for the type, on the pooled normal readings of its members
+    (`steps.fit_rule_levels`); a fit concern only, the detector reads one level per series."""
 
     name: str
     family: str
@@ -101,6 +108,7 @@ class Rule:
     types: tuple[str, ...]
     statistic: Statistic
     direction: Direction
+    pooled_types: tuple[str, ...] = ()
 
     @property
     def reads_traces(self) -> bool:
@@ -108,8 +116,23 @@ class Rule:
 
 
 RULES: tuple[Rule, ...] = (
-    Rule("cpu_high", "cpu", "CPU_CPU_CPUCpuUtil", ALL_TYPES, Statistic.VALUE, Direction.ABOVE),
-    Rule("jvm_cpu_high", "cpu", "JVM_JVM_CPULoad", ("IG", "MG"), Statistic.VALUE, Direction.ABOVE),
+    Rule(
+        "cpu_high",
+        "cpu",
+        "CPU_CPU_CPUCpuUtil",
+        tuple(kind for kind in ALL_TYPES if kind != "IG"),
+        Statistic.VALUE,
+        Direction.ABOVE,
+    ),
+    Rule(
+        "jvm_cpu_high",
+        "cpu",
+        "JVM_JVM_CPULoad",
+        ("IG", "MG"),
+        Statistic.VALUE,
+        Direction.ABOVE,
+        pooled_types=("IG",),
+    ),
     Rule(
         "inbound_gap_high",
         "network",
@@ -136,6 +159,17 @@ RULES: tuple[Rule, ...] = (
         ("IG", "MG"),
         Statistic.RISE,
         Direction.ABOVE,
+    ),
+    # On IG in place of `cpu_high`: total CPU also counts disk waits; the two IG are twins
+    # behind the Apaches (`.claude/decisions/architecture.md`, 2026-12-17).
+    Rule(
+        "user_cpu_high",
+        "cpu",
+        "CPU_CPU_CPUUserTime",
+        ("IG",),
+        Statistic.VALUE,
+        Direction.ABOVE,
+        pooled_types=("IG",),
     ),
 )
 RULE_BY_NAME = {rule.name: rule for rule in RULES}
@@ -304,10 +338,27 @@ def statistics(readings: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def decisions(readings: pl.DataFrame, levels: pl.DataFrame) -> pl.DataFrame:
+def check_floors(floors: Mapping[str, float]) -> None:
+    """Raise `ValueError` naming a floor of a rule the table does not hold or of a rule that
+    fires below its level, where a floor under which nothing fires has no meaning."""
+    for name in floors:
+        rule = RULE_BY_NAME.get(name)
+        if rule is None or rule.direction is not Direction.ABOVE:
+            above = [rule.name for rule in RULES if rule.direction is Direction.ABOVE]
+            raise ValueError(
+                f"Floor of rule {name!r}. Expected a rule firing above, one of {above}"
+            )
+
+
+def decisions(
+    readings: pl.DataFrame, levels: pl.DataFrame, floors: Mapping[str, float]
+) -> pl.DataFrame:
     """The decisions of every rule: `rule`, `family`, `component`, `series`, `at`, one row per
     reading that decides. `readings`: `READINGS_SCHEMA`, sorted. `levels`: `component`,
-    `series`, `level`, one row per series; a series without one decides nothing."""
+    `series`, `level`, one row per series; a series without one decides nothing. `floors`: by
+    rule name, an experiment's floor (`check_floors`); a floored rule compares with the larger
+    of its series' level and its floor."""
+    check_floors(floors)
     keyed = (
         statistics(readings)
         .join(
@@ -322,7 +373,9 @@ def decisions(readings: pl.DataFrame, levels: pl.DataFrame) -> pl.DataFrame:
     for rule in RULES:
         of_rule = keyed.filter(pl.col("rule") == rule.name)
         if rule.direction is Direction.ABOVE:
-            beyond = pl.col("statistic") >= pl.col("level")
+            floor = floors.get(rule.name)
+            level = pl.col("level") if floor is None else pl.col("level").clip(lower_bound=floor)
+            beyond = pl.col("statistic") >= level
         else:
             beyond = pl.col("statistic") <= pl.col("level")
         if rule.statistic is Statistic.VALUE:

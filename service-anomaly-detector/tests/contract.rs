@@ -435,12 +435,17 @@ fn experiment(name: &str) -> Json {
     config
 }
 
-const RULE_LEVEL_FILES: [&str; 2] = ["rule-levels-v2", "rule-levels-v2-memory"];
+/// The experiments of the rule table, and the normal state each replays.
+const RULE_LEVEL_FILES: [(&str, &str); 3] = [
+    ("rule-levels-v2", "rule-levels-train-v2"),
+    ("rule-levels-v2-memory", "rule-levels-train-v2"),
+    ("rule-levels-v3", "rule-levels-train-v3"),
+];
 
 #[test]
 fn the_rule_level_experiments_keep_the_frozen_rises_log_count_drop_and_episodes() {
     let frozen = experiment("robust-z-floor1-gap1000-share20-apache03-rw50k-gate");
-    for name in RULE_LEVEL_FILES {
+    for (name, _) in RULE_LEVEL_FILES {
         let config = experiment(name);
         let section = config[SECTION].as_object().unwrap();
         for key in [
@@ -476,9 +481,13 @@ fn rule_levels_of(name: &str) -> RuleLevelsParams {
 #[test]
 fn the_rule_level_experiments_have_the_parameters_the_levels_were_fitted_with() {
     let fixture = read("service-anomaly-detector/tests/fixtures/rule_levels.json");
-    let fixture: Json = serde_json::from_str(&fixture).unwrap();
+    let mut fixture: Json = serde_json::from_str(&fixture).unwrap();
+    // A floor is an alert-design choice of each experiment, never fitted; the fixture's are
+    // invented to pin the decision.
+    let parameters = fixture["parameters"].as_object_mut().unwrap();
+    assert!(parameters.remove("floors").is_some());
     let fitted = &fixture["parameters"];
-    for name in RULE_LEVEL_FILES {
+    for (name, normal_state) in RULE_LEVEL_FILES {
         let table = rule_levels_of(name);
         let read = json!({
             "readings": table.hold_readings,
@@ -490,13 +499,13 @@ fn the_rule_level_experiments_have_the_parameters_the_levels_were_fitted_with() 
             "relative_tolerance": fitted["relative_tolerance"],
         });
         assert_eq!(&read, fitted, "experiments/{name}.toml");
-        assert_eq!(table.normal_state, "rule-levels-train-v2");
+        assert_eq!(table.normal_state, normal_state, "experiments/{name}.toml");
     }
 }
 
 #[test]
 fn the_memory_experiment_is_the_other_with_the_two_memory_rules() {
-    let rules = RULE_LEVEL_FILES.map(|name| {
+    let rules = RULE_LEVEL_FILES.map(|(name, _)| {
         let names: Vec<&str> = rule_levels_of(name)
             .rules
             .iter()
@@ -515,6 +524,24 @@ fn the_memory_experiment_is_the_other_with_the_two_memory_rules() {
         rules[1],
         [&four[..], &["memory_rise", "nonheap_rise"]].concat()
     );
+}
+
+#[test]
+fn the_v3_experiment_is_the_memory_one_with_the_ig_user_cpu_rule_and_the_memory_floor() {
+    // .claude/decisions/architecture.md, 2026-12-17: user CPU on IG, a floor of 2 points on the
+    // memory rise, levels refitted without the listed abnormal windows.
+    let mut expected = experiment("rule-levels-v2-memory");
+    let table = &mut expected[SECTION]["rule_levels"];
+    table["normal_state"] = json!("rule-levels-train-v3");
+    table["rules"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("user_cpu_high"));
+    table["floors"] = json!({"memory_rise": 2.0});
+    expected["name"] = json!("rule-levels-v3");
+    assert_eq!(experiment("rule-levels-v3"), expected);
+    let floors = rule_levels_of("rule-levels-v3").floors;
+    assert_eq!(floors.len(), 1, "{floors:?}");
 }
 
 /// The lock function of a script: from its comment to the function's closing brace.

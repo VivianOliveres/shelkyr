@@ -1,0 +1,82 @@
+# rule-levels-v2-memory with the two changes of .claude/decisions/architecture.md, 2026-12-17
+# ("The memory rise gets a floor, IG gets a user-CPU rule with one level per type, and the fit
+# leaves out listed abnormal windows"), measured together for the first time here:
+# - user_cpu_high: on IG, user CPU (CPU_CPU_CPUUserTime) at or above its level for 3 readings,
+#   in place of cpu_high, which no longer reads IG: total CPU also counts disk waits. Its level
+#   and jvm_cpu_high's are fitted once for the IG type, on the pooled normal readings of IG01
+#   and IG02, twins behind the Apaches.
+# - [detector.rule_levels.floors] memory_rise = 2.0: the memory rise fires at the larger of its
+#   fitted level and 2 points of RAM. A 99.9th percentile on a very quiet series is a level too
+#   small to matter (Tomcat04's was 0.34 points against rises of 3 to 30 for the memory
+#   incidents). An alert-design choice, written here, never fitted.
+# - normal_state rule-levels-train-v3: the levels refitted on the train days by
+#   pipelines/src/steps/fit_rule_levels.py with the two IG levels per type, the normal period
+#   leaving out the hand-listed abnormal windows (scenarios/bank-fit-abnormal.toml: the three
+#   IG02 CPU episodes of 03-05 that put its CPU levels on the fault). The scoring does not read
+#   that list: a detection there stays a false positive.
+# Everything else is rule-levels-v2-memory's: the other rules of the table (cpu_high on every
+# other type, jvm_cpu_high, inbound_gap_high, tier_share_low, memory_rise, nonheap_rise), the
+# disk rises and the Apache log count drop of
+# robust-z-floor1-gap1000-share20-apache03-rw50k-gate, no z family, one episode per component
+# and family with 15 quiet minutes. hold_readings, rise_within_minutes, min_calls,
+# pairing_minutes, min_tier_spans and tiers are the values the levels were fitted with
+# (pipelines/src/ml/rule_features.py).
+# The parameters are explained in service-anomaly-detector/src/rule_levels.rs and
+# rule_readings.rs.
+# A file that has replay runs is not edited: a changed value is a new file.
+
+[detector]
+algorithm = "robust_z"
+z_min = 20.0
+agreeing_series = 3
+agreement_minutes = 3
+window_minutes = 30
+min_history_minutes = 30
+min_points = 10
+quiet_minutes = 15
+episode_key = "component_family"
+
+# No z family: every metric decision is a rule of the table or a rise.
+[detector.families]
+
+[[detector.rise]]
+family = "disk_space"
+suffix = "_FSCapacity"
+rise_min = 5.0
+within_minutes = 5
+
+[[detector.rise]]
+family = "disk_io"
+suffix = "LOCALDISK-sdb_DSKReadWrite"
+rise_min = 50000.0
+within_minutes = 5
+
+[detector.rule_levels]
+normal_state = "rule-levels-train-v3"
+rules = ["cpu_high", "jvm_cpu_high", "inbound_gap_high", "tier_share_low", "memory_rise", "nonheap_rise", "user_cpu_high"]
+hold_readings = 3
+rise_within_minutes = 5
+min_calls = 10
+pairing_minutes = 10
+min_tier_spans = 20
+
+[detector.rule_levels.tiers]
+MG = ["MG01", "MG02"]
+Tomcat = ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]
+
+[detector.rule_levels.floors]
+memory_rise = 2.0
+
+[detector.log_count_drop]
+family = "network"
+log_name = "apache_access_log"
+components = ["apache01", "apache02"]
+ratio = 0.3
+min_reference = 100.0
+window_minutes = 30
+min_points = 10
+
+[detector.log_count_drop.gate]
+log_name = "localhost_access_log"
+components = ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]
+ratio = 0.5

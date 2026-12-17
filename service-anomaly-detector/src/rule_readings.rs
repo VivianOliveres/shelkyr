@@ -20,10 +20,12 @@
 //!   reading of its series in `[t - rise_within_minutes, t)`, none without one (`rise.rs`,
 //!   `read_rise_point`).
 //! - Decision, at the reading, with the rule's family: the statistic holds when it is at or
-//!   above the series' level (`above`), at or under it (`below`). A value rule decides when its
-//!   reading and the `hold_readings - 1` readings of its series before it all hold, whatever
-//!   the time between them, and again at each later reading while they do; a rise rule decides
-//!   on one reading. A series without a level decides nothing; it is still read.
+//!   above the series' level (`above`), at or under it (`below`); a rule with a floor (`floors`,
+//!   above only) compares with the larger of the level and the floor, and its evidence names
+//!   the floor. A value rule decides when its reading and the `hold_readings - 1` readings of
+//!   its series before it all hold, whatever the time between them, and again at each later
+//!   reading while they do; a rise rule decides on one reading. A series without a level
+//!   decides nothing; it is still read.
 //! - Order: the trace minutes a clock closes come first, inbound gap then tier share, each in
 //!   the order of components and of tiers and members as listed; then the row's own reading.
 //!
@@ -285,7 +287,10 @@ impl RuleLevels {
             .copied();
         let holds = level
             .zip(reading.statistic)
-            .is_some_and(|(level, statistic)| rule.direction.holds(statistic, level.level));
+            .is_some_and(|(level, statistic)| {
+                let threshold = self.params.threshold(rule.name, level.level);
+                rule.direction.holds(statistic, threshold)
+            });
         let key = (
             reading.rule,
             reading.component.clone(),
@@ -327,14 +332,8 @@ impl RuleLevels {
             "value": reading.value,
             "decided_at": rfc3339(clock_ms),
         });
-        let held = (rule.statistic == Statistic::Value).then(|| {
-            json!({
-                "held_readings": held.0,
-                "held_since": rfc3339(held.1),
-                "hold_readings": self.params.hold_readings,
-            })
-        });
-        let extra = [Some(self.basis_evidence(reading)), held];
+        let [held, floor] = self.rule_evidence(rule, held);
+        let extra = [Some(self.basis_evidence(reading)), held, floor];
         if let Some(fields) = evidence.as_object_mut() {
             fields.extend(extra.into_iter().flatten().filter_map(object).flatten());
         }
@@ -343,6 +342,21 @@ impl RuleLevels {
             family: rule.family.to_owned(),
             evidence,
         }
+    }
+
+    /// What the evidence of a decision of `rule` names of the rule's parameters: for a value
+    /// rule, `held` its series' run of readings that hold (how many, since when) and the
+    /// readings it must hold; for a rule with a floor, the floor.
+    fn rule_evidence(&self, rule: &Rule, held: (u32, i64)) -> [Option<Json>; 2] {
+        let held = (rule.statistic == Statistic::Value).then(|| {
+            json!({
+                "held_readings": held.0,
+                "held_since": rfc3339(held.1),
+                "hold_readings": self.params.hold_readings,
+            })
+        });
+        let floor = self.params.floors.get(&rule.name);
+        [held, floor.map(|floor| json!({"floor": floor}))]
     }
 
     /// What the evidence names of what `reading` was computed from.
@@ -439,7 +453,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::edge_gap::tests::span_of;
     use crate::message::Row;
-    use crate::rule_levels::{RULES, level_of};
+    use crate::rule_levels::{RULES, floors, level_of};
 
     /// The parity fixture of the contract, written by the Python reference
     /// (`tests/fixtures/generate_rule_levels.py`).
@@ -467,6 +481,8 @@ pub(crate) mod tests {
             pairing_minutes: integer(&parameters["pairing_minutes"]),
             min_tier_spans: integer(&parameters["min_tier_spans"]),
             tiers: serde_json::from_value(parameters["tiers"].clone()).unwrap(),
+            // Read as an experiment's are, so that the fixture's pass their checks.
+            floors: floors(Some(&parameters["floors"]), &RULES.map(|rule| rule.name)).unwrap(),
         }
     }
 
@@ -651,6 +667,7 @@ pub(crate) mod tests {
         assert_eq!(fixture["parameters"]["tiers"], json!(params.tiers));
         let keys: Vec<&String> = fixture["parameters"].as_object().unwrap().keys().collect();
         let expected = [
+            "floors",
             "min_calls",
             "min_tier_spans",
             "pairing_minutes",
@@ -1083,7 +1100,7 @@ pub(crate) mod tests {
             "level": 5.0, "quantile": 0.999, "value": 16.5,
             "decided_at": "2021-03-04T02:02:00.000Z", "event_time": "2021-03-04T02:02:00.000Z",
             "rise": 6.5, "lowest": 10.0, "lowest_event_time": "2021-03-04T02:00:00.000Z",
-            "within_minutes": 5,
+            "within_minutes": 5, "floor": 2.0,
         });
         assert_eq!(evidence_of(&judged), expected);
     }
@@ -1160,10 +1177,12 @@ pub(crate) mod tests {
         }
         // A point decides at its own clock, a trace minute at the first clock at or past its
         // end (here a point at that end); the decisions of Redis01's memory and Tomcat01's cpu
-        // at 8 are in the episodes they extend.
+        // at 8 are in the episodes they extend. Tomcat01's memory and cpu are two families.
         let expected = [
             (MINUTE, "IG01", "memory", "nonheap_rise"),
             (2 * MINUTE, "Redis01", "memory", "memory_rise"),
+            (2 * MINUTE, "Tomcat01", "memory", "memory_rise"),
+            (3 * MINUTE, "IG01", "cpu", "user_cpu_high"),
             (3 * MINUTE, "MG01", "cpu", "jvm_cpu_high"),
             (4 * MINUTE, "MG01", "network", "inbound_gap_high"),
             (7 * MINUTE, "Tomcat01", "cpu", "cpu_high"),

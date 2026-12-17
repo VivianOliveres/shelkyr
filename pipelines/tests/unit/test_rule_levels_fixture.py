@@ -41,3 +41,28 @@ def test_rule_levels_fixture_decides_with_every_rule_and_reads_trace_minutes_tha
     assert any(row["calls"] < parameters["min_calls"] for row in fixture["inbound_calls"])
     assert any(row["tier_spans"] < parameters["min_tier_spans"] for row in fixture["tier_spans"])
     assert {row["payload_kind"] for row in fixture["normal_state"]} == {"rule_level.v1"}
+
+
+def test_rule_levels_fixture_pins_a_floor_above_a_level_and_under_another():
+    fixture = json.loads((FIXTURES / "rule_levels.json").read_text(encoding="utf-8"))
+    floors = fixture["parameters"]["floors"]
+    levels = {
+        (row["component"], row["series"]): row["payload"]["level"]
+        for row in fixture["normal_state"]
+    }
+    decided = {(row["component"], row["series"], row["at_ms"]) for row in fixture["decisions"]}
+    cases = set()
+    for reading in fixture["readings"]:
+        key = (reading["component"], reading["series"])
+        floor, level, statistic = floors.get(reading["rule"]), levels.get(key), reading["statistic"]
+        if floor is None or level is None or statistic is None:
+            continue
+        is_decided = (*key, reading["at_ms"]) in decided
+        assert is_decided == (statistic >= max(level, floor)), reading
+        if level < floor:
+            cases.add("between level and floor" if level <= statistic < floor else "")
+            cases.add("at the floor" if statistic == floor else "")
+        else:
+            cases.add("between floor and level" if floor <= statistic < level else "")
+
+    assert {"between level and floor", "at the floor", "between floor and level"} <= cases

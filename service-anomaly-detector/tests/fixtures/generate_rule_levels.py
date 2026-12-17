@@ -13,8 +13,12 @@ from what this writes. From the repository root:
         service-anomaly-detector/tests/fixtures/generate_rule_levels.py
 
 Times: 2021-03-04 from 10:00 UTC+8 (02:00 UTC). The levels are invented, not fitted: the
-fixture pins the readings and the decisions, not the fit. Floats compare within 1e-9,
-relative: a mean of gaps may be summed in another order.
+fixture pins the readings and the decisions, not the fit (the two IG rows of `user_cpu_high`
+hold one level, as a level fitted per type is written). The floors (`parameters.floors`,
+the experiment's `[detector.rule_levels.floors]`) are invented too: a floored rule decides at
+or above the larger of its level and its floor. The rule table leaves out `pooled_types`, a
+concern of the fit only. Floats compare within 1e-9, relative: a mean of gaps may be summed in
+another order.
 """
 
 import json
@@ -36,6 +40,7 @@ REGENERATE = (
 )
 START = datetime(2021, 3, 4, 2, 0, tzinfo=UTC)
 CPU = "OSLinux-CPU_CPU_CPUCpuUtil"
+USER_CPU = "OSLinux-CPU_CPU_CPUUserTime"
 JVM_CPU = "JVM-Operating System_7779_JVM_JVM_CPULoad"
 NOCACHE = "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc"
 NONHEAP = "JVM-Memory_7778_JVM_Memory_NoHeapMemoryUsed"
@@ -46,9 +51,14 @@ LEVELS = [
     ("inbound_gap_high", "MG01", rf.INBOUND_GAP, 500.0),
     ("tier_share_low", "Tomcat03", rf.TIER_SHARE, 0.1),
     ("tier_share_low", "Tomcat04", rf.TIER_SHARE, 0.1),
-    ("memory_rise", "Redis01", NOCACHE, 0.5),
+    ("memory_rise", "Redis01", NOCACHE, 0.5),  # under its floor
+    ("memory_rise", "Tomcat01", NOCACHE, 3.0),  # above its floor
     ("nonheap_rise", "IG01", NONHEAP, 100000.0),
+    ("user_cpu_high", "IG01", USER_CPU, 26.0),
+    ("user_cpu_high", "IG02", USER_CPU, 26.0),
 ]
+# By rule name: invented. memory_rise has a floor above one level and under the other.
+FLOORS = {"memory_rise": 2.0}
 
 
 def instant(minute: float) -> datetime:
@@ -71,15 +81,23 @@ def kpi_rows() -> list[dict[str, Any]]:
             "JVM-Operating System_7777_JVM_JVM_CPULoad",
             [(0, 9), (1, 9), (2, 9)],
         ),  # MG, IG only
-        # rises: none, 0.25, 0.5 (equal), -0.25, 0.5 over minute 3 (5 minutes back, included),
-        # none (nothing in [9, 14)); values exact in binary, so the equalities are
+        # level 0.5, floor 2. Rises: none, 1 (at or above the level, under the floor), 2 (the
+        # floor), 1.5, 2 over minute 3 (5 minutes back, included), none (nothing in [9, 14));
+        # values exact in binary, so the equalities are
         (
             "Redis01",
             NOCACHE,
-            [(0, 10.0), (1, 10.25), (2, 10.5), (3, 10.25), (8, 10.75), (14, 11.0)],
+            [(0, 10.0), (1, 11.0), (2, 12.0), (3, 11.5), (8, 13.5), (14, 20.0)],
         ),
+        # level 3, above the floor 2. Rises: none, 2.5 (above the floor, under the level), 3
+        ("Tomcat01", NOCACHE, [(0, 40.0), (1, 42.5), (2, 43.0)]),
         ("Redis02", NOCACHE, [(0, 10.0), (1, 30.0)]),  # no level: decides nothing
         ("IG01", NONHEAP, [(0, 5.0e7), (1, 5.01e7), (2, 5.005e7)]),
+        # user CPU on IG, level 26: 3 readings at or above it from minute 1, decided at 3
+        ("IG01", USER_CPU, [(0, 25.0), (1, 26.0), (2, 26.5), (3, 27.0), (4, 25.5)]),
+        ("IG02", USER_CPU, [(0, 26.0), (1, 25.75), (2, 26.0), (3, 26.0)]),  # never 3 in a row
+        ("IG01", CPU, [(0, 99), (1, 99), (2, 99)]),  # total CPU is not read on IG
+        ("Tomcat01", USER_CPU, [(0, 99), (1, 99), (2, 99)]),  # user CPU is read on IG only
     ]
     return [
         {
@@ -173,6 +191,11 @@ def records(frame: pl.DataFrame) -> list[dict[str, Any]]:
     return renamed.rename({name: f"{name}_ms" for name in times}).to_dicts()
 
 
+def _without_pooled(rule: dict[str, Any]) -> dict[str, Any]:
+    """A rule as the service holds it: one level per series, whatever the fit pooled."""
+    return {key: value for key, value in rule.items() if key != "pooled_types"}
+
+
 def build() -> dict[str, Any]:
     points = build_frame("bronze_bank_metric_container", kpi_rows())
     spans = build_frame("bronze_bank_trace_span", span_rows())
@@ -204,8 +227,11 @@ def build() -> dict[str, Any]:
             "min_tier_spans": rf.MIN_TIER_SPANS,
             "tiers": {tier: list(members) for tier, members in rf.TIERS.items()},
             "relative_tolerance": 1e-9,
+            "floors": FLOORS,
         },
-        "rules": [{**asdict(rule), "types": list(rule.types)} for rule in rf.RULES],
+        "rules": [
+            {**_without_pooled(asdict(rule)), "types": list(rule.types)} for rule in rf.RULES
+        ],
         "normal_state": [
             {"component": c, "series": s, "payload_kind": kind, "payload": payload.obj}
             for _version, c, s, kind, payload in rows
@@ -215,7 +241,7 @@ def build() -> dict[str, Any]:
         "inbound_calls": records(rf.inbound_calls(spans)),
         "tier_spans": records(rf.tier_spans(spans)),
         "readings": records(rf.statistics(readings)),
-        "decisions": records(rf.decisions(readings, levels)),
+        "decisions": records(rf.decisions(readings, levels, FLOORS)),
     }
 
 

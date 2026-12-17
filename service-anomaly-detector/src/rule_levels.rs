@@ -18,6 +18,13 @@
 //!   the trace readings. Every key is required: the levels were fitted with given values, and
 //!   the experiment says which. An unknown key, a missing one or a value of another form is an
 //!   error of the run.
+//! - `[detector.rule_levels.floors]`, the one optional table: by rule name, a number, the floor
+//!   of that rule (`.claude/decisions/architecture.md`, 2026-12-17, "The memory rise gets a
+//!   floor, IG gets a user-CPU rule with one level per type, and the fit leaves out listed
+//!   abnormal windows"). A rule with a floor decides against the larger of its series' level and
+//!   its floor; an alert-design choice, never fitted. A floor of a rule the table does not hold,
+//!   of a rule firing below its level, of a rule the experiment does not enable, or that is not
+//!   a number is an error of the run. Without the table, no rule has a floor.
 //! - A normal state row is `rule_level.v1`: `{"rule", "level", "quantile", "points"}`, every
 //!   field required, none other. Its `rule` must be the rule the table assigns to its series
 //!   (`rule_of_series`), whether or not the experiment enables it. A version that is missing,
@@ -47,6 +54,9 @@ pub const INBOUND_GAP: &str = "trace:inbound_gap";
 pub const TIER_SHARE: &str = "trace:tier_share";
 /// Every component type of the dataset that the rules read.
 const ALL_TYPES: &[&str] = &["IG", "MG", "Mysql", "Redis", "Tomcat", "apache"];
+/// Every type but IG, whose user CPU is read in place of its total CPU.
+const NOT_IG_TYPES: &[&str] = &["MG", "Mysql", "Redis", "Tomcat", "apache"];
+const IG_TYPES: &[&str] = &["IG"];
 const JVM_TYPES: &[&str] = &["IG", "MG"];
 const TRACE_TYPES: &[&str] = &["MG", "Tomcat"];
 
@@ -59,6 +69,7 @@ pub enum RuleName {
     TierShareLow,
     MemoryRise,
     NonheapRise,
+    UserCpuHigh,
 }
 
 /// What a rule compares with its level.
@@ -101,12 +112,12 @@ pub struct Rule {
 
 /// The rule table: its one definition in the crate, held equal to the fixture's by the parity
 /// test (`rule_readings.rs`).
-pub const RULES: [Rule; 6] = [
+pub const RULES: [Rule; 7] = [
     Rule {
         name: RuleName::CpuHigh,
         family: "cpu",
         reads: Reads::Kpi("CPU_CPU_CPUCpuUtil"),
-        types: ALL_TYPES,
+        types: NOT_IG_TYPES,
         statistic: Statistic::Value,
         direction: Direction::Above,
     },
@@ -150,6 +161,16 @@ pub const RULES: [Rule; 6] = [
         statistic: Statistic::Rise,
         direction: Direction::Above,
     },
+    // On IG in place of `cpu_high`: total CPU also counts disk waits (2026-12-17). Its level is
+    // fitted once for the type, a concern of the fit only: the row of each IG holds it.
+    Rule {
+        name: RuleName::UserCpuHigh,
+        family: "cpu",
+        reads: Reads::Kpi("CPU_CPU_CPUUserTime"),
+        types: IG_TYPES,
+        statistic: Statistic::Value,
+        direction: Direction::Above,
+    },
 ];
 
 impl RuleName {
@@ -162,6 +183,7 @@ impl RuleName {
             RuleName::TierShareLow => "tier_share_low",
             RuleName::MemoryRise => "memory_rise",
             RuleName::NonheapRise => "nonheap_rise",
+            RuleName::UserCpuHigh => "user_cpu_high",
         }
     }
 
@@ -268,6 +290,8 @@ pub struct RuleLevelsParams {
     /// Tier name to its components, two at least, none in two tiers, each of a type the tier
     /// share reads.
     pub tiers: BTreeMap<String, Vec<String>>,
+    /// The floor of a rule enabled that fires above its level, by rule; empty without the table.
+    pub floors: BTreeMap<RuleName, f64>,
 }
 
 /// The table as written, every value checked by `TryFrom` so that a refusal names its key.
@@ -275,7 +299,8 @@ pub struct RuleLevelsParams {
 #[serde(
     deny_unknown_fields,
     expecting = "rule_levels as a table of normal_state, rules, hold_readings, \
-                 rise_within_minutes, min_calls, pairing_minutes, min_tier_spans and tiers"
+                 rise_within_minutes, min_calls, pairing_minutes, min_tier_spans, tiers and, \
+                 optionally, floors"
 )]
 pub(crate) struct RawRuleLevels {
     normal_state: Json,
@@ -286,15 +311,18 @@ pub(crate) struct RawRuleLevels {
     pairing_minutes: Json,
     min_tier_spans: Json,
     tiers: Json,
+    floors: Option<Json>,
 }
 
 impl TryFrom<RawRuleLevels> for RuleLevelsParams {
     type Error = ParamsError;
 
     fn try_from(raw: RawRuleLevels) -> Result<Self, ParamsError> {
+        let rules = rule_names(&raw.rules)?;
         let params = Self {
             normal_state: name(&raw.normal_state, "rule_levels.normal_state")?,
-            rules: rule_names(&raw.rules)?,
+            floors: floors(raw.floors.as_ref(), &rules)?,
+            rules,
             hold_readings: count(&raw.hold_readings, "rule_levels.hold_readings", 1)?,
             rise_within_minutes: count(
                 &raw.rise_within_minutes,
@@ -336,7 +364,60 @@ fn rule_names(value: &Json) -> Result<Vec<RuleName>, ParamsError> {
     Ok(rules)
 }
 
+/// The floors written, none without the table: each of a rule of the table firing above its
+/// level and enabled, a number. JSON holds no NaN nor infinity (the replayer refuses them in an
+/// experiment file, serde_json in a message): a number read is finite.
+pub(crate) fn floors(
+    value: Option<&Json>,
+    enabled: &[RuleName],
+) -> Result<BTreeMap<RuleName, f64>, ParamsError> {
+    let Some(value) = value else {
+        return Ok(BTreeMap::new());
+    };
+    let table = value
+        .as_object()
+        .ok_or_else(|| ParamsError::RuleLevelsFloorsForm(value.to_string()))?;
+    table
+        .iter()
+        .map(|(name, floor)| {
+            let rule = floor_rule(name, enabled)?;
+            let floor = floor.as_f64().ok_or_else(|| ParamsError::RuleLevelsFloor {
+                rule: rule.name(),
+                found: floor.to_string(),
+            })?;
+            Ok((rule, floor))
+        })
+        .collect()
+}
+
+/// The rule of the floor named `name`: a rule of the table firing above its level, enabled.
+fn floor_rule(name: &str, enabled: &[RuleName]) -> Result<RuleName, ParamsError> {
+    let rule = RuleName::of(name)
+        .filter(|rule| rule.rule().direction == Direction::Above)
+        .ok_or_else(|| ParamsError::RuleLevelsFloorRule {
+            found: Json::from(name).to_string(),
+            accepted: RULES
+                .iter()
+                .filter(|rule| rule.direction == Direction::Above)
+                .map(|rule| rule.name.name())
+                .collect::<Vec<_>>()
+                .join(", "),
+        })?;
+    if enabled.contains(&rule) {
+        Ok(rule)
+    } else {
+        Err(ParamsError::RuleLevelsFloorNotEnabled(rule.name()))
+    }
+}
+
 impl RuleLevelsParams {
+    /// The level `rule` decides against: its series' fitted `level`, or its floor when larger.
+    pub(crate) fn threshold(&self, rule: RuleName, level: f64) -> f64 {
+        self.floors
+            .get(&rule)
+            .map_or(level, |floor| level.max(*floor))
+    }
+
     /// Every member of a tier is of a type the tier share reads: its readings and its levels
     /// are those of such components only.
     fn check_tier_types(&self) -> Result<(), ParamsError> {
@@ -526,6 +607,7 @@ pub(crate) mod tests {
 
     pub(crate) const VERSION: &str = "rule-levels-test-v1";
     pub(crate) const CPU_UTIL: &str = "OSLinux-CPU_CPU_CPUCpuUtil";
+    pub(crate) const USER_CPU: &str = "OSLinux-CPU_CPU_CPUUserTime";
     pub(crate) const NOCACHE: &str = "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc";
     pub(crate) const JVM_CPU: &str = "JVM-Operating System_7779_JVM_JVM_CPULoad";
     pub(crate) const NONHEAP: &str = "JVM-Memory_7778_JVM_Memory_NoHeapMemoryUsed";
@@ -535,7 +617,7 @@ pub(crate) mod tests {
         json!({
             "normal_state": VERSION,
             "rules": ["cpu_high", "jvm_cpu_high", "inbound_gap_high", "tier_share_low",
-                      "memory_rise", "nonheap_rise"],
+                      "memory_rise", "nonheap_rise", "user_cpu_high"],
             "hold_readings": 3, "rise_within_minutes": 5, "min_calls": 10,
             "pairing_minutes": 10, "min_tier_spans": 20,
             "tiers": {"MG": ["MG01", "MG02"],
@@ -561,6 +643,7 @@ pub(crate) mod tests {
                         .to_vec(),
                 ),
             ]),
+            floors: BTreeMap::new(),
         }
     }
 
@@ -604,6 +687,7 @@ pub(crate) mod tests {
             "tier_share_low",
             "memory_rise",
             "nonheap_rise",
+            "user_cpu_high",
         ];
         assert_eq!(names, expected);
         for rule in RULES {
@@ -655,6 +739,13 @@ pub(crate) mod tests {
             rule_of_series(component, series).map(|rule| rule.name.name())
         };
         assert_eq!(assigned("Mysql01", CPU_UTIL), Some("cpu_high"));
+        assert_eq!(
+            assigned("IG01", CPU_UTIL),
+            None,
+            "user CPU in its place on IG"
+        );
+        assert_eq!(assigned("IG02", USER_CPU), Some("user_cpu_high"));
+        assert_eq!(assigned("Tomcat01", USER_CPU), None, "IG only");
         assert_eq!(assigned("IG02", JVM_CPU), Some("jvm_cpu_high"));
         assert_eq!(assigned("Tomcat01", JVM_CPU), None, "IG and MG only");
         assert_eq!(assigned("MG01", INBOUND_GAP), Some("inbound_gap_high"));
@@ -751,7 +842,7 @@ pub(crate) mod tests {
         assert_eq!(
             message,
             "rule_levels.rules names \"cpu_hihg\": expected one of cpu_high, jvm_cpu_high, \
-             inbound_gap_high, tier_share_low, memory_rise, nonheap_rise"
+             inbound_gap_high, tier_share_low, memory_rise, nonheap_rise, user_cpu_high"
         );
         let message = refusal(&with_key("rules", Some(json!(["cpu_high", 3]))));
         assert!(
@@ -795,7 +886,7 @@ pub(crate) mod tests {
             let message = refusal(&with_rule_levels(table));
             let expected = "expected rule_levels as a table of normal_state, rules, \
                             hold_readings, rise_within_minutes, min_calls, pairing_minutes, \
-                            min_tier_spans and tiers";
+                            min_tier_spans, tiers and, optionally, floors";
             assert!(message.ends_with(expected), "{message}");
         }
     }
@@ -878,6 +969,73 @@ pub(crate) mod tests {
         );
         section["rule_levels"]["rules"] = json!(["cpu_high"]);
         assert!(read(&section).is_some(), "nonheap_rise not enabled");
+    }
+
+    // The floors.
+
+    #[test]
+    fn the_floors_are_read_by_rule_and_none_without_their_table() {
+        let floors = json!({"memory_rise": 2.0, "user_cpu_high": 30});
+        let floored = read(&with_key("floors", Some(floors))).unwrap();
+        let expected = BTreeMap::from([(RuleName::MemoryRise, 2.0), (RuleName::UserCpuHigh, 30.0)]);
+        assert_eq!(floored.floors, expected);
+        let none = read(&with_rule_levels(rule_levels_table())).unwrap();
+        assert_eq!(none.floors, BTreeMap::new());
+        let empty = read(&with_key("floors", Some(json!({})))).unwrap();
+        assert_eq!(empty, none, "an empty table is no floor");
+    }
+
+    #[test]
+    fn a_floor_of_a_rule_not_firing_above_or_not_enabled_is_refused_naming_it() {
+        let above = "expected a rule of the table firing above its level, one of cpu_high, \
+                     jvm_cpu_high, inbound_gap_high, memory_rise, nonheap_rise, user_cpu_high";
+        let message = refusal(&with_key("floors", Some(json!({"memory_rse": 2.0}))));
+        assert_eq!(
+            message,
+            format!("rule_levels.floors names \"memory_rse\": {above}")
+        );
+        let message = refusal(&with_key("floors", Some(json!({"tier_share_low": 0.1}))));
+        assert_eq!(
+            message,
+            format!("rule_levels.floors names \"tier_share_low\": {above}")
+        );
+        let mut table = rule_levels_table();
+        table["rules"] = json!(["cpu_high", "nonheap_rise"]);
+        table["floors"] = json!({"nonheap_rise": 1.0, "memory_rise": 2.0});
+        assert_eq!(
+            refusal(&with_rule_levels(table)),
+            "rule_levels.floors names memory_rise, which rule_levels.rules does not enable: \
+             expected a floor of a rule enabled"
+        );
+    }
+
+    #[test]
+    fn a_floor_that_is_not_a_number_or_a_table_of_another_form_is_refused() {
+        // JSON holds no NaN: serde_json writes one as null.
+        for floor in [json!("2.0"), json!(f64::NAN), json!(true)] {
+            let message = refusal(&with_key("floors", Some(json!({"memory_rise": floor}))));
+            let expected = format!("rule_levels.floors.memory_rise = {floor}: expected a number");
+            assert_eq!(message, expected);
+        }
+        for floors in [json!(2.0), json!(["memory_rise"])] {
+            let message = refusal(&with_key("floors", Some(floors.clone())));
+            let expected =
+                format!("rule_levels.floors = {floors}: expected a table of rule names to numbers");
+            assert_eq!(message, expected);
+        }
+    }
+
+    #[test]
+    fn a_rule_decides_against_the_larger_of_its_level_and_its_floor() {
+        let mut params = rule_levels_params();
+        params.floors = BTreeMap::from([(RuleName::MemoryRise, 2.0)]);
+        assert_eq!(params.threshold(RuleName::MemoryRise, 0.5), 2.0);
+        assert_eq!(params.threshold(RuleName::MemoryRise, 3.0), 3.0);
+        assert_eq!(
+            params.threshold(RuleName::NonheapRise, 0.5),
+            0.5,
+            "no floor"
+        );
     }
 
     #[test]

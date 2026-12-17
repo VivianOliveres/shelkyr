@@ -20,7 +20,10 @@
     "Tomcat04"
    ]
   },
-  "relative_tolerance": 1e-09
+  "relative_tolerance": 1e-09,
+  "floors": {
+   "memory_rise": 2.0
+  }
  },
  "rules": [
   {
@@ -28,7 +31,6 @@
    "family": "cpu",
    "series": "CPU_CPU_CPUCpuUtil",
    "types": [
-    "IG",
     "MG",
     "Mysql",
     "Redis",
@@ -95,6 +97,16 @@
     "MG"
    ],
    "statistic": "rise",
+   "direction": "above"
+  },
+  {
+   "name": "user_cpu_high",
+   "family": "cpu",
+   "series": "CPU_CPU_CPUUserTime",
+   "types": [
+    "IG"
+   ],
+   "statistic": "value",
    "direction": "above"
   }
  ],
@@ -166,12 +178,45 @@
    }
   },
   {
+   "component": "Tomcat01",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "payload_kind": "rule_level.v1",
+   "payload": {
+    "rule": "memory_rise",
+    "level": 3.0,
+    "quantile": 0.999,
+    "points": 2880
+   }
+  },
+  {
    "component": "IG01",
    "series": "JVM-Memory_7778_JVM_Memory_NoHeapMemoryUsed",
    "payload_kind": "rule_level.v1",
    "payload": {
     "rule": "nonheap_rise",
     "level": 100000.0,
+    "quantile": 0.999,
+    "points": 2880
+   }
+  },
+  {
+   "component": "IG01",
+   "series": "OSLinux-CPU_CPU_CPUUserTime",
+   "payload_kind": "rule_level.v1",
+   "payload": {
+    "rule": "user_cpu_high",
+    "level": 26.0,
+    "quantile": 0.999,
+    "points": 2880
+   }
+  },
+  {
+   "component": "IG02",
+   "series": "OSLinux-CPU_CPU_CPUUserTime",
+   "payload_kind": "rule_level.v1",
+   "payload": {
+    "rule": "user_cpu_high",
+    "level": 26.0,
     "quantile": 0.999,
     "points": 2880
    }
@@ -183,6 +228,30 @@
    "cmdb_id": "IG01",
    "kpi_name": "JVM-Memory_7778_JVM_Memory_NoHeapMemoryUsed",
    "value": 50000000.0,
+   "event_time_ms": 1614823200000,
+   "available_time_ms": 1614823200000
+  },
+  {
+   "timestamp": 1614823200,
+   "cmdb_id": "IG01",
+   "kpi_name": "OSLinux-CPU_CPU_CPUCpuUtil",
+   "value": 99.0,
+   "event_time_ms": 1614823200000,
+   "available_time_ms": 1614823200000
+  },
+  {
+   "timestamp": 1614823200,
+   "cmdb_id": "IG01",
+   "kpi_name": "OSLinux-CPU_CPU_CPUUserTime",
+   "value": 25.0,
+   "event_time_ms": 1614823200000,
+   "available_time_ms": 1614823200000
+  },
+  {
+   "timestamp": 1614823200,
+   "cmdb_id": "IG02",
+   "kpi_name": "OSLinux-CPU_CPU_CPUUserTime",
+   "value": 26.0,
    "event_time_ms": 1614823200000,
    "available_time_ms": 1614823200000
   },
@@ -228,6 +297,22 @@
   },
   {
    "timestamp": 1614823200,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-CPU_CPU_CPUUserTime",
+   "value": 99.0,
+   "event_time_ms": 1614823200000,
+   "available_time_ms": 1614823200000
+  },
+  {
+   "timestamp": 1614823200,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "value": 40.0,
+   "event_time_ms": 1614823200000,
+   "available_time_ms": 1614823200000
+  },
+  {
+   "timestamp": 1614823200,
    "cmdb_id": "dockerA1",
    "kpi_name": "OSLinux-CPU_CPU_CPUCpuUtil",
    "value": 99.0,
@@ -244,6 +329,30 @@
   },
   {
    "timestamp": 1614823260,
+   "cmdb_id": "IG01",
+   "kpi_name": "OSLinux-CPU_CPU_CPUCpuUtil",
+   "value": 99.0,
+   "event_time_ms": 1614823260000,
+   "available_time_ms": 1614823260000
+  },
+  {
+   "timestamp": 1614823260,
+   "cmdb_id": "IG01",
+   "kpi_name": "OSLinux-CPU_CPU_CPUUserTime",
+   "value": 26.0,
+   "event_time_ms": 1614823260000,
+   "available_time_ms": 1614823260000
+  },
+  {
+   "timestamp": 1614823260,
+   "cmdb_id": "IG02",
+   "kpi_name": "OSLinux-CPU_CPU_CPUUserTime",
+   "value": 25.75,
+   "event_time_ms": 1614823260000,
+   "available_time_ms": 1614823260000
+  },
+  {
+   "timestamp": 1614823260,
    "cmdb_id": "MG01",
    "kpi_name": "JVM-Operating System_7779_JVM_JVM_CPULoad",
    "value": 2.0,
@@ -254,7 +363,7 @@
    "timestamp": 1614823260,
    "cmdb_id": "Redis01",
    "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
-   "value": 10.25,
+   "value": 11.0,
    "event_time_ms": 1614823260000,
    "available_time_ms": 1614823260000
   },
@@ -284,6 +393,22 @@
   },
   {
    "timestamp": 1614823260,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-CPU_CPU_CPUUserTime",
+   "value": 99.0,
+   "event_time_ms": 1614823260000,
+   "available_time_ms": 1614823260000
+  },
+  {
+   "timestamp": 1614823260,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "value": 42.5,
+   "event_time_ms": 1614823260000,
+   "available_time_ms": 1614823260000
+  },
+  {
+   "timestamp": 1614823260,
    "cmdb_id": "dockerA1",
    "kpi_name": "OSLinux-CPU_CPU_CPUCpuUtil",
    "value": 99.0,
@@ -300,6 +425,30 @@
   },
   {
    "timestamp": 1614823320,
+   "cmdb_id": "IG01",
+   "kpi_name": "OSLinux-CPU_CPU_CPUCpuUtil",
+   "value": 99.0,
+   "event_time_ms": 1614823320000,
+   "available_time_ms": 1614823320000
+  },
+  {
+   "timestamp": 1614823320,
+   "cmdb_id": "IG01",
+   "kpi_name": "OSLinux-CPU_CPU_CPUUserTime",
+   "value": 26.5,
+   "event_time_ms": 1614823320000,
+   "available_time_ms": 1614823320000
+  },
+  {
+   "timestamp": 1614823320,
+   "cmdb_id": "IG02",
+   "kpi_name": "OSLinux-CPU_CPU_CPUUserTime",
+   "value": 26.0,
+   "event_time_ms": 1614823320000,
+   "available_time_ms": 1614823320000
+  },
+  {
+   "timestamp": 1614823320,
    "cmdb_id": "MG01",
    "kpi_name": "JVM-Operating System_7779_JVM_JVM_CPULoad",
    "value": 2.0,
@@ -310,7 +459,7 @@
    "timestamp": 1614823320,
    "cmdb_id": "Redis01",
    "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
-   "value": 10.5,
+   "value": 12.0,
    "event_time_ms": 1614823320000,
    "available_time_ms": 1614823320000
   },
@@ -332,11 +481,43 @@
   },
   {
    "timestamp": 1614823320,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-CPU_CPU_CPUUserTime",
+   "value": 99.0,
+   "event_time_ms": 1614823320000,
+   "available_time_ms": 1614823320000
+  },
+  {
+   "timestamp": 1614823320,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "value": 43.0,
+   "event_time_ms": 1614823320000,
+   "available_time_ms": 1614823320000
+  },
+  {
+   "timestamp": 1614823320,
    "cmdb_id": "dockerA1",
    "kpi_name": "OSLinux-CPU_CPU_CPUCpuUtil",
    "value": 99.0,
    "event_time_ms": 1614823320000,
    "available_time_ms": 1614823320000
+  },
+  {
+   "timestamp": 1614823380,
+   "cmdb_id": "IG01",
+   "kpi_name": "OSLinux-CPU_CPU_CPUUserTime",
+   "value": 27.0,
+   "event_time_ms": 1614823380000,
+   "available_time_ms": 1614823380000
+  },
+  {
+   "timestamp": 1614823380,
+   "cmdb_id": "IG02",
+   "kpi_name": "OSLinux-CPU_CPU_CPUUserTime",
+   "value": 26.0,
+   "event_time_ms": 1614823380000,
+   "available_time_ms": 1614823380000
   },
   {
    "timestamp": 1614823380,
@@ -350,7 +531,7 @@
    "timestamp": 1614823380,
    "cmdb_id": "Redis01",
    "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
-   "value": 10.25,
+   "value": 11.5,
    "event_time_ms": 1614823380000,
    "available_time_ms": 1614823380000
   },
@@ -361,6 +542,14 @@
    "value": 79.9,
    "event_time_ms": 1614823380000,
    "available_time_ms": 1614823380000
+  },
+  {
+   "timestamp": 1614823440,
+   "cmdb_id": "IG01",
+   "kpi_name": "OSLinux-CPU_CPU_CPUUserTime",
+   "value": 25.5,
+   "event_time_ms": 1614823440000,
+   "available_time_ms": 1614823440000
   },
   {
    "timestamp": 1614823440,
@@ -390,7 +579,7 @@
    "timestamp": 1614823680,
    "cmdb_id": "Redis01",
    "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
-   "value": 10.75,
+   "value": 13.5,
    "event_time_ms": 1614823680000,
    "available_time_ms": 1614823680000
   },
@@ -414,7 +603,7 @@
    "timestamp": 1614824040,
    "cmdb_id": "Redis01",
    "kpi_name": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
-   "value": 11.0,
+   "value": 20.0,
    "event_time_ms": 1614824040000,
    "available_time_ms": 1614824040000
   }
@@ -2489,39 +2678,39 @@
    "component": "Redis01",
    "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
    "at_ms": 1614823260000,
-   "value": 10.25,
-   "statistic": 0.25
+   "value": 11.0,
+   "statistic": 1.0
   },
   {
    "rule": "memory_rise",
    "component": "Redis01",
    "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
    "at_ms": 1614823320000,
-   "value": 10.5,
-   "statistic": 0.5
+   "value": 12.0,
+   "statistic": 2.0
   },
   {
    "rule": "memory_rise",
    "component": "Redis01",
    "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
    "at_ms": 1614823380000,
-   "value": 10.25,
-   "statistic": 0.25
+   "value": 11.5,
+   "statistic": 1.5
   },
   {
    "rule": "memory_rise",
    "component": "Redis01",
    "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
    "at_ms": 1614823680000,
-   "value": 10.75,
-   "statistic": 0.5
+   "value": 13.5,
+   "statistic": 2.0
   },
   {
    "rule": "memory_rise",
    "component": "Redis01",
    "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
    "at_ms": 1614824040000,
-   "value": 11.0,
+   "value": 20.0,
    "statistic": null
   },
   {
@@ -2539,6 +2728,30 @@
    "at_ms": 1614823260000,
    "value": 30.0,
    "statistic": 20.0
+  },
+  {
+   "rule": "memory_rise",
+   "component": "Tomcat01",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "at_ms": 1614823200000,
+   "value": 40.0,
+   "statistic": null
+  },
+  {
+   "rule": "memory_rise",
+   "component": "Tomcat01",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "at_ms": 1614823260000,
+   "value": 42.5,
+   "statistic": 2.5
+  },
+  {
+   "rule": "memory_rise",
+   "component": "Tomcat01",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "at_ms": 1614823320000,
+   "value": 43.0,
+   "statistic": 3.0
   },
   {
    "rule": "nonheap_rise",
@@ -2675,6 +2888,78 @@
    "at_ms": 1614823740000,
    "value": 0.1,
    "statistic": 0.1
+  },
+  {
+   "rule": "user_cpu_high",
+   "component": "IG01",
+   "series": "OSLinux-CPU_CPU_CPUUserTime",
+   "at_ms": 1614823200000,
+   "value": 25.0,
+   "statistic": 25.0
+  },
+  {
+   "rule": "user_cpu_high",
+   "component": "IG01",
+   "series": "OSLinux-CPU_CPU_CPUUserTime",
+   "at_ms": 1614823260000,
+   "value": 26.0,
+   "statistic": 26.0
+  },
+  {
+   "rule": "user_cpu_high",
+   "component": "IG01",
+   "series": "OSLinux-CPU_CPU_CPUUserTime",
+   "at_ms": 1614823320000,
+   "value": 26.5,
+   "statistic": 26.5
+  },
+  {
+   "rule": "user_cpu_high",
+   "component": "IG01",
+   "series": "OSLinux-CPU_CPU_CPUUserTime",
+   "at_ms": 1614823380000,
+   "value": 27.0,
+   "statistic": 27.0
+  },
+  {
+   "rule": "user_cpu_high",
+   "component": "IG01",
+   "series": "OSLinux-CPU_CPU_CPUUserTime",
+   "at_ms": 1614823440000,
+   "value": 25.5,
+   "statistic": 25.5
+  },
+  {
+   "rule": "user_cpu_high",
+   "component": "IG02",
+   "series": "OSLinux-CPU_CPU_CPUUserTime",
+   "at_ms": 1614823200000,
+   "value": 26.0,
+   "statistic": 26.0
+  },
+  {
+   "rule": "user_cpu_high",
+   "component": "IG02",
+   "series": "OSLinux-CPU_CPU_CPUUserTime",
+   "at_ms": 1614823260000,
+   "value": 25.75,
+   "statistic": 25.75
+  },
+  {
+   "rule": "user_cpu_high",
+   "component": "IG02",
+   "series": "OSLinux-CPU_CPU_CPUUserTime",
+   "at_ms": 1614823320000,
+   "value": 26.0,
+   "statistic": 26.0
+  },
+  {
+   "rule": "user_cpu_high",
+   "component": "IG02",
+   "series": "OSLinux-CPU_CPU_CPUUserTime",
+   "at_ms": 1614823380000,
+   "value": 26.0,
+   "statistic": 26.0
   }
  ],
  "decisions": [
@@ -2693,10 +2978,24 @@
    "at_ms": 1614823320000
   },
   {
+   "rule": "memory_rise",
+   "family": "memory",
+   "component": "Tomcat01",
+   "series": "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc",
+   "at_ms": 1614823320000
+  },
+  {
    "rule": "jvm_cpu_high",
    "family": "cpu",
    "component": "MG01",
    "series": "JVM-Operating System_7779_JVM_JVM_CPULoad",
+   "at_ms": 1614823380000
+  },
+  {
+   "rule": "user_cpu_high",
+   "family": "cpu",
+   "component": "IG01",
+   "series": "OSLinux-CPU_CPU_CPUUserTime",
    "at_ms": 1614823380000
   },
   {

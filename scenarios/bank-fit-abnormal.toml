@@ -1,0 +1,41 @@
+# Abnormal windows of the normal period of the train days: unlabelled faults seen in one
+# component's telemetry, written by hand. See .claude/decisions/architecture.md, 2026-12-17,
+# "The memory rise gets a floor, IG gets a user-CPU rule with one level per type, and the fit
+# leaves out listed abnormal windows". Read and checked by pipelines/src/ml/abnormal_windows.py.
+#
+# Read by the fit step only (pipelines/src/steps/fit_rule_levels.py): it removes each window
+# from the normal period of ITS component, and of no other, before fitting any level, so that a
+# level is not placed on a fault. It is never read by the scoring: a detection inside one of
+# these windows stays a false positive. This is not the exclusion list
+# (scenarios/bank-exclusions.toml, the unlabelled user-facing failures the scoring leaves out),
+# and it never widens it. No publishing code and no Rust service reads this file.
+#
+# Each entry: `id`; `component`, a cmdb_id; `start` and `end`, with their UTC offset, both
+# included (times here are UTC+8, the dataset's local time); `reason`, one line. A window lies
+# on a train day only (DAY_ROLES in pipelines/src/scoring/day_roles.py).
+#
+# The three IG02 CPU episodes were found by the IG study of 2026-12-17 (scratch ig-rules/,
+# s04 and s06; bounds of s08) and checked against the container metrics of IG01 and IG02: each
+# window starts one minute before the first abnormal reading and ends on a reading back at
+# level. IG01 stays flat in all three.
+
+[[window]]
+id = "ig02-2021-03-05-0354"
+component = "IG02"
+start = 2021-03-05T03:54:00+08:00
+end = 2021-03-05T04:07:00+08:00
+reason = "JVM CPU load 41-75 from 03:55, then CPU and user CPU 87-100 % 04:00-04:05; no label, no exclusion"
+
+[[window]]
+id = "ig02-2021-03-05-1001"
+component = "IG02"
+start = 2021-03-05T10:01:00+08:00
+end = 2021-03-05T10:14:00+08:00
+reason = "JVM CPU load 42-74 from 10:02, then user CPU 59-100 % 10:07-10:12 and CPU 60-100 % 10:08-10:12; no label, no exclusion"
+
+[[window]]
+id = "ig02-2021-03-05-1924"
+component = "IG02"
+start = 2021-03-05T19:24:00+08:00
+end = 2021-03-05T19:30:00+08:00
+reason = "CPU 36-53 % 19:25-19:29 with user CPU and JVM CPU load flat; no label, no exclusion"

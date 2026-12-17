@@ -383,6 +383,20 @@ pub enum ParamsError {
     RuleLevelsUnknownRule { found: String, accepted: String },
     #[error("rule_levels.rules names {0} twice: expected each rule once")]
     RuleLevelsRuleTwice(&'static str),
+    #[error("rule_levels.floors = {0}: expected a table of rule names to numbers")]
+    RuleLevelsFloorsForm(String),
+    #[error(
+        "rule_levels.floors names {found}: expected a rule of the table firing above its level, \
+         one of {accepted}"
+    )]
+    RuleLevelsFloorRule { found: String, accepted: String },
+    #[error(
+        "rule_levels.floors names {0}, which rule_levels.rules does not enable: expected a floor \
+         of a rule enabled"
+    )]
+    RuleLevelsFloorNotEnabled(&'static str),
+    #[error("rule_levels.floors.{rule} = {found}: expected a number")]
+    RuleLevelsFloor { rule: &'static str, found: String },
     #[error(
         "rule_levels.tiers.{tier} holds {component}, of a type the tier share does not read: \
          expected components of the types {types}"

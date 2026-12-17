@@ -22,6 +22,11 @@ What a detector reads offline is held the same way: the step that fits a normal 
 the rule levels (`steps.fit_rule_levels`) fits them on the normal period, so it reads both,
 through their readers only; the rule definitions it shares with the detector's parity fixture
 (`ml.rule_features`) reach neither.
+
+The fit-only list of abnormal windows (`scenarios/bank-fit-abnormal.toml`) is the reverse: the
+fit of the rule levels reads it, through its reader `ml.abnormal_windows` only, and no module
+of the scoring or of the replayer (its entry point included) reaches the reader or names the
+file, so a detection inside such a window stays a false positive.
 """
 
 import ast
@@ -47,6 +52,8 @@ ENTRY_POINT = "replayer.__main__"  # binds the scoring: the one module allowed t
 LABEL_READER = "scoring.labels"
 EXCLUSION_READER = "scoring.exclusions"
 READERS = frozenset({LABEL_READER, EXCLUSION_READER})
+FIT_ONLY_READER = "ml.abnormal_windows"
+FIT_ONLY_TEXT = "bank-fit-abnormal"
 
 
 def _source(module: str, root: Path) -> Path | None:
@@ -107,11 +114,32 @@ def label_references(modules: dict[str, Path]) -> list[str]:
     return problems
 
 
-def replayer_modules() -> list[str]:
+def fit_only_references(modules: dict[str, Path]) -> list[str]:
+    """The modules of `modules` that are the abnormal window reader or name its file."""
+    problems = [f"{FIT_ONLY_READER} is imported" for _ in {FIT_ONLY_READER} & modules.keys()]
+    for module, path in sorted(modules.items()):
+        constants = (
+            node
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        )
+        problems += [
+            f"{module}:{node.lineno} names '{FIT_ONLY_TEXT}'"
+            for node in constants
+            if FIT_ONLY_TEXT in node.value
+        ]
+    return problems
+
+
+def package_modules(package: str, root: Path = SRC) -> list[str]:
     return sorted(
-        ".".join(path.relative_to(SRC).with_suffix("").parts).removesuffix(".__init__")
-        for path in (SRC / "replayer").rglob("*.py")
+        ".".join(path.relative_to(root).with_suffix("").parts).removesuffix(".__init__")
+        for path in (root / package).rglob("*.py")
     )
+
+
+def replayer_modules() -> list[str]:
+    return package_modules("replayer")
 
 
 def publishing_modules() -> list[str]:
@@ -176,6 +204,38 @@ def test_rule_level_fit_reaches_the_labels_only_through_their_readers():
     assert label_references(without_readers) == []
 
 
+def test_scoring_and_replayer_never_reach_the_fit_only_abnormal_windows():
+    closure = project_closure(package_modules("scoring") + replayer_modules())
+
+    # Every scoring module and the replayer's entry point are walked: the check is not vacuous.
+    assert {"scoring.detection", "scoring.exclusions", ENTRY_POINT} <= closure.keys()
+    assert fit_only_references(closure) == []
+
+
+def test_rule_level_fit_reaches_the_abnormal_windows_only_through_their_reader():
+    with_reader = project_closure(["steps.fit_rule_levels"])
+    without_reader = project_closure(
+        ["steps.fit_rule_levels"], excluded=frozenset({FIT_ONLY_READER})
+    )
+
+    assert f"{FIT_ONLY_READER} is imported" in fit_only_references(with_reader)
+    assert any(f"{FIT_ONLY_READER}:" in found for found in fit_only_references(with_reader))
+    assert "ml.rule_features" in without_reader
+    assert fit_only_references(without_reader) == []
+
+
+def test_fit_only_references_with_the_reader_imported_two_levels_down_report_it(planted):
+    closure = planted(helper="from ml import abnormal_windows\n")
+
+    assert f"{FIT_ONLY_READER} is imported" in fit_only_references(closure)
+
+
+def test_fit_only_references_with_the_file_named_report_it(planted):
+    closure = planted(helper='PATH = "scenarios/bank-fit-abnormal.toml"\n')
+
+    assert fit_only_references(closure) == ["replayer.helper:1 names 'bank-fit-abnormal'"]
+
+
 def test_rule_features_import_graph_never_reaches_the_labels():
     closure = project_closure(["ml.rule_features"])
 
@@ -212,7 +272,7 @@ def planted(tmp_path, monkeypatch):
         (package / "publish.py").write_text("from replayer import helper\n")
         for name, source in modules.items():
             (package / f"{name}.py").write_text(source)
-        for name in ("steps", "storage"):
+        for name in ("ml", "steps", "storage"):
             (tmp_path / name).symlink_to(SRC / name)
         return project_closure(["replayer.publish"], root=tmp_path)
 

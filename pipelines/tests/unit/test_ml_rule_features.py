@@ -33,6 +33,7 @@ from ml.rule_features import (
 from storage.datasets import build_frame
 
 CPU = "OSLinux-CPU_CPU_CPUCpuUtil"
+USER_CPU = "OSLinux-CPU_CPU_CPUUserTime"
 JVM_CPU = "JVM-Operating_JVM_JVM_CPULoad"
 NOCACHE = "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc"
 # The experiment whose edge gap and tier share the trace features take their parameters from.
@@ -125,6 +126,27 @@ def test_kpi_readings_keep_the_suffixes_and_types_of_each_rule_only():
     assert found.schema == READINGS_SCHEMA
     # The scan filter keeps the same rows.
     assert frame.filter(kpi_filter())["value"].to_list() == [1.0, 4.0, 6.0]
+
+
+def test_kpi_readings_read_user_cpu_on_ig_and_total_cpu_on_every_other_type():
+    frame = points(
+        [
+            ("IG01", CPU, 0, 1.0),  # cpu_high no longer reads IG
+            ("IG01", USER_CPU, 0, 2.0),
+            ("Tomcat01", USER_CPU, 0, 3.0),  # user_cpu_high reads IG only
+            ("Tomcat01", CPU, 0, 4.0),
+            ("apache01", CPU, 0, 5.0),
+        ]
+    )
+
+    found = kpi_readings(frame)
+
+    assert found.select("rule", "component", "value").rows() == [
+        ("cpu_high", "Tomcat01", 4.0),
+        ("cpu_high", "apache01", 5.0),
+        ("user_cpu_high", "IG01", 2.0),
+    ]
+    assert frame.filter(kpi_filter())["value"].to_list() == [2.0, 4.0, 5.0]
 
 
 def test_kpi_readings_drop_non_finite_values_and_sort_by_time():
@@ -323,7 +345,7 @@ def test_decisions_of_a_value_rule_need_three_readings_at_or_above_the_level():
     gapped = [0, 1, 2, 3, 4, 30, 90, 91]  # the time between readings does not matter
     rows = [("cpu_high", "Tomcat01", CPU, m, v) for m, v in zip(gapped, values, strict=True)]
 
-    found = decisions(readings(rows), levels([("Tomcat01", CPU, 10.0)]))
+    found = decisions(readings(rows), levels([("Tomcat01", CPU, 10.0)]), {})
 
     assert minutes(found) == [90, 91]
     assert found.select("rule", "family").unique().rows() == [("cpu_high", "cpu")]
@@ -333,7 +355,7 @@ def test_decisions_of_a_below_rule_need_three_readings_at_or_below_the_level():
     values = [0.2, 0.1, 0.1, 0.1, 0.3, 0.05]
     rows = [("tier_share_low", "MG01", TIER_SHARE, m, v) for m, v in enumerate(values)]
 
-    found = decisions(readings(rows), levels([("MG01", TIER_SHARE, 0.1)]))
+    found = decisions(readings(rows), levels([("MG01", TIER_SHARE, 0.1)]), {})
 
     assert minutes(found) == [3]
     assert found["family"].to_list() == ["network"]
@@ -343,7 +365,7 @@ def test_decisions_of_a_rise_rule_need_one_rise_at_or_above_the_level():
     values = [10.0, 12.0, 11.0, 15.0]  # rises: none, 2, 1, 5
     rows = [("memory_rise", "Redis01", NOCACHE, m, v) for m, v in enumerate(values)]
 
-    found = decisions(readings(rows), levels([("Redis01", NOCACHE, 2.0)]))
+    found = decisions(readings(rows), levels([("Redis01", NOCACHE, 2.0)]), {})
 
     assert minutes(found) == [1, 3]
     assert found["family"].to_list() == ["memory", "memory"]
@@ -359,15 +381,66 @@ def test_decisions_count_the_readings_of_each_component_apart_on_one_series_name
     ]
     levels_both = levels([("Tomcat01", CPU, 10.0), ("Tomcat02", CPU, 10.0)])
 
-    assert decisions(readings(rows), levels_both).is_empty()
+    assert decisions(readings(rows), levels_both, {}).is_empty()
 
 
 def test_decisions_of_a_series_without_a_level_are_none_and_levels_are_per_series():
     rows = [("cpu_high", c, CPU, m, 50.0) for c in ("Tomcat01", "Tomcat02") for m in range(3)]
 
-    found = decisions(readings(rows), levels([("Tomcat02", CPU, 10.0)]))
+    found = decisions(readings(rows), levels([("Tomcat02", CPU, 10.0)]), {})
 
     assert found.select("component").unique().rows() == [("Tomcat02",)]
+
+
+def test_decisions_of_a_floored_rule_compare_with_the_larger_of_its_level_and_floor():
+    # Redis01: level 0.5 under the floor 2; rises none, 1 (above the level, under the floor),
+    # 2 (the floor), 1.5. Tomcat01: level 3 above the floor; rises none, 2.5, 3.
+    rows = [
+        ("memory_rise", "Redis01", NOCACHE, m, v) for m, v in enumerate([10.0, 11.0, 12.0, 11.5])
+    ] + [("memory_rise", "Tomcat01", NOCACHE, m, v) for m, v in enumerate([40.0, 42.5, 43.0])]
+    floored = levels([("Redis01", NOCACHE, 0.5), ("Tomcat01", NOCACHE, 3.0)])
+
+    found = decisions(readings(rows), floored, {"memory_rise": 2.0})
+
+    assert found.select("component", "at").rows() == [
+        ("Redis01", minute(2)),
+        ("Tomcat01", minute(2)),
+    ]
+
+
+def test_decisions_of_a_floored_value_rule_hold_the_larger_of_level_and_floor():
+    values = [50.0, 50.0, 60.0, 60.0, 60.0]
+    rows = [("cpu_high", "Tomcat01", CPU, m, v) for m, v in enumerate(values)]
+
+    found = decisions(readings(rows), levels([("Tomcat01", CPU, 10.0)]), {"cpu_high": 60.0})
+
+    assert minutes(found) == [4]
+
+
+def test_decisions_floor_only_the_rule_it_names():
+    rows = [("memory_rise", "Redis01", NOCACHE, m, v) for m, v in enumerate([10.0, 11.0])]
+
+    found = decisions(readings(rows), levels([("Redis01", NOCACHE, 0.5)]), {"nonheap_rise": 5.0})
+
+    assert minutes(found) == [1]
+
+
+def test_decisions_with_a_floor_of_an_unknown_rule_raise_naming_it():
+    rows = [("memory_rise", "Redis01", NOCACHE, 0, 10.0)]
+
+    with pytest.raises(ValueError, match="'memory_rize'") as refused:
+        decisions(readings(rows), levels([("Redis01", NOCACHE, 0.5)]), {"memory_rize": 2.0})
+
+    # The rules that may have a floor are named: those firing above, not tier_share_low.
+    assert "'memory_rise'" in str(refused.value)
+    assert "'tier_share_low'" not in str(refused.value)
+
+
+def test_decisions_with_a_floor_on_a_below_rule_raise_naming_it():
+    rows = [("tier_share_low", "MG01", TIER_SHARE, 0, 0.1)]
+
+    with pytest.raises(ValueError, match="'tier_share_low'"):
+        decisions(readings(rows), levels([("MG01", TIER_SHARE, 0.1)]), {"tier_share_low": 0.2})
 
 
 # --- The parameters are the detector's ---------------------------------------------------
@@ -387,3 +460,31 @@ def test_trace_parameters_are_those_of_the_frozen_detector_experiment():
 def test_rule_families_are_families_of_the_detector_and_names_are_unique():
     assert {rule.family for rule in rule_features.RULES} == {"cpu", "memory", "network"}
     assert len(rule_features.RULE_BY_NAME) == len(rule_features.RULES)
+
+
+def test_rules_give_each_series_of_a_type_to_one_rule():
+    pairs = [(kind, rule.series) for rule in rule_features.RULES for kind in rule.types]
+
+    assert len(pairs) == len(set(pairs))
+    # No suffix of a rule ends another's on a shared type: a KPI name is read by one rule.
+    for one in rule_features.RULES:
+        for other in rule_features.RULES:
+            shared = set(one.types) & set(other.types)
+            assert one is other or not shared or not one.series.endswith(other.series)
+
+
+def test_rules_read_user_cpu_on_ig_and_total_cpu_on_every_other_type():
+    by_name = rule_features.RULE_BY_NAME
+
+    assert by_name["user_cpu_high"].types == ("IG",)
+    assert by_name["user_cpu_high"].series == "CPU_CPU_CPUUserTime"
+    assert (by_name["user_cpu_high"].family, by_name["user_cpu_high"].statistic) == ("cpu", "value")
+    assert by_name["user_cpu_high"].direction == "above"
+    assert set(by_name["cpu_high"].types) == set(rule_features.ALL_TYPES) - {"IG"}
+
+
+def test_levels_are_one_per_type_for_user_and_jvm_cpu_on_ig_only():
+    pooled = {(rule.name, kind) for rule in rule_features.RULES for kind in rule.pooled_types}
+
+    assert pooled == {("user_cpu_high", "IG"), ("jvm_cpu_high", "IG")}
+    assert all(set(rule.pooled_types) <= set(rule.types) for rule in rule_features.RULES)

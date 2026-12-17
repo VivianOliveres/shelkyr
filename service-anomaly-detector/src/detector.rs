@@ -90,6 +90,9 @@
 //! [detector.rule_levels.tiers]
 //! MG = ["MG01", "MG02"]
 //! Tomcat = ["Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"]
+//!
+//! [detector.rule_levels.floors]
+//! memory_rise = 2.0
 //! ```
 //!
 //! An unknown algorithm, a missing or invalid parameter and an unknown key are errors of the
@@ -98,7 +101,8 @@
 //! files replayed before it existed keep their behaviour (`robust_z.rs`); `[detector.rise]`,
 //! `[detector.min_deviation]`, `[detector.edge_gap]`, `[detector.tier_share]` and
 //! `[detector.log_count_drop]` are optional tables, not defaults, and so is the latter's
-//! `[detector.log_count_drop.gate]`, and `[detector.rule_levels]` (`rule_levels.rs`), beside
+//! `[detector.log_count_drop.gate]`, and `[detector.rule_levels]` (`rule_levels.rs`) with its
+//! `[detector.rule_levels.floors]`, beside
 //! which `families` may be an empty table: the experiment then has no z family. `rise` may also
 //! be an array of such tables, `[[detector.rise]]`, one rule each (`rise.rs`).
 //!

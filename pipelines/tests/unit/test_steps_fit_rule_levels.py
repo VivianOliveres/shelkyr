@@ -4,6 +4,7 @@ Parquet and of the labels under `tmp_path`, and the rows built for `normal_state
 Postgres does with them is held by `tests/integration/test_steps_fit_rule_levels.py`; the
 readings themselves by `test_ml_rule_features.py`."""
 
+import hashlib
 import math
 from datetime import date, datetime, timedelta
 
@@ -14,6 +15,7 @@ from replayer_bronze import at, capture, container, span, write_bronze
 from scoring_labels import label, write_labels
 
 from config import get_config
+from ml.abnormal_windows import AbnormalWindow
 from ml.rule_features import READINGS_SCHEMA, TIER_SHARE
 from steps import fit_rule_levels
 from steps.fit_rule_levels import (
@@ -28,6 +30,7 @@ from steps.fit_rule_levels import (
     main,
     read_normal_period,
     read_readings,
+    removed_readings,
     rule_quantile,
     state_rows,
 )
@@ -36,6 +39,16 @@ from storage.s3_client import MissingPartitionError, S3Client
 D04, D05 = date(2021, 3, 4), date(2021, 3, 5)
 CPU = "OSLinux-CPU_CPU_CPUCpuUtil"
 NOCACHE = "OSLinux-OSLinux_MEMORY_MEMORY_NoCacheMemPerc"
+USER_CPU = "OSLinux-CPU_CPU_CPUUserTime"
+JVM_CPU = "JVM-Operating System_7778_JVM_JVM_CPULoad"
+ABNORMAL = """
+[[window]]
+id = "a-fault"
+component = "IG02"
+start = 2021-03-04T12:00:00+08:00
+end = 2021-03-04T12:10:00+08:00
+reason = "invented"
+"""
 EXCLUSION = """
 [[exclusion]]
 name = "a-failure"
@@ -78,7 +91,7 @@ def levels_of(frame: pl.DataFrame) -> dict[tuple[str, str], tuple[float, int]]:
 def test_fit_levels_take_the_quantile_of_the_values_with_linear_interpolation():
     values = [float(v) for v in range(MIN_READINGS)]  # 0 .. 199
 
-    found = fit_levels(readings("cpu_high", CPU, values), [], 0.9)
+    found = fit_levels(readings("cpu_high", CPU, values), [], (), 0.9)
 
     # position 0.9 x 199 = 179.1: 179 + 0.1 x (180 - 179)
     assert levels_of(found) == {("Tomcat01", CPU): (pytest.approx(179.1), MIN_READINGS)}
@@ -88,7 +101,7 @@ def test_fit_levels_take_the_quantile_of_the_values_with_linear_interpolation():
 def test_fit_levels_of_a_below_rule_take_the_mirror_quantile():
     values = [v / 1000 for v in range(MIN_READINGS)]
 
-    found = fit_levels(readings("tier_share_low", TIER_SHARE, values), [], 0.9)
+    found = fit_levels(readings("tier_share_low", TIER_SHARE, values), [], (), 0.9)
 
     # position 0.1 x 199 = 19.9: (19 + 0.9) / 1000
     assert levels_of(found) == {("Tomcat01", TIER_SHARE): (pytest.approx(0.0199), MIN_READINGS)}
@@ -105,7 +118,7 @@ def test_fit_levels_of_a_rise_rule_fit_the_rises_not_the_values():
     # 5 readings (rises 1 2 3 4, and none for the first)
     values = [float(v) for v in range(MIN_READINGS)]
 
-    found = fit_levels(readings("memory_rise", NOCACHE, values), [], 0.5)
+    found = fit_levels(readings("memory_rise", NOCACHE, values), [], (), 0.5)
 
     assert levels_of(found) == {("Tomcat01", NOCACHE): (5.0, MIN_READINGS - 1)}
 
@@ -116,7 +129,7 @@ def test_fit_levels_leave_out_the_readings_inside_a_window_both_bounds_included(
     values[30] = 2.0
     windows = [(minute(10), minute(20))]
 
-    found = fit_levels(readings("cpu_high", CPU, values), windows, 0.999999)
+    found = fit_levels(readings("cpu_high", CPU, values), windows, (), 0.999999)
 
     assert levels_of(found)[("Tomcat01", CPU)] == (pytest.approx(2.0, rel=1e-3), MIN_READINGS - 11)
 
@@ -131,7 +144,7 @@ def test_fit_levels_need_min_readings_and_min_distinct_values():
         ]
     ).sort("rule", "component", "series", "at")
 
-    found = fit_levels(frame, [], 0.9)
+    found = fit_levels(frame, [], (), 0.9)
 
     assert set(levels_of(found)) == {("Tomcat01", CPU), ("Tomcat04", CPU)}
     assert MIN_DISTINCT == 2
@@ -153,11 +166,134 @@ def test_fit_levels_need_min_normal_points_counted_outside_the_windows():
         .otherwise(pl.col("at"))
     )
 
-    found = fit_levels(shifted.sort("rule", "component", "series", "at"), windows, 0.9)
+    found = fit_levels(shifted.sort("rule", "component", "series", "at"), windows, (), 0.9)
 
     assert {c: n for (c, _s), (_l, n) in levels_of(found).items()} == {
         "Tomcat01": MIN_NORMAL_POINTS
     }
+
+
+def frame_of(*parts: pl.DataFrame) -> pl.DataFrame:
+    return pl.concat(parts).sort("rule", "component", "series", "at")
+
+
+def window(component: str, first: int, last: int) -> AbnormalWindow:
+    """An abnormal window of `component` from minute `first` to minute `last`."""
+    return AbnormalWindow(minute(first), minute(last), component, f"w-{component}", "invented")
+
+
+def test_fit_levels_of_a_pooled_rule_write_the_type_level_in_each_member_row():
+    ig01 = [float(v) for v in range(MIN_READINGS)]  # 0 .. 199
+    ig02 = [float(v) + 1000 for v in range(MIN_READINGS)]  # 1000 .. 1199
+    frame = frame_of(
+        readings("user_cpu_high", USER_CPU, ig01, "IG01"),
+        readings("user_cpu_high", USER_CPU, ig02, "IG02"),
+    )
+
+    found = fit_levels(frame, [], (), 0.5)
+
+    # The 400 values pooled: position 0.5 x 399 = 199.5, between 199 and 1000. Per
+    # component, the levels would be 99.5 and 1099.5.
+    pooled = (pytest.approx(599.5), 2 * MIN_READINGS)
+    assert levels_of(found) == {("IG01", USER_CPU): pooled, ("IG02", USER_CPU): pooled}
+    assert found["rule"].to_list() == ["user_cpu_high", "user_cpu_high"]
+    assert found["quantile"].to_list() == [0.5, 0.5]
+
+
+def test_fit_levels_pool_jvm_cpu_on_ig_but_not_on_mg_nor_another_rule_on_ig():
+    low = [float(v) for v in range(MIN_READINGS)]
+    high = [float(v) + 1000 for v in range(MIN_READINGS)]
+    frame = frame_of(
+        readings("jvm_cpu_high", JVM_CPU, low, "IG01"),
+        readings("jvm_cpu_high", JVM_CPU, high, "IG02"),
+        readings("jvm_cpu_high", JVM_CPU, low, "MG01"),
+        readings("jvm_cpu_high", JVM_CPU, high, "MG02"),
+        readings("memory_rise", NOCACHE, low, "IG01"),  # rises of 5
+        readings("memory_rise", NOCACHE, [2 * v for v in low], "IG02"),  # rises of 10
+    )
+
+    found = levels_of(fit_levels(frame, [], (), 0.5))
+
+    assert found[("IG01", JVM_CPU)] == found[("IG02", JVM_CPU)] == (599.5, 2 * MIN_READINGS)
+    assert found[("MG01", JVM_CPU)] == (99.5, MIN_READINGS)
+    assert found[("MG02", JVM_CPU)] == (1099.5, MIN_READINGS)
+    assert found[("IG01", NOCACHE)] == (5.0, MIN_READINGS - 1)
+    assert found[("IG02", NOCACHE)] == (10.0, MIN_READINGS - 1)
+
+
+def test_fit_levels_of_a_pooled_rule_pool_only_the_members_with_enough_readings():
+    frame = frame_of(
+        readings("user_cpu_high", USER_CPU, [float(v) for v in range(MIN_READINGS)], "IG01"),
+        readings("user_cpu_high", USER_CPU, [float(v) for v in range(MIN_READINGS - 1)], "IG02"),
+    )
+
+    found = fit_levels(frame, [], (), 0.5)
+
+    assert levels_of(found) == {("IG01", USER_CPU): (99.5, MIN_READINGS)}
+
+
+def test_fit_levels_of_a_pooled_rule_count_min_normal_points_over_the_pool():
+    # Each member keeps half the normal points it would need alone; the pool has enough.
+    kept = MIN_NORMAL_POINTS // 2 + 1
+    values = [float(v % 7) for v in range(MIN_READINGS)]
+    frame = frame_of(
+        readings("user_cpu_high", USER_CPU, values, "IG01"),
+        readings("user_cpu_high", USER_CPU, values, "IG02"),
+        readings("cpu_high", CPU, values, "Tomcat01"),
+    )
+
+    found = fit_levels(frame, [(minute(kept), minute(MIN_READINGS))], (), 0.9)
+
+    assert {key: n for key, (_level, n) in levels_of(found).items()} == {
+        ("IG01", USER_CPU): 2 * kept,
+        ("IG02", USER_CPU): 2 * kept,
+    }
+
+
+def test_fit_levels_leave_out_an_abnormal_window_of_its_component_only():
+    values = [1.0] * MIN_READINGS
+    values[10:21] = [1000.0] * 11  # minutes 10 to 20
+    values[30] = 2.0
+    frame = frame_of(
+        readings("cpu_high", CPU, values, "Tomcat01"),
+        readings("cpu_high", CPU, values, "Tomcat02"),
+    )
+
+    found = fit_levels(frame, [], (window("Tomcat01", 10, 20),), 0.999999)
+
+    assert levels_of(found) == {
+        ("Tomcat01", CPU): (pytest.approx(2.0, rel=1e-3), MIN_READINGS - 11),
+        ("Tomcat02", CPU): (pytest.approx(1000.0, rel=1e-3), MIN_READINGS),
+    }
+
+
+def test_fit_levels_leave_out_an_abnormal_window_before_pooling():
+    values = [float(v % 7) for v in range(MIN_READINGS)]
+    spiked = [1000.0 if 10 <= m <= 20 else v for m, v in enumerate(values)]
+    frame = frame_of(
+        readings("user_cpu_high", USER_CPU, values, "IG01"),
+        readings("user_cpu_high", USER_CPU, spiked, "IG02"),
+    )
+
+    found = fit_levels(frame, [], (window("IG02", 10, 20),), 0.999999)
+
+    assert levels_of(found)[("IG01", USER_CPU)] == (pytest.approx(6.0), 2 * MIN_READINGS - 11)
+
+
+def test_removed_readings_count_per_listed_component_the_normal_readings_in_its_windows():
+    values = [float(v % 7) for v in range(MIN_READINGS)]
+    frame = frame_of(
+        readings("cpu_high", CPU, values, "Tomcat01"),
+        readings("memory_rise", NOCACHE, values, "Tomcat01"),
+        readings("cpu_high", CPU, values, "Tomcat02"),  # same minutes, not listed
+    )
+    # Minutes 12 to 20 of Tomcat01, 12 to 14 already out (an incident's window): 6 minutes
+    # of 2 series. IG02 is listed and has no reading.
+    abnormal = (window("Tomcat01", 12, 20), window("IG02", 12, 20))
+
+    removed = removed_readings(frame, [(minute(10), minute(14))], abnormal)
+
+    assert removed == {"IG02": 0, "Tomcat01": 12}
 
 
 def test_is_normal_without_windows_keeps_everything():
@@ -176,7 +312,7 @@ def test_fit_levels_are_sorted_by_component_then_series():
         ]
     ).sort("rule", "component", "series", "at")
 
-    found = fit_levels(frame, [], 0.9)
+    found = fit_levels(frame, [], (), 0.9)
 
     # By series alone, Tomcat01's CPU would come first; by component alone, either.
     assert found.select("component", "series").rows() == [
@@ -303,13 +439,16 @@ def test_fit_counts_count_the_series_of_each_rule_and_the_points():
         schema={"rule": pl.String, "points": pl.UInt32},
     )
 
-    counts = fit_counts(levels)
+    counts = fit_counts(levels, {"IG02": 17, "Tomcat01": 0})
 
     assert counts["series"] == 3
     assert counts["series_cpu_high"] == 2
     assert counts["series_memory_rise"] == 1
     assert counts["series_nonheap_rise"] == 0
+    assert counts["series_user_cpu_high"] == 0
     assert counts["points"] == 35
+    assert counts["abnormal_removed_IG02"] == 17
+    assert counts["abnormal_removed_Tomcat01"] == 0
 
 
 # --- The refusals ---------------------------------------------------------------------
@@ -363,6 +502,9 @@ def test_fit_params_record_what_defines_the_levels(tmp_path, monkeypatch):
     exclusions = tmp_path / "exclusions.toml"
     exclusions.write_text(EXCLUSION, encoding="utf-8")
     monkeypatch.setattr(fit_rule_levels, "exclusions_path", lambda: exclusions)
+    abnormal = tmp_path / "abnormal.toml"
+    abnormal.write_text(ABNORMAL, encoding="utf-8")
+    monkeypatch.setattr(fit_rule_levels, "abnormal_windows_path", lambda: abnormal)
 
     params = fit_rule_levels.fit_params("v1", [D04, D05], 0.99)
 
@@ -372,8 +514,10 @@ def test_fit_params_record_what_defines_the_levels(tmp_path, monkeypatch):
     assert params["days"] == "2021-03-04,2021-03-05"
     assert params["quantile"] == 0.99
     assert params["rules"] == (
-        "cpu_high,jvm_cpu_high,inbound_gap_high,tier_share_low,memory_rise,nonheap_rise"
+        "cpu_high,jvm_cpu_high,inbound_gap_high,tier_share_low,memory_rise,nonheap_rise,"
+        "user_cpu_high"
     )
+    assert params["pooled_levels"] == "jvm_cpu_high=IG;user_cpu_high=IG"
     assert params["tiers"] == "MG=MG01,MG02;Tomcat=Tomcat01,Tomcat02,Tomcat03,Tomcat04"
     assert (params["min_calls"], params["pairing_minutes"], params["min_tier_spans"]) == (
         10,
@@ -388,6 +532,8 @@ def test_fit_params_record_what_defines_the_levels(tmp_path, monkeypatch):
     )
     assert (params["window_before_t0_s"], params["window_after_t0_s"]) == (60.0, 900.0)
     assert len(params["exclusions_sha256"]) == 64
+    assert params["abnormal_windows_sha256"] == hashlib.sha256(abnormal.read_bytes()).hexdigest()
+    assert params["abnormal_windows"] == 1
 
 
 @pytest.mark.parametrize("quantile", ["0.5", "1", "1.5", "0.2"])
@@ -434,6 +580,11 @@ def test_main_dry_run_fits_and_logs_the_counts_but_writes_nothing(tmp_path, monk
     exclusions = tmp_path / "exclusions.toml"
     exclusions.write_text(EXCLUSION, encoding="utf-8")
     monkeypatch.setattr(fit_rule_levels, "exclusions_path", lambda: exclusions)
+    abnormal = tmp_path / "abnormal.toml"
+    # Tomcat01 from 11:00 to 11:09: 10 readings of the normal period.
+    tomcat = ABNORMAL.replace("IG02", "Tomcat01").replace("T12:00", "T11:00")
+    abnormal.write_text(tomcat.replace("T12:10", "T11:09"), encoding="utf-8")
+    monkeypatch.setattr(fit_rule_levels, "abnormal_windows_path", lambda: abnormal)
     monkeypatch.setattr(fit_rule_levels.S3Client, "from_config", lambda config: s3)
     monkeypatch.setattr(fit_rule_levels, "require_shelkyr_endpoints", lambda config: None)
     db = Answers(None)
@@ -445,3 +596,27 @@ def test_main_dry_run_fits_and_logs_the_counts_but_writes_nothing(tmp_path, monk
     # The existence check only: no INSERT, and no transaction (Answers has none).
     assert [params for _, params in db.statements] == [("v1",)]
     assert any("'series': 1" in r and "'series_cpu_high': 1" in r for r in records)
+    assert any("'abnormal_removed_Tomcat01': 10" in r for r in records)
+    assert any("1 abnormal window(s)" in r for r in records)
+
+
+def test_main_with_an_invalid_abnormal_window_file_exits_1_before_reading_bronze(
+    tmp_path, monkeypatch
+):
+    s3 = S3Client.for_directory(tmp_path / "store")  # empty: a read would miss a partition
+    abnormal = tmp_path / "abnormal.toml"
+    abnormal.write_text(ABNORMAL.replace("2021-03-04", "2021-03-09"), encoding="utf-8")
+    monkeypatch.setattr(fit_rule_levels, "abnormal_windows_path", lambda: abnormal)
+    monkeypatch.setattr(fit_rule_levels.S3Client, "from_config", lambda config: s3)
+    monkeypatch.setattr(fit_rule_levels, "require_shelkyr_endpoints", lambda config: None)
+    monkeypatch.setattr(
+        fit_rule_levels.psycopg, "connect", lambda *a, **k: Connection(Answers(None))
+    )
+    records = capture(monkeypatch, fit_rule_levels.logger)
+
+    assert main([*args("2021-03-04", "2021-03-04"), "--dry-run"]) == 1
+
+    refusal = " ".join(records)
+    assert "AbnormalWindowFileError" in refusal
+    assert "2021-03-09 (tuning)" in refusal
+    assert "MissingPartitionError" not in refusal
