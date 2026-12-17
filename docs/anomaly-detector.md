@@ -1004,6 +1004,35 @@ Replayed on the day scenarios, one build (0.1.0+912f1a539699):
   level must hold for 3 readings.
 - The eval days have not been scored with these experiments.
 
+### The floor and the IG rule, measured on 2026-12-17
+
+Experiment `rule-levels-v3` (decision of 2026-12-17 in `.claude/decisions/architecture.md`):
+`rule-levels-v2-memory` with a floor of 2 points under `memory_rise`, `user_cpu_high` in
+place of `cpu_high` on IG with one level for the type, and the levels fitted without three
+unlabelled CPU episodes of `IG02` (`scenarios/bank-fit-abnormal.toml`, normal state
+`rule-levels-train-v3`). One build, `0.1.0+4c36cdba6f66`, on the ten day scenarios. The eval
+days were scored under the owner's grant of 2026-12-17, their second scoring.
+
+| days | score (95% interval) | found | on own component | false positives (per hour) | duplicates | excluded | delay median / p90 |
+|---|---|---|---|---|---|---|---|
+| train | 57.6 (48.6 to 64.3) | 40/43 | 40 | 29 (0.36) | 6 | 18 | 180 / 300 s |
+| tuning | 79.9 (70.4 to 87.8) | 45/50 | 44 | 9 (0.19) | 17 | 19 | 180 / 276 s |
+| eval | 52.3 (43.0 to 61.2) | 38/43 | 38 | 31 (0.53) | 10 | 7 | 180 / 258 s |
+
+The frozen detector, tuned on the tuning days: 36.4, 75.2 and 29.8, with 40/43, 43/50 and
+28/43 found and 48, 11 and 30 false positives.
+
+- Nothing in this experiment was chosen on the eval days. The floor and the IG rule were
+  chosen on the train days with the tuning numbers in view.
+- Missed: train, `MG02` packet loss, `Mysql02` memory, `Tomcat03` disk I/O; tuning,
+  `apache02` packet loss three times, `IG02` packet loss, `Mysql01` memory; eval, two high
+  CPU, one disk I/O, one latency, one packet loss (`MG02` twice, `IG02`, `Mysql02`,
+  `Tomcat03`).
+- The distance to the target is in the false positives: 0.19 an hour on tuning, 0.36 on
+  train (14 of the 29 on 03-05, the day without incident) and 0.53 on eval.
+- `rule-levels-v2` and `rule-levels-v2-memory` cannot be replayed again: their normal state
+  holds `cpu_high` rows for IG, which the rule table no longer assigns.
+
 ### What to read in each result
 
 Beyond the three metrics of rule 6:
