@@ -848,3 +848,48 @@ days on train; the tuning days hold 4 memory and OOM incidents and cannot confir
 Alerts come later (median 180 s against 60 s). The target "every incident found, no false
 positive" is not reached by any method measured: about 41 to 43 of 50 and 10 false
 positives on tuning.
+
+## 2026-12-17: The memory rise gets a floor, IG gets a user-CPU rule with one level per type, and the fit leaves out listed abnormal windows
+
+**Problem**: two offline studies on the replays of `rule-levels-v2-memory` (scratch
+`tomcat-memory-alerts/` and `ig-rules/`, train days to choose, tuning days to check).
+- A 99.9th percentile on a very quiet series is a level too small to matter: `Tomcat04`'s
+  `memory_rise` level is 0.34 points of RAM (27 MB), against rises of 30 points for the
+  high-memory incidents and 3 to 5 for the OOMs. The memory rules add 25 false positives on
+  train and 5 on tuning.
+- A normal period that holds an unlabelled fault gives a level on the fault itself: three
+  CPU episodes on `IG02` (0.4% of its normal readings, all on the 03-05 local day) put
+  its `cpu_high` level at 99.98 against 29.87 on `IG01`, and `jvm_cpu_high` at 74.4 against
+  0.75. `IG02` high CPU is found 0 times out of 5 on its own component.
+**Decided** (proposed by Claude, approved by the owner on 2026-12-17):
+- `memory_rise` fires at the larger of its fitted level and a floor of 2 points, the floor
+  being a key of the experiment file (an alert-design choice, visible there), not a fitted
+  value.
+- On IG, `cpu_high` is replaced by `user_cpu_high`: `CPU_CPU_CPUUserTime` at or above its
+  level for 3 readings. Total CPU also counts disk waits. `user_cpu_high` and
+  `jvm_cpu_high` get on IG one level for the type, fitted on the pooled normal readings of
+  its members, which are twins behind the Apaches.
+- The fit step leaves out of a component's normal period the windows of a hand-written
+  list of abnormal windows (the three `IG02` episodes). The list is read by the fit step
+  only: the scoring does not read it, so a detection there stays a false positive, and the
+  exclusions are not widened (decision of 2026-12-16).
+- Offline estimates: floor, train 54.1 (38/43, 28 FP), tuning 75.9 (43/50, 9 FP); IG rule,
+  train 41.5 (41/43, 45 FP), tuning 75.1 (45/50, 14 FP); against 38.0 and 71.0. The two
+  together are not measured before the replay.
+- The owner grants one scoring of the eval days for this experiment (2026-12-17), their
+  second scoring after the frozen detector's.
+**Rejected**:
+- A floor of 1 point: same tuning result, 4 more train false positives.
+- A hold on the memory rise (8 or 9 false positives fewer, against 16), a longer rise
+  window, a higher quantile, a persistence check, a static memory ceiling: each loses
+  memory incidents or removes less; the injected memory faults fall back within 5 minutes.
+- A hand-set IG level ("user CPU at or above 30%"): same detections, but the JVM level
+  then needs a hand value too, and the cause, a normal period that is not normal, can
+  reach any component.
+- A quantile of 0.995 per type, and a level per type without the cleaning: the level stays
+  inside the episodes (CPU 74.4, user 62.1).
+- A moving threshold (rolling median and MADs, EWMA) on IG: no gain over a static level.
+**Open**: the floor has never met an OOM outside `Tomcat02`, whose level is above it. The
+IG rule was chosen among 160 candidates on 8 incidents, with the tuning numbers in view.
+The `IG02` packet loss of 03-09 moves nothing on IG. No other component's normal period
+has been checked for unlabelled faults.
