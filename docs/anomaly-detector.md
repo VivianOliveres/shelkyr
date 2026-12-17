@@ -1033,6 +1033,55 @@ The frozen detector, tuned on the tuning days: 36.4, 75.2 and 29.8, with 40/43, 
 - `rule-levels-v2` and `rule-levels-v2-memory` cannot be replayed again: their normal state
   holds `cpu_high` rows for IG, which the rule table no longer assigns.
 
+### The last pass before the freeze, measured on 2026-12-17 and 2026-12-18
+
+Three offline studies on the train and tuning days came first (decision of 2026-12-17,
+"The detector gets one last pass", in `.claude/decisions/architecture.md`; the eval days
+were not read):
+
+- **The 38 false positives of `rule-levels-v3`**: 18 look like a labelled incident on every
+  KPI read and no rule tested separates them; 14 go with a parameter; 3 follow a JVM
+  restart; 3 are one event alerted twice on a component. A corroboration module (two rules
+  on a component, or two components of the call path) keeps at most 13 of the 43 train
+  incidents.
+- **Symptoms** (latency and availability per service and per component): about 36 of the 93
+  incidents show beyond chance (48 seen, about 12 expected by chance), 26 of the 35 network
+  faults and 22 of the 58 others. Normal latency has a heavy tail (median 33 ms, mean
+  250 ms, 60-second timeouts): a mean above 500 ms holds on 23% of normal minutes. A
+  symptom-only detector scores -44.3 and -10.8 with hand values on the user side, 16.9 and
+  3.9 with each series against its own 99.9th percentile. The labelled incidents are
+  resource faults on one instance of a redundant tier; most reach no user-facing signal.
+- **The candidates of the last pass**, each alone and combined, with the range in which
+  each hand value works.
+
+Experiment `rule-levels-v4`: `rule-levels-v3` with one episode per component, a gap floor of
+500 ms, the tier share at a static level of 0.05, a non-heap floor of 2 MB, the memory
+rules silent for 60 minutes after a JVM restart, and a share drop rule on the Apaches
+(normal state `rule-levels-train-v4`). One build, `0.1.0+8b773bf4215d`, on the seven day
+scenarios of the train and tuning days. The replays give the offline estimates exactly.
+
+| days | score (95% interval) | found | on own component | false positives (per hour) | duplicates | excluded | delay median / p90 |
+|---|---|---|---|---|---|---|---|
+| train | 70.2 (63.2 to 75.0) | 41/43 | 41 | 20 (0.25) | 1 | 12 | 180 / 300 s |
+| tuning | 83.8 (75.9 to 89.9) | 46/50 | 45 | 7 (0.15) | 10 | 17 | 180 / 270 s |
+
+Against `rule-levels-v3`: 57.6 (40/43, 29 false positives) and 79.9 (45/50, 9). The
+intervals overlap on both roles.
+
+- Gained: `MG02` packet loss of 03-07 (the static share level; the fitted one was 0) and
+  `apache02` latency of 03-10 07:19 (the Apache share drop). Nothing is lost.
+- Missed: train, `Mysql02` memory and `Tomcat03` disk I/O; tuning, `apache02` packet loss
+  twice, `IG02` packet loss, `Mysql01` memory. Two of the six show on no signal tested.
+- The distance to the target: 2 and 4 incidents missed, 20 and 7 false positives; 16 of the
+  20 on train are of the kind no rule separates from a labelled incident (10 of the 20 are
+  on 03-05).
+- The gap floor and the Apache rule were chosen with the tuning days in view: without them
+  tuning was estimated at 79.9 (44/50). The restart silence rests on one event.
+- The eval days were not scored with this experiment.
+- `rule-levels-v3` and earlier cannot be replayed again: the tier share now needs its
+  static level.
+- The detector is frozen on `rule-levels-v4`; the explainer is next.
+
 ### What to read in each result
 
 Beyond the three metrics of rule 6:
