@@ -495,3 +495,22 @@ the owner's):
 **Open**: which of the three waits the end-to-end stage keeps (the owner's call, after the
 tuning days). With a 10-minute wait the evidence of an incident can hold the start of the
 next one: incidents can be 11 minutes apart.
+
+## 2026-12-18: An invalid candidate is right on no element
+
+**Problem**: rule 9 of the `rca-evaluation` skill says a candidate that names a component or
+a reason outside the closed lists is invalid, counted and never mapped, but not what it
+scores. The telemetry holds four nodes that never carry a label (`dockerA1-2`,
+`dockerB1-2`), so an explainer can name one. The review of `b30a927` raised it as a metric
+definition.
+**Decided** (proposed by Claude, approved by the owner on 2026-12-18): an invalid candidate
+is right on no element, its valid elements included, and keeps its rank among the three.
+The count of invalid candidates is reported. It is what `scoring.root_cause` already does.
+**Rejected**:
+- Credit for the elements that are on their lists: a second rule for one case, and no
+  pressure to answer inside the lists, which a rules explainer always can.
+- Mapping a docker host to a labelled component in the scoring (the owner's question): a
+  docker host is a node of its own, with its own spans and container metrics, and no
+  document links it to a labelled component; a mapping would be a guess that turns a wrong
+  answer into a right one. Following the call graph from a docker host to the component
+  at fault is the explainer's work and is scored as such.

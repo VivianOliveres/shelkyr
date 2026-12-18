@@ -150,7 +150,8 @@ of rule 6, which stay: the score does not say which of them moved.
 component (exact), reason (exact, from the closed list), time (within one minute of t0, as
 OpenRCA does). Report each element alone and all three together, at top-1 and top-k for
 the k the explainer outputs. An explanation that names a component or a reason outside the
-known lists is invalid: count it, do not map it to the nearest value.
+known lists is invalid: count it, do not map it to the nearest value. It is right on no
+element (`.claude/decisions/evaluation.md`, 2026-12-18).
 
 **10. Measure the stages separately, then end to end.** The explainer is scored twice: on
 every incident with a detection supplied at t0 (what it can do), and on the detector's real
