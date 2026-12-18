@@ -63,6 +63,13 @@ REGISTRY: tuple[ParameterBinding, ...] = (
     ParameterBinding(
         "NAB false positive weight", "scoring.detection", "NAB_A_FP", ("scoring.calibrate_nab",)
     ),
+    # The explainer's scoring: the command shows top-1 and top-k, and offers the three waits.
+    ParameterBinding(
+        "root-cause top-k", "scoring.root_cause", "TOP_K", ("scoring.explainer_result",)
+    ),
+    ParameterBinding(
+        "explainer waits", "scoring.supplied_trigger", "WAITS", ("scoring.explainer_result",)
+    ),
     # The scenario parameters: the catalogue states them in its header.
     *(
         ParameterBinding(

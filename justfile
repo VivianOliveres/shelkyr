@@ -44,6 +44,10 @@ replay-scenarios experiment +scenarios:
 aggregate experiment +args:
     experiment="$(realpath -- {{quote(experiment)}})" && cd pipelines/src && uv run python -m scoring.aggregate "$experiment" {{args}}
 
+# Score the root-cause explainer on a trigger supplied at each incident's t0, offline and label-aware: `just score-explainer tuning --wait 180` (`train`, `tuning`, `days` or scenario names; `--wait` 180, 300 or 600 s; a scenario of an eval day is refused without `--eval-days-granted-by-owner`). The explainer is the constant of the train days, the number to beat. Reads the labels, no telemetry; logs one MLflow run (needs `just up`)
+score-explainer +args:
+    cd pipelines/src && uv run python -m scoring.explainer_result {{args}}
+
 # Report the weight at which a random detector scores 0 on the day scenarios, and its score at the stored NAB_A_FP (needs `just up`; reads the labels and the catalogue, writes nothing; checks nothing)
 calibrate-nab:
     cd pipelines/src && uv run python -m scoring.calibrate_nab

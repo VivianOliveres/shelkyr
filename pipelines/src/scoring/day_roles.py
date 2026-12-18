@@ -119,6 +119,20 @@ def roles_in_order(scenarios: Sequence["Scenario"]) -> list[DayRole]:
     return [role for role in DayRole if role in present]
 
 
+def roles_line(scenarios: Sequence["Scenario"]) -> str:
+    """The first line of a result over `scenarios`: the day roles pooled, and the eval
+    scenarios when the owner granted scoring them, so a tuning-day number is never read as an
+    eval number."""
+    roles = roles_in_order(scenarios)
+    pooled = ", ".join(roles)
+    if DayRole.EVAL in roles:
+        names = ", ".join(s.name for s in scenarios if s.role is DayRole.EVAL)
+        return f"EVAL DAYS SCORED, granted by the owner: {names}. Day roles pooled: {pooled}"
+    if len(roles) > 1:
+        return f"DAY ROLES POOLED: {pooled}: not the number of one role"
+    return f"Day role: {pooled}"
+
+
 def require_eval_days_granted(scenarios: Sequence["Scenario"], granted: bool) -> list[str]:
     """The names of the scenarios of an eval day in `scenarios`, in order. Raises
     `EvalDaysNotGrantedError` naming them when there is one and `granted` is false."""

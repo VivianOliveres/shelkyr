@@ -41,6 +41,7 @@ from scoring.detection import (
 from scoring.episode_evidence import UnknownDayError
 from scoring.experiment_result import ExcludedExperimentError, MissingRunsError, MixedBuildsError
 from scoring.replay_run import ScoringRunMismatchError, check_replay_window, score_replay_run
+from scoring.root_cause import TooManyCandidatesError, UnknownLabelError
 from scoring.scenarios import Scenario, ScenarioError, ScenarioKind
 from storage.datasets import DatasetContractError
 
@@ -508,6 +509,8 @@ NOT_EXPECTED: dict[type[BaseException], str] = {
     UnknownDayError: "raised by the episode evidence (scoring.episode_evidence.EXPECTED_ERRORS)",
     OverlappingExclusionsError: "raised to the loader, which raises it as ExclusionFileError",
     MixedExclusionsError: "an invariant of the aggregation, which scores every run with one list",
+    UnknownLabelError: "raised by the explainer scoring (scoring.explainer_result.EXPECTED_ERRORS)",
+    TooManyCandidatesError: "an explainer breaking its contract: a bug",
 }
 
 

@@ -1,0 +1,415 @@
+"""The explainer's result on a supplied trigger (`just score-explainer`): its arguments, the
+eval guard, the constant fitted on the train days only, the incidents scored per scenario,
+the table and what is logged."""
+
+import logging
+from datetime import date, timedelta
+from types import SimpleNamespace
+
+import pytest
+from mlflow_fake import FakeMlflow
+from replayer_bronze import at
+from scoring_labels import label, write_labels
+
+import scoring.explainer_result as cli
+from config import load_config
+from explainer.constant import NAME
+from replayer.isolation import ForeignEndpointError
+from scoring.catalogue import render
+from scoring.day_roles import TRAIN_DAYS, EvalDaysNotGrantedError
+from scoring.explainer_result import (
+    BREAKDOWN_ARTIFACT,
+    EXIT_FAILED,
+    EXPECTED_ERRORS,
+    INCIDENTS_ARTIFACT,
+    RESULT_MLFLOW_EXPERIMENT,
+    TABLE_ARTIFACT,
+    ExplainerRequest,
+    compute_result,
+    log_result,
+    parse_request,
+    render_table,
+)
+from scoring.replay_run import MISSING_LABEL_DAYS_TAG, ExpectedIncidentsError
+from scoring.root_cause import UnknownLabelError
+from scoring.scenarios import Scenario, ScenarioKind
+from scoring.supplied_trigger import WAITS
+from storage.s3_client import S3Client
+
+D04, D05, D06, D07, D09 = (date(2021, 3, day) for day in (4, 5, 6, 7, 9))
+# Invented windows on real days: a tuning day, a train day, an eval day.
+TUNING = Scenario("2021-03-09-day", ScenarioKind.DAY, D09, at(9, 0), at(10, 0), 2, False)
+TRAIN = Scenario("2021-03-06-day", ScenarioKind.DAY, D06, at(6, 0), at(7, 0), 1, False)
+EVAL = Scenario(
+    "2021-03-23-day", ScenarioKind.DAY, date(2021, 3, 23), at(23, 0), at(24, 0), 1, False
+)
+OWN = {
+    "SHELKYR_DATABASE_URL": "postgresql://u:invented-pw@127.0.0.1:25432/shelkyr",
+    "SHELKYR_S3_ACCESS_KEY_ID": "invented-id",
+    "SHELKYR_S3_SECRET_ACCESS_KEY": "invented-secret",
+}
+
+
+@pytest.fixture(autouse=True)
+def catalogue(tmp_path, monkeypatch):
+    path = tmp_path / "bank.toml"
+    path.write_text(render([TRAIN, TUNING, EVAL]), encoding="utf-8")
+    monkeypatch.setattr(cli, "catalogue_path", lambda: path)
+    return path
+
+
+@pytest.fixture
+def s3(tmp_path) -> S3Client:
+    """Train days whose most frequent component is Tomcat01 and reason high CPU usage; a
+    tuning day whose own labels would give another constant."""
+    s3 = S3Client.for_directory(tmp_path / "lake")
+    write_labels(
+        s3,
+        D04,
+        [
+            label(at(4, 1), "Tomcat01", "network latency"),
+            label(at(4, 2), "Tomcat01", "high CPU usage"),
+            label(at(4, 3), "Mysql02", "high CPU usage"),
+        ],
+    )
+    write_labels(s3, D05, [])
+    write_labels(s3, D06, [label(at(6, 0, 30), "Redis01", "high CPU usage")])
+    write_labels(s3, D07, [])
+    write_labels(
+        s3,
+        D09,
+        [
+            label(at(9, 0, 30), "Tomcat01", "high CPU usage"),  # right on everything
+            label(at(9, 0, 50), "Mysql01", "network packet loss"),  # right on the time only
+        ],
+    )
+    return s3
+
+
+def request(*scenarios: Scenario, wait: int = 180, granted: bool = False) -> ExplainerRequest:
+    return ExplainerRequest(scenarios, timedelta(seconds=wait), granted)
+
+
+# The arguments.
+
+
+def test_parse_request_resolves_a_role_and_the_wait_in_seconds():
+    parsed = parse_request(["tuning", "--wait", "300"])
+
+    assert parsed == ExplainerRequest((TUNING,), timedelta(seconds=300), False)
+
+
+def test_parse_request_offers_the_three_waits_and_needs_one(capsys):
+    for argv in (["tuning"], ["tuning", "--wait", "240"]):
+        with pytest.raises(SystemExit) as refused:
+            parse_request(argv)
+        assert refused.value.code == 2
+    assert "180, 300, 600" in capsys.readouterr().err
+
+
+def test_parse_request_of_an_eval_day_reads_the_grant():
+    assert parse_request(["2021-03-23-day", "--wait", "180"]).eval_days_granted is False
+    granted = parse_request(["2021-03-23-day", "--wait", "180", "--eval-days-granted-by-owner"])
+    assert granted.eval_days_granted is True
+
+
+# The result.
+
+
+def test_compute_result_fits_the_constant_on_the_train_days_and_scores_the_tuning_incidents(s3):
+    result = compute_result(s3, request(TUNING))
+
+    fitted = result.explainer
+    assert (fitted.component, fitted.reason) == ("Tomcat01", "high CPU usage")
+    assert (fitted.fitted_on, fitted.incidents) == (TRAIN_DAYS, 4)
+    m = result.score.metrics
+    assert (m["root_cause.incidents"], m["root_cause.all_top1"]) == (2, 1)
+    assert (m["root_cause.component_top1"], m["root_cause.time_top1"]) == (1, 2)
+    triggers = [
+        trigger.trigger_id for scenario in result.scenarios for trigger, _ in scenario.explained
+    ]
+    assert triggers == ["2021-03-09-day/01", "2021-03-09-day/02"]
+    assert result.in_sample_days == ()
+
+
+def test_compute_result_on_a_train_day_says_it_is_in_sample(s3):
+    result = compute_result(s3, request(TRAIN))
+
+    assert result.in_sample_days == (D06,)
+    assert result.score.metrics["root_cause.reason_top1"] == 1
+
+
+def test_compute_result_of_an_eval_scenario_refuses_before_reading(tmp_path):
+    empty = S3Client.for_directory(tmp_path / "nothing")
+
+    with pytest.raises(EvalDaysNotGrantedError, match="2021-03-23-day"):
+        compute_result(empty, request(TUNING, EVAL))
+
+
+def test_compute_result_when_the_labels_give_another_count_refuses(s3):
+    wrong = Scenario(TUNING.name, TUNING.kind, D09, at(9, 0), at(10, 0), 3, False)
+
+    with pytest.raises(ExpectedIncidentsError):
+        compute_result(s3, request(wrong))
+
+
+def test_compute_result_of_a_label_off_the_closed_lists_refuses(s3):
+    write_labels(s3, D09, [label(at(9, 0, 30), "Tomcat09", "high CPU usage")])
+    one = Scenario(TUNING.name, TUNING.kind, D09, at(9, 0), at(10, 0), 1, False)
+
+    with pytest.raises(UnknownLabelError, match="Tomcat09"):
+        compute_result(s3, request(one))
+
+
+# The table.
+
+
+def test_render_table_opens_with_the_roles_the_stage_and_the_wait(s3):
+    lines = render_table(compute_result(s3, request(TUNING, wait=600))).split("\n")
+
+    assert lines[0] == "Day role: tuning. Stage: trigger supplied at t0, wait 600 s"
+    assert lines[1] == (
+        f"Explainer {NAME}: Tomcat01, high CPU usage at the trigger time; fitted on 4 "
+        "incident(s) of 2021-03-04, 2021-03-05, 2021-03-06, 2021-03-07; reads no telemetry"
+    )
+    assert lines[2] == "1 scenario(s): 2021-03-09-day; 2 incident(s)"
+
+
+def test_render_table_gives_each_element_at_top_one_and_top_three_with_counts(s3):
+    table = render_table(compute_result(s3, request(TUNING)))
+
+    elements = table.split("\n\n")[1].split("\n")  # the block after the header lines
+    rows = {line.split()[0]: line for line in elements}
+    m = compute_result(s3, request(TUNING)).score.metrics
+    low, high = m["root_cause.component_top1_ci_low"], m["root_cause.component_top1_ci_high"]
+    assert rows["component"].split()[1:5] == ["1/2", "0.500", f"[{low:.3f},", f"{high:.3f}]"]
+    assert rows["time"].split()[1:3] == ["2/2", "1.000"]
+    assert "all three" in table
+    assert "candidates: 2 over 2 incident(s); invalid (off the closed lists): 0; " in table
+    assert "incidents without a candidate: 0" in table
+
+
+def test_render_table_breaks_down_per_reason_and_per_component_as_counts(s3):
+    lines = render_table(compute_result(s3, request(TUNING))).split("\n")
+
+    reason = next(line for line in lines if line.startswith("network packet loss"))
+    component = next(line for line in lines if line.startswith("Tomcat01"))
+    # incidents, then component, reason, time and all three, each at top-1 and top-3.
+    assert reason.split()[3:] == ["1", "0", "0", "0", "0", "1", "1", "0", "0"]
+    assert component.split()[1:] == ["1", "1", "1", "1", "1", "1", "1", "1", "1"]
+
+
+def test_render_table_of_a_train_day_warns_it_is_in_sample(s3):
+    lines = render_table(compute_result(s3, request(TRAIN))).split("\n")
+
+    assert lines[0].startswith("Day role: train. ")
+    assert lines[2] == (
+        "IN-SAMPLE: scored on days the explainer was fitted on (2021-03-06): not a measure of "
+        "what it does on other days"
+    )
+
+
+def test_render_table_of_no_incident_says_the_shares_are_undefined(s3):
+    empty = Scenario("2021-03-05-day", ScenarioKind.DAY, D05, at(5, 0), at(6, 0), 0, False)
+
+    table = render_table(compute_result(s3, request(empty)))
+
+    assert "0/0 undefined" in table
+
+
+# What is logged.
+
+
+@pytest.fixture
+def mlflow(monkeypatch) -> FakeMlflow:
+    fake = FakeMlflow()
+    monkeypatch.setattr(cli, "mlflow", fake)
+    monkeypatch.setattr(cli, "log_run_provenance", fake.log_provenance)
+    return fake
+
+
+def test_log_result_logs_one_run_with_the_roles_the_stage_the_explainer_and_the_metrics(s3, mlflow):
+    result = compute_result(s3, request(TUNING, wait=300))
+
+    assert log_result(result) == "result-run"
+
+    assert (mlflow.experiment, mlflow.ended) == (RESULT_MLFLOW_EXPERIMENT, "FINISHED")
+    assert mlflow.run_name == f"{NAME} on tuning, wait 300 s"
+    assert mlflow.tags == {
+        "day_roles": "tuning",
+        "eval_days_scored": "false",
+        "stage": "trigger supplied at t0",
+        "explainer_name": NAME,
+        "in_sample": "false",
+        # The margin days around 03-09, outside the dataset: read as no incident.
+        MISSING_LABEL_DAYS_TAG: "2021-03-08,2021-03-10",
+    }
+    p = mlflow.params
+    assert (p["wait_s"], p["stage"], p["scenarios"]) == (300, "trigger supplied at t0", TUNING.name)
+    assert (p["explainer.component"], p["explainer.fitted_on_incidents"]) == ("Tomcat01", 4)
+    assert (p["root_cause.candidates"], p["root_cause.time_tolerance_s"]) == (3, 60.0)
+    assert p["scored_days"] == "2021-03-09"
+    assert p["dataset_version"] == "bronze/Bank"
+    assert mlflow.metrics == result.score.metrics
+
+
+def test_log_result_logs_every_incident_with_its_trigger_the_breakdown_and_the_table(s3, mlflow):
+    result = compute_result(s3, request(TUNING))
+
+    log_result(result)
+
+    incidents = mlflow.artifacts[INCIDENTS_ARTIFACT]["incidents"]
+    assert [i["trigger_id"] for i in incidents] == ["2021-03-09-day/01", "2021-03-09-day/02"]
+    assert incidents[0]["scenario"] == TUNING.name
+    assert incidents[0]["read_until"] == "2021-03-08T16:33:00+00:00"
+    assert incidents[1]["ranks"] == {"component": None, "reason": None, "time": 1, "all": None}
+    assert mlflow.artifacts[BREAKDOWN_ARTIFACT]["reason"]["high CPU usage"]["incidents"] == 1
+    assert mlflow.artifacts[TABLE_ARTIFACT] == render_table(result)
+
+
+def test_log_result_of_no_incident_tags_each_undefined_share(s3, mlflow):
+    empty = Scenario("2021-03-05-day", ScenarioKind.DAY, D05, at(5, 0), at(6, 0), 0, False)
+
+    log_result(compute_result(s3, request(empty)))
+
+    assert mlflow.tags["undefined.root_cause.all_top1_share"] == "no incident is scored"
+    assert mlflow.tags["in_sample"] == "true"
+
+
+# The command.
+
+
+@pytest.fixture
+def opened(monkeypatch) -> dict[str, list]:
+    made: dict[str, list] = {"mlflow": [], "s3": []}
+    monkeypatch.setattr(cli, "mlflow", SimpleNamespace(set_tracking_uri=made["mlflow"].append))
+    monkeypatch.setattr(cli.S3Client, "from_config", lambda c: made["s3"].append(c) or "s3")
+    return made
+
+
+def test_run_computes_on_the_opened_store_logs_and_prints_the_table(monkeypatch, opened):
+    config = load_config(OWN)
+    monkeypatch.setattr(cli, "compute_result", lambda s3, r: f"result on {s3} of {r.wait}")
+    monkeypatch.setattr(cli, "log_result", lambda result: f"run-id of {result}")
+    monkeypatch.setattr(cli, "render_table", lambda result: f"table of {result}")
+    records: list[str] = []
+    handler = logging.Handler()
+    handler.emit = lambda record: records.append(record.getMessage())  # type: ignore[method-assign]
+    monkeypatch.setattr(cli.logger, "handlers", [handler])
+    monkeypatch.setattr(cli.logger, "isEnabledFor", lambda level: True)
+
+    assert cli.run(request(TUNING), config) == "run-id of result on s3 of 0:03:00"
+
+    assert opened == {"mlflow": ["http://127.0.0.1:25000"], "s3": [config]}
+    assert records == [
+        "Result logged to MLflow run run-id of result on s3 of 0:03:00:\n"
+        "table of result on s3 of 0:03:00"
+    ]
+
+
+def test_run_of_an_eval_scenario_granted_by_the_owner_computes_it(monkeypatch, opened):
+    monkeypatch.setattr(cli, "compute_result", lambda s3, r: r.scenarios)
+    monkeypatch.setattr(cli, "log_result", lambda result: "run-id")
+    monkeypatch.setattr(cli, "render_table", lambda result: "table")
+
+    assert cli.run(request(EVAL, granted=True), load_config(OWN)) == "run-id"
+
+
+def test_run_of_an_eval_scenario_refuses_before_any_client_opens(opened):
+    with pytest.raises(EvalDaysNotGrantedError):
+        cli.run(request(EVAL), load_config(OWN))
+
+    assert opened == {"mlflow": [], "s3": []}
+
+
+def test_run_with_a_foreign_endpoint_refuses_before_any_client_opens(opened):
+    config = load_config(OWN | {"SHELKYR_KAFKA_BOOTSTRAP_SERVERS": "127.0.0.1:9092"})
+
+    with pytest.raises(ForeignEndpointError):
+        cli.run(request(TUNING), config)
+
+    assert opened == {"mlflow": [], "s3": []}
+
+
+def test_the_refusals_of_the_result_are_expected_errors():
+    assert {EvalDaysNotGrantedError, ExpectedIncidentsError, UnknownLabelError} <= set(
+        EXPECTED_ERRORS
+    )
+
+
+def test_main_of_an_eval_scenario_without_the_grant_exits_1_with_one_line(monkeypatch):
+    monkeypatch.setattr(cli, "get_config", lambda: load_config(OWN))
+    records: list[logging.LogRecord] = []
+    handler = logging.Handler()
+    handler.emit = records.append  # type: ignore[method-assign]
+    monkeypatch.setattr(cli.logger, "handlers", [handler])
+    monkeypatch.setattr(cli.logger, "isEnabledFor", lambda level: True)
+
+    assert cli.main(["2021-03-23-day", "--wait", "180"]) == EXIT_FAILED == 1
+
+    assert len(records) == 1
+    assert records[0].exc_info is None
+    assert (
+        records[0]
+        .getMessage()
+        .startswith(
+            "Explainer scoring refused by EvalDaysNotGrantedError: 2021-03-23-day: scenario(s) of "
+            "an eval day."
+        )
+    )
+
+
+def test_main_scores_the_parsed_request_with_the_process_configuration(monkeypatch):
+    seen = []
+    config = load_config(OWN)
+    monkeypatch.setattr(cli, "get_config", lambda: config)
+    monkeypatch.setattr(cli, "run", lambda r, cfg: seen.append((r, cfg)))
+
+    assert cli.main(["tuning", "--wait", "600"]) == 0
+    assert seen == [(request(TUNING, wait=600), config)]
+
+
+def test_waits_offered_are_the_stage_waits():
+    assert cli.wait_choices() == [int(wait.total_seconds()) for wait in WAITS]
+
+
+def test_parse_request_of_an_unknown_scenario_exits_2_naming_it(capsys):
+    with pytest.raises(SystemExit) as refused:
+        parse_request(["2021-03-31-day", "--wait", "180"])
+
+    assert refused.value.code == 2
+    assert "No scenario '2021-03-31-day' in the catalogue" in capsys.readouterr().err
+
+
+def test_compute_result_of_an_eval_scenario_granted_by_the_owner_scores_it(s3):
+    write_labels(s3, EVAL.day, [label(at(23, 0, 30), "IG01", "high CPU usage")])
+
+    result = compute_result(s3, request(EVAL, granted=True))
+
+    assert result.score.metrics["root_cause.reason_top1"] == 1
+
+
+def test_compute_result_gathers_the_missing_label_days_of_every_scenario(s3):
+    write_labels(s3, date(2021, 3, 12), [])
+    other = Scenario(
+        "2021-03-12-day", ScenarioKind.DAY, date(2021, 3, 12), at(12, 0), at(13, 0), 0, False
+    )
+
+    result = compute_result(s3, request(TUNING, other))
+
+    assert result.missing_label_days == tuple(date(2021, 3, day) for day in (8, 10, 11, 13))
+
+
+def test_a_result_of_two_roles_lists_each_scenario_role_and_day(s3, mlflow):
+    result = compute_result(s3, request(TRAIN, TUNING))
+
+    log_result(result)
+
+    p = mlflow.params
+    assert (p["scenarios"], p["scenario_count"]) == ("2021-03-06-day,2021-03-09-day", 2)
+    assert p["scored_days"] == "2021-03-06,2021-03-09"
+    assert mlflow.tags["day_roles"] == "train,tuning"
+    assert mlflow.run_name == f"{NAME} on train, tuning, wait 180 s"
+    assert "2 scenario(s): 2021-03-06-day, 2021-03-09-day; 3 incident(s)" in render_table(result)
+    trigger = mlflow.artifacts[INCIDENTS_ARTIFACT]["incidents"][0]
+    assert trigger["trigger_time"] == "2021-03-05T16:30:00+00:00"

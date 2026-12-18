@@ -17,6 +17,9 @@ only through the label reader `scoring.labels`: without it, its graph is clean t
 The exclusions of the unlabelled failures (`scenarios/bank-exclusions.toml`) are scoring-side
 truth like the labels, held the same way: only through their reader `scoring.exclusions`.
 
+An explainer (the `explainer` package) is held the same way: its graph reaches neither the
+labels nor the exclusions, nor the stage that joins the triggers back to their incidents.
+
 What a detector reads offline is held the same way: the step that fits a normal state
 (`steps.fit_series_spread`) reaches neither the labels nor the exclusions. The step that fits
 the rule levels (`steps.fit_rule_levels`) fits them on the normal period, so it reads both,
@@ -234,6 +237,17 @@ def test_fit_only_references_with_the_file_named_report_it(planted):
     closure = planted(helper='PATH = "scenarios/bank-fit-abnormal.toml"\n')
 
     assert fit_only_references(closure) == ["replayer.helper:1 names 'bank-fit-abnormal'"]
+
+
+def test_explainer_import_graph_never_reaches_the_labels():
+    # An explainer is a component under test: what it is fitted on arrives as values.
+    closure = project_closure(package_modules("explainer"))
+
+    # The closed lists and the candidate type are reached: the walk is not vacuous.
+    assert {"explainer.constant", "scoring.root_cause"} <= closure.keys()
+    assert not READERS & closure.keys()
+    assert "scoring.supplied_trigger" not in closure
+    assert label_references(closure) == []
 
 
 def test_rule_features_import_graph_never_reaches_the_labels():

@@ -59,7 +59,7 @@ from replayer.experiment import Experiment
 from replayer.replay import DATASET_VERSION
 from replayer.run_registry import RunStatus, check_experiment
 from replayer.window import ReplayWindow
-from scoring.day_roles import DayRole, require_eval_days_granted, roles_in_order
+from scoring.day_roles import DayRole, require_eval_days_granted, roles_in_order, roles_line
 from scoring.detection import (
     BOOTSTRAP_CONFIDENCE,
     NAB_A_FN,
@@ -379,7 +379,7 @@ def render_table(result: ExperimentResult) -> str:
     """The result as printed and logged: the metrics with their counts, the breakdown, the
     runs pooled."""
     experiment = result.experiment
-    lines = [roles_line(result)]
+    lines = [roles_line([run.scenario for run in result.runs])]
     if result.excluded is not None:
         lines.append(f"KEPT OUT OF REPORT TABLES, aggregated on request: it {result.excluded}")
     if result.mixed_builds:
@@ -419,18 +419,6 @@ def render_table(result: ExperimentResult) -> str:
             f"{versions_text(run.service_versions)}"
         )
     return "\n".join(lines)
-
-
-def roles_line(result: ExperimentResult) -> str:
-    """The table's first line: the day roles pooled, and the eval scenarios when the owner
-    granted scoring them."""
-    roles = ", ".join(result.roles)
-    if result.eval_days_scored:
-        names = ", ".join(r.scenario.name for r in result.runs if r.scenario.role is DayRole.EVAL)
-        return f"EVAL DAYS SCORED, granted by the owner: {names}. Day roles pooled: {roles}"
-    if len(result.roles) > 1:
-        return f"DAY ROLES POOLED: {roles}: not the number of one role"
-    return f"Day role: {roles}"
 
 
 def _nab_rows(pooled: PooledScore) -> list[tuple[str, str, str]]:

@@ -21,6 +21,7 @@ from scoring.day_roles import (
     require_eval_days_granted,
     require_train_days,
     roles_in_order,
+    roles_line,
     window_role,
 )
 from scoring.scenarios import Scenario, ScenarioKind
@@ -105,6 +106,34 @@ def test_roles_in_order_lists_each_role_once_in_time_order():
     train_day = scenario("2021-03-06-09", 6, 7, ScenarioKind.INCIDENT)
 
     assert roles_in_order([eval_day, train_day, eval_day]) == [DayRole.TRAIN, DayRole.EVAL]
+
+
+def test_roles_line_of_scenarios_of_one_role_names_it():
+    listed = [scenario("2021-03-09-10", 9, 10, ScenarioKind.INCIDENT)] * 2
+
+    assert roles_line(listed) == "Day role: tuning"
+
+
+def test_roles_line_of_scenarios_of_two_roles_says_it_is_no_role_s_number():
+    listed = [
+        scenario("2021-03-09-10", 9, 10, ScenarioKind.INCIDENT),
+        scenario("2021-03-04-09", 4, 5, ScenarioKind.INCIDENT),
+    ]
+
+    assert roles_line(listed) == "DAY ROLES POOLED: train, tuning: not the number of one role"
+
+
+def test_roles_line_with_an_eval_scenario_names_each_and_the_grant():
+    listed = [
+        scenario("2021-03-23-06", 23, 24, ScenarioKind.INCIDENT),
+        scenario("2021-03-09-10", 9, 10, ScenarioKind.INCIDENT),
+        scenario("2021-03-24-06", 24, 25, ScenarioKind.INCIDENT),
+    ]
+
+    assert roles_line(listed) == (
+        "EVAL DAYS SCORED, granted by the owner: 2021-03-23-06, 2021-03-24-06. Day roles "
+        "pooled: tuning, eval"
+    )
 
 
 def test_require_eval_days_granted_without_the_grant_raises_naming_each_eval_scenario():

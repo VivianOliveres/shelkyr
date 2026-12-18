@@ -5,10 +5,10 @@ Parquet under `tmp_path`, MLflow from a fake of the calls the module makes."""
 
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from mlflow_fake import FakeMlflow
 from replayer_bronze import REPO, at
 from scoring_labels import D12, label, write_labels
 
@@ -466,58 +466,6 @@ def test_versions_text_lists_each_service_by_name():
 
 
 # What is logged.
-
-
-class FakeRun:
-    def __init__(self, mlflow: "FakeMlflow") -> None:
-        self.mlflow = mlflow
-        self.info = SimpleNamespace(run_id="result-run")
-
-    def __enter__(self) -> "FakeRun":
-        return self
-
-    def __exit__(self, kind: type | None, *_: object) -> None:
-        self.mlflow.ended = "FAILED" if kind else "FINISHED"
-
-
-@dataclass
-class FakeMlflow:
-    """The calls of the `mlflow` module the result makes."""
-
-    experiment: str | None = None
-    run_name: str | None = None
-    tags: dict = field(default_factory=dict)
-    params: dict = field(default_factory=dict)
-    metrics: dict = field(default_factory=dict)
-    artifacts: dict = field(default_factory=dict)
-    ended: str | None = None
-
-    def set_experiment(self, name: str) -> None:
-        self.experiment = name
-
-    def start_run(self, run_name: str, tags: dict) -> FakeRun:
-        self.run_name, self.tags = run_name, dict(tags)
-        return FakeRun(self)
-
-    def log_params(self, params: dict) -> None:
-        self.params |= params
-
-    def log_metrics(self, metrics: dict) -> None:
-        self.metrics |= metrics
-
-    def set_tags(self, tags: dict) -> None:
-        self.tags |= tags
-
-    def log_text(self, text: str, path: str) -> None:
-        self.artifacts[path] = text
-
-    def log_dict(self, dictionary: dict, path: str) -> None:
-        self.artifacts[path] = dictionary
-
-    def log_provenance(self, dataset_version: str) -> dict:
-        """Stands for ml.reproducibility.log_run_provenance, which logs through mlflow."""
-        self.params["dataset_version"] = dataset_version
-        return {"dataset_version": dataset_version}
 
 
 @pytest.fixture

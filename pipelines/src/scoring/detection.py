@@ -806,7 +806,7 @@ def _metrics(  # noqa: PLR0913 - a run and a pool give the same six inputs, comp
     undefined: dict[str, str] = {}
     if outcomes:
         flags = [outcome.match is not None for outcome in outcomes]
-        low, high = _rate_interval(flags)
+        low, high = rate_interval(flags)
         metrics |= {
             "detection.rate": len(detected) / len(outcomes),
             "detection.rate_ci_low": low,
@@ -855,14 +855,15 @@ def _mean_score(_labels: Any, scores: Any) -> float:
     return float(np.mean(scores))
 
 
-def _rate_interval(detected: list[bool]) -> tuple[float, float]:
-    """`bootstrap_ci` resamples within each class: every incident is a positive item whose
-    score is 1 when detected, so there is one class, resampled by incident, and the
-    detection rate is the mean score."""
+def rate_interval(flags: Sequence[bool]) -> tuple[float, float]:
+    """The interval of a share of incidents (the detection rate here, each root-cause element
+    in `scoring.root_cause`), `flags` one per incident, at least one. `bootstrap_ci` resamples
+    within each class: every incident is a positive item whose score is 1 when its flag is
+    set, so there is one class, resampled by incident, and the share is the mean score."""
     return bootstrap_ci(
         _mean_score,
-        np.ones(len(detected)),
-        np.asarray(detected, dtype=float),
+        np.ones(len(flags)),
+        np.asarray(flags, dtype=float),
         n_resamples=BOOTSTRAP_RESAMPLES,
         seed=BOOTSTRAP_SEED,
         confidence=BOOTSTRAP_CONFIDENCE,
