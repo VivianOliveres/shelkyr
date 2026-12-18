@@ -1064,6 +1064,7 @@ scenarios of the train and tuning days. The replays give the offline estimates e
 |---|---|---|---|---|---|---|---|
 | train | 70.2 (63.2 to 75.0) | 41/43 | 41 | 20 (0.25) | 1 | 12 | 180 / 300 s |
 | tuning | 83.8 (75.9 to 89.9) | 46/50 | 45 | 7 (0.15) | 10 | 17 | 180 / 270 s |
+| eval | 67.4 (56.0 to 76.4) | 38/43 | 38 | 18 (0.31) | 6 | 7 | 180 / 258 s |
 
 Against `rule-levels-v3`: 57.6 (40/43, 29 false positives) and 79.9 (45/50, 9). The
 intervals overlap on both roles.
@@ -1077,7 +1078,13 @@ intervals overlap on both roles.
   on 03-05).
 - The gap floor and the Apache rule were chosen with the tuning days in view: without them
   tuning was estimated at 79.9 (44/50). The restart silence rests on one event.
-- The eval days were not scored with this experiment.
+- The eval days were scored once after the freeze, on the owner's grant of 2026-12-18 (their
+  third scoring; build `0.1.0+42636c24d9d4`, the same code with this page changed).
+  `rule-levels-v3` scored 52.3 there (38/43, 31 false positives): the same number found, 13
+  false positives fewer, intervals overlapping. Missed: 2 high CPU, 1 disk I/O read, 1
+  network latency, 1 packet loss, one each on `IG02`, `MG01`, `MG02`, `Mysql02` and
+  `Tomcat03`. Per day: 62.9 (6 false positives), 61.6 (8) and 75.1 (4). The distance to
+  the target on days the choices never saw: 5 incidents missed and 18 false positives.
 - `rule-levels-v3` and earlier cannot be replayed again: the tier share now needs its
   static level.
 - The detector is frozen on `rule-levels-v4`; the explainer is next.
