@@ -248,6 +248,45 @@ The time measures something only end to end, where the trigger is a detection.
 - **Small segments.** Some reasons have two or three incidents on a role's days: their
   breakdown rows are counts, not rates.
 
+### The rules explainer `rules-v1`, measured on 2026-12-18
+
+The first explainer that reads telemetry (`pipelines/src/explainer/rules.py`; the design:
+`.claude/decisions/architecture.md`, 2026-12-18). Components where a rule of the frozen
+detector decided come first, then the component whose rarest cause family is the most
+unusual against the control windows of the train days (normal state
+`family-calibration-train-v2`); the reason comes from a fixed table. Two sources: `rules`
+(with the detector's rule decisions) and `families` (the calibrated families alone).
+Candidates: the first component with its two likeliest reasons, then the second component.
+
+Tuning days, 50 incidents, counts of incidents right on the first candidate and within the
+three (`just score-explainer tuning --explainer rules-v1 ...`; no rule or value was changed
+after these numbers were seen):
+
+| source | wait | component | reason | both | both, top-3 | MLflow run |
+|---|---|---|---|---|---|---|
+| constant | any | 8 | 12 | 1 | 1 | `6ed7eb5972904d2f9753f91e644cd972` |
+| rules | 180 s | 44 | 38 | 35 | 46 | `1f5fa12641564812aba30b7fddd3b44a` |
+| rules | 300 s | 46 | 42 | 39 | 48 | `c57f5da0aae143c8b06e11697b2b9f58` |
+| rules | 600 s | 47 | 39 | 36 | 49 | `b0f749c4eb894c74bfb09e7b840fb6cd` |
+| families | 180 s | 40 | 29 | 28 | 39 | `26731a22a96e46ebb3c69a137574b815` |
+| families | 300 s | 37 | 27 | 26 | 35 | `5b26417ac66949e4bc42b0f3928639d1` |
+| families | 600 s | 33 | 21 | 20 | 35 | `b761d61532f24f168f603e236410323f` |
+
+Train days, in-sample (the rules were written from these 43 incidents), `rules`: both right
+first on 32, 36 and 38 of 43 at the three waits; `families`: 28, 27 and 29.
+
+- **The interval** of 39 of 50 is 33 to 45 (95%, resampled by incident): the three waits are
+  inside each other's intervals, and so are the changes of the review pass.
+- **The `rules` rows are flattered on the tuning days**: the detector's rules were designed
+  with those days in view. The table of a run says so (`RULES IN VIEW`). The `families` rows
+  owe nothing to that history. The eval days are not scored.
+- **The 11 misses at 300 s**: 7 have the right component and name network latency for a
+  packet loss (the right reason is the second candidate); the error lines on the Apaches,
+  which separate the two on the train days, do not appear on the tuning days. Two come from
+  a rule of `Tomcat02` that stays raised for two hours on 03-09 and outranks the incident's
+  component, one from two rules deciding at once, one from a near tie.
+- The runs were logged from the working tree before its commit (`4febd7b`).
+
 ## Sources
 
 1. A. Lavin, S. Ahmad, "Evaluating Real-time Anomaly Detection Algorithms – the Numenta

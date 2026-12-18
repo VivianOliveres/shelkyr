@@ -1038,3 +1038,25 @@ above are in-sample, and the tuning days will flatter the variant with the detec
 rules, which were designed with those days in view; the eval days are the clean measure
 and need the owner's grant. Without a signal on the train days: MySQL memory before about
 600 s, packet loss against latency on MG and the Apaches, an OOM without heap signs.
+
+## 2026-12-18: The explainer's rules variant holds the three rules that existed only in Rust, and its families follow the decision
+
+**Problem**: the review of `59e610e` found the code apart from the entry above in three
+places, and the entry itself wrong in one. Three rules of the frozen detector existed only
+in Rust, not two: the Apache log count drop with its Tomcat gate had no Python form and was
+silently ignored, so the `rules` variant was not the frozen detector. A Tomcat's request
+KPIs (error count, times, request count) nominated their component, against "a latency,
+error or span-count family never nominates". The disk I/O family was the worst of all disk
+series, the form listed as rejected.
+**Decided** (by Claude, as fidelity to the approved entry; no tuning number was used):
+- The log count drop gets a Python form and a parity fixture read by the Rust test, like
+  the two rises; `DetectorRules.of_section` refuses a detector section it does not know.
+- The four `Tomcat-Requests_*` series are a symptom family; the disk I/O family is the one
+  series the detector's rise rule watches.
+- The calibration is refitted as `family-calibration-train-v2`. On train neither change
+  lowers the component or the component-and-reason counts at any wait; on tuning the
+  `rules` counts are unchanged and the `families` ones move by 2 incidents, inside their
+  intervals (`docs/scoring.md`).
+**Open** (the owner's calls): `Tomcat-` sessions and threads stay a cause family (busy
+threads can be a saturation); `CPUWio` is now in no family; the intermediate normal state
+`family-calibration-train-v2-without-a3a4` stays in Postgres until the owner deletes it.
