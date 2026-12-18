@@ -959,3 +959,33 @@ without them tuning is estimated at 79.9 (44/50). The restart silence rests on o
 and cannot cover the Tomcats, which report no uptime. Two Apache outages less than 15
 minutes apart now make one episode. Whether the eval days are scored again on the frozen
 detector is the owner's grant.
+
+## 2026-12-18: The explainer starts as rules over the evidence and the call graph, scored first on a trigger supplied at t0
+
+**Problem**: the detector is frozen on `rule-levels-v4` (entry of 2026-12-17) and
+`service-explainer` has no code and no design. Three choices had to be made before a
+design: what the explainer is scored on first, whether it may dismiss an alert, and the
+method family.
+**Decided** (proposed by Claude, approved by the owner on 2026-12-18):
+- The explainer is scored first on a trigger supplied at the t0 of each labelled incident:
+  the number then measures the diagnosis alone, as the reference material of the position
+  does. It is scored end to end, on the detections of the frozen detector, afterwards.
+- It may dismiss an alert, as the entry of 2026-12-17 allowed. On this dataset it is the
+  one remaining route to fewer false positives.
+- The first method is a set of rules over the evidence and the call graph. It is the
+  baseline: an LLM (`.claude/decisions/llm-policy.md`) is measured against it afterwards.
+**Rejected**:
+- End to end first: the detector's misses and false positives would be mixed with the
+  errors of the diagnosis, and an incident the detector misses could never be explained.
+- An LLM as the first method: its number would have nothing to be read against, and a
+  wrong candidate could not be told from a failure of the evidence given to it.
+**Open** (the owner's calls, none taken):
+- How a dismissed alert is scored, on a true alert and on a false one (a metric
+  definition).
+- The explainer's metric: what makes a candidate right on component, reason and time, and
+  how many candidates count.
+- What a supplied trigger carries beyond its time, and where the replay clock stands when
+  the explainer reads its evidence.
+- The role of the days for the explainer: the eval days have been scored three times for
+  the detector.
+- The language of `service-explainer` and its API.
