@@ -990,3 +990,51 @@ method family.
 - The role of the days for the explainer: the eval days have been scored three times for
   the detector.
 - The language of `service-explainer` and its API.
+
+## 2026-12-18: The first explainer ranks components by the detector's rule decisions, then by calibrated cause families, and names the reason from a fixed rule table
+
+**Problem**: the explainer's approach (rules over the evidence and the call graph) was
+approved on 2026-12-18 without its rules. A study on the four train days (scratch
+`explainer-evidence/`, 43 incidents, a trigger at t0 read after 180, 300 and 600 s, 491
+control windows of the normal period; no tuning or eval day read) measured what evidence
+names the component and separates the reasons.
+- A component where a rule of `rule-levels-v4` fired, then the component whose rarest
+  cause family is the most unusual against the control windows: the labelled component is
+  first on 37, 41 and 42 of 43 at the three waits. By the rarest family alone: 30, 32, 32.
+- Callers and the Apaches show symptoms (latency, errors), not causes.
+- A hand-written rule table gives the component and the reason first on 32, 36 and 37 of
+  43, in-sample; without the detector's rules, 26 and 25 at 180 and 300 s. The constant
+  explainer gives 1 of 43.
+**Decided** (proposed by Claude, approved by the owner on 2026-12-18):
+- The first explainer is Python under `pipelines/src/explainer/`, scored by
+  `just score-explainer` on the train and tuning days at the three waits.
+- Evidence: the decisions of the frozen detector's rules, computed offline from the same
+  settings and normal state as `rule-levels-v4`; and, per component and family of series,
+  how unusual the window after the trigger is against the hour before it, calibrated on
+  control windows of the normal period of the train days (a new kind of normal state).
+- Only cause families (resources, the inbound gap, the tier and log shares, logs of the
+  component itself) nominate a component; a latency, error or span-count family never
+  nominates its own component.
+- The reason comes from a fixed table over the component's evidence, with two splitters:
+  heap signs between JVM CPU load and OOM Heap, non-2xx lines on the Apaches between
+  packet loss and latency.
+- Two variants are logged side by side: with the detector's rule decisions and with the
+  calibrated families alone.
+- The two rise rules that exist only in Rust (disk space, disk I/O) get a Python form held
+  equal to the Rust one by a test.
+**Rejected**:
+- Ranking by the calibrated families alone as the only variant: 25 of 43 against 36 at
+  300 s on train; kept as the second variant because it owes nothing to the detector's
+  history.
+- A walk of the call graph to move a candidate from a symptom to its cause: not needed on
+  the train days, where keeping symptoms from nominating is enough; the graph is constant
+  (shares move by about one point a day).
+- The disk I/O family as the worst of its series: it never flags, some disk series being
+  noisy in normal time; the one series the detector watches does.
+**Open** (the owner's calls, after the tuning days): the wait kept (300 s looked sufficient
+on train), and the order of the three candidates (the first component with its two
+likeliest reasons then the second component, or the first three components). The numbers
+above are in-sample, and the tuning days will flatter the variant with the detector's
+rules, which were designed with those days in view; the eval days are the clean measure
+and need the owner's grant. Without a signal on the train days: MySQL memory before about
+600 s, packet loss against latency on MG and the Apaches, an OOM without heap signs.
