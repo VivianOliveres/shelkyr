@@ -112,7 +112,10 @@ reason: the last one of 03-04 is at 22:25 and the first one of 03-06 at 00:53.
   `apache_access_log`, `slow` and `error` (MySQL). `value` is the raw line. Not every
   component logs: Redis, IG, MG and the docker hosts have no log.
 - `trace_span`: `cmdb_id` is the component that emitted the span; the root span's
-  `parent_id` is an external id that matches no `span_id`. 12 components emit spans
+  `parent_id` is its own `span_id` (`TraceSpan::is_root` in the detector; measured on
+  2026-12-18: 639,134 such spans on 03-04, one per trace in all but 1,211 of the 640,345
+  traces). A span whose `parent_id` matches no `span_id` is not a root but a span that
+  lost its parent: 5,462 on 03-04 and 2,295 on 03-06, client, internal and callee spans. 12 components emit spans
   (Tomcat, MG, IG and the docker hosts); Apache, MySQL and Redis emit none, so the call
   graph built from traces does not contain them.
 
@@ -184,12 +187,17 @@ to 03-05 and the 16 of 03-03 to 03-04.
   included, at their one-second resolution). Bronze makes a docker span stamped before the
   change available 325 s after its end (`SPAN_CLOCK_OFFSETS`): late by 2.3 to 6.7 s against
   MG01, never early; `event_time` keeps the stamp.
-- Whether a business KPI timestamp marks the start or the end of its minute cannot be read
-  from the data: the traces are a small sample of the requests (about 5,500 root spans for
-  640,000 counted requests on 03-04) and do not line up with the counts at any shift.
-  A later measure (2026-12-15, train days) qualifies "small sample": every request that
-  reaches a Tomcat is traced (1,315,039 Tomcat server spans for 1,313,146 Tomcat access-log
-  lines on 03-06). The two counts above are not reconciled with it.
+- A business KPI timestamp marks the start of its minute, and every request is traced
+  (measured on 2026-12-18 on 03-04, checked on 03-06). The business KPIs count 639,509
+  requests on 03-04 (the sum of `cnt` over the 11 services) and the traces hold 639,134
+  root spans in 640,345 traces; on 03-06, 1,316,934 requests and 1,316,838 root spans. Per
+  minute, the KPI count equals the number of root spans that start in the minute of its
+  timestamp on 1,324 of 1,388 minutes of 03-04 (mean absolute error 0.5 request) and on
+  1,393 of 1,418 minutes of 03-06 (0.1); one minute earlier or later the error is 41 and
+  74 requests. Counted by the minute a root span ends, the error at the same minute is 3.4
+  and 3.7. An earlier version of this page read the traces as "a small sample of the
+  requests (about 5,500 root spans for 640,000 counted requests on 03-04)": it counted as
+  roots the spans whose parent matches no span (see `trace_span` above).
 
 - The components that carry labels, the ones that log and the ones that trace are three
   different sets, and the same sets on every day: this is how the system was instrumented,
