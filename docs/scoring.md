@@ -352,7 +352,7 @@ Tuning days, 50 incidents, same columns:
 | rules-v1 | 180 s | 44 [39, 48] | 38 [32, 43] | 35 [29, 41] | 46 [42, 49] | `e1aa56b53edb46328780e86a873315fc` |
 | rules-v2 | 180 s | 46 [42, 49] | 41 [36, 46] | 39 [34, 45] | 46 [42, 49] | `375722dbdd56498db07ba8c9256ba9e4` |
 | rules-v1 | 300 s | 46 [42, 49] | 42 [37, 47] | 39 [33, 45] | 48 [45, 50] | `07263185b7ca4dc58d10f23e6cb0bd3c` |
-| rules-v2 | 300 s | 47 [43, 50] | 45 [41, 49] | 43 [38, 47] | 48 [45, 50] | `b765ccd866eb4390ad766e09a0262741` |
+| rules-v2 | 300 s | 47 [43, 50] | 45 [41, 49] | 43 [38, 47] | 48 [45, 50] | `02fb42e522d1498dbdc5fce315aeac47` |
 | rules-v1 | 600 s | 47 [43, 50] | 39 [33, 44] | 36 [30, 42] | 49 [47, 50] | `8d47aedc5b9543fd8a4ffd87b7ff556b` |
 | rules-v2 | 600 s | 48 [45, 50] | 41 [35, 46] | 39 [33, 44] | 49 [47, 50] | `3f3c3b2212f1436687bb2dd9ccb78962` |
 
@@ -369,7 +369,10 @@ Tuning days, 50 incidents, same columns:
   (`dfb6eff`, `1f5fa126`, `c57f5da0`, `b0f749c4`; 0 of 193 incidents differ). Two runs of
   `rules-v2` on the train days at 300 s give the same candidates on all 43 incidents
   (`b9a3f696`, `2f5b52d8`). The runs are tagged `git_dirty=true` (logged before the commit,
-  from the tree at `39bab3c`).
+  from the tree at `39bab3c`), except the `rules-v2` tuning row at 300 s: it was scored
+  again on the committed code (`9a529ff`), after the review made a run split at a gap of
+  the quiet period or more, as the detector groups. Its counts equal those of the first
+  run (`b765ccd8`); the 180 s and 600 s rows were not scored again.
 
 **What changed on the tuning days, per incident.** At 180 s and 300 s no incident gets
 worse. At 300 s, four get better: three packet losses on MG01 and MG02 (spread slow calls)
