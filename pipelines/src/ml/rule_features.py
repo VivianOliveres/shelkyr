@@ -296,9 +296,10 @@ def _spans(spans: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def inbound_calls(spans: pl.DataFrame) -> pl.DataFrame:
-    """Per callee component of the inbound gap rule and minute (`minute`, its start) with a
-    call: `calls` and `gap`, the mean gap in ms."""
+def inbound_call_gaps(spans: pl.DataFrame) -> pl.DataFrame:
+    """One row per call to a callee component of the inbound gap rule: `component`, `at` (the
+    available time of the later of its two spans) and `gap`, the client span's duration minus
+    the callee's, in ms."""
     rule = RULE_BY_NAME["inbound_gap_high"]
     frame = _spans(spans)
     clients = frame.filter(~_is_number("span_id")).select(
@@ -311,15 +312,20 @@ def inbound_calls(spans: pl.DataFrame) -> pl.DataFrame:
         (pl.col("available_time") - pl.col("client_at")).abs()
         <= pl.duration(minutes=PAIRING_MINUTES)
     )
+    return calls.select(
+        pl.col("cmdb_id").alias("component"),
+        pl.max_horizontal("available_time", "client_at").alias("at"),
+        (pl.col("client_duration") - pl.col("duration")).cast(pl.Float64).alias("gap"),
+    )
+
+
+def inbound_calls(spans: pl.DataFrame) -> pl.DataFrame:
+    """Per callee component of the inbound gap rule and minute (`minute`, its start) with a
+    call: `calls` and `gap`, the mean gap in ms."""
     return (
-        calls.group_by(
-            pl.col("cmdb_id").alias("component"),
-            pl.max_horizontal("available_time", "client_at").dt.truncate("1m").alias("minute"),
-        )
-        .agg(
-            pl.len().cast(pl.UInt32).alias("calls"),
-            (pl.col("client_duration") - pl.col("duration")).mean().alias("gap"),
-        )
+        inbound_call_gaps(spans)
+        .group_by("component", pl.col("at").dt.truncate("1m").alias("minute"))
+        .agg(pl.len().cast(pl.UInt32).alias("calls"), pl.col("gap").mean())
         .sort("component", "minute")
     )
 

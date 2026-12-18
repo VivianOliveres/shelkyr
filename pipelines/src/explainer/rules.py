@@ -28,6 +28,24 @@ latency into a packet loss.
 Candidates: `Design.D1`, the first component with its likeliest reason, then with its second
 one, then the second component with its likeliest; `Design.D2`, the first three components
 with their likeliest reasons.
+
+Versions (`Version`, `VERSIONS`): everything above is `rules-v1`. `rules-v2`
+(`.claude/decisions/architecture.md`, 2026-12-18, "The explainer waits 300 s and gives the
+first component twice; `rules-v2` fixes two rules before the eval days") changes two things
+and nothing else, both from the train-day study of 2026-12-18 (scratch `rules-v2/`):
+- A rule whose run started over `Version.standing_after` before the trigger counts for
+  nothing (`standing_rules`): neither the rank nor the reason. A run is the rule's decisions
+  on one component, split where two consecutive ones are the detector's quiet period apart or
+  more, as the detector opens a new episode. The component can still rank by its families.
+- The network line's split: lost packets are retransmitted after timeouts that double, so
+  the calls they slow are slowed by amounts far apart; a delay slows every call by about the
+  same. On a component with at least `LossSplit.min_slow_calls` inbound calls slower than
+  `LossSplit.slow_gap_ms` (`slow_call_spreads`), a q90 / q10 of their gaps at or over
+  `LossSplit.spread` is a loss and under it a latency; without them, the Apache errors as in
+  v1 (`loss_signs`).
+
+Every value of a version is written in its definition (`V2`), not in a constant a later
+version could share: a test pins them.
 """
 
 from collections.abc import Callable, Mapping, Sequence
@@ -55,6 +73,7 @@ from ml.rule_features import (
     RULE_BY_NAME,
     DetectorRules,
     decisions,
+    inbound_call_gaps,
     kpi_filter,
     kpi_readings,
     log_count_decisions,
@@ -68,7 +87,6 @@ from ml.rule_features import (
 from scoring.root_cause import CANDIDATES, COMPONENTS, REASONS, Candidate
 from storage.s3_client import S3Client
 
-NAME = "rules-v1"
 # The detector whose rule decisions are evidence: the frozen one (2026-12-17).
 DETECTOR_EXPERIMENT = "rule-levels-v4"
 # How far before a trigger the explainer reads: the reference hour of the families before the
@@ -108,13 +126,15 @@ class Design(StrEnum):
 
 @dataclass(frozen=True)
 class ComponentEvidence:
-    """Of one component at one (trigger, read limit): the rules that decided on it, and the
-    `p` and `excess` of each of its cause families with controls."""
+    """Of one component at one (trigger, read limit): the rules that decided on it, the `p`
+    and `excess` of each of its cause families with controls, and the q90 / q10 of its slow
+    inbound calls (None: too few slow calls, or not read)."""
 
     component: str
     rules: frozenset[str] = frozenset()
     p: Mapping[str, float] = field(default_factory=dict)
     excess: Mapping[str, float] = field(default_factory=dict)
+    slow_call_spread: float | None = None
 
     @property
     def kind(self) -> str:
@@ -141,34 +161,35 @@ class ComponentEvidence:
         return "nonheap_rise" in self.rules or any(map(self.abnormal, HEAP_FAMILIES))
 
 
-def _jvm_load(evidence: ComponentEvidence, apache_errors: bool) -> Reasons:
+def _jvm_load(evidence: ComponentEvidence, loss: bool) -> Reasons:
     return (OOM, JVM_CPU) if evidence.heap_signs else (JVM_CPU, OOM)
 
 
-def _memory(evidence: ComponentEvidence, apache_errors: bool) -> Reasons:
+def _memory(evidence: ComponentEvidence, loss: bool) -> Reasons:
     return MEMORY, OOM if evidence.kind in JVM_TYPES else CPU
 
 
-def _memory_rise(evidence: ComponentEvidence, apache_errors: bool) -> Reasons:
+def _memory_rise(evidence: ComponentEvidence, loss: bool) -> Reasons:
     gc_or_oom = evidence.abnormal(Family.GC_LOG) or evidence.abnormal(Family.OOM_LOG)
     if evidence.kind == "Tomcat" and gc_or_oom:
         return OOM, MEMORY
-    return _memory(evidence, apache_errors)
+    return _memory(evidence, loss)
 
 
-def _cpu(evidence: ComponentEvidence, apache_errors: bool) -> Reasons:
+def _cpu(evidence: ComponentEvidence, loss: bool) -> Reasons:
     return CPU, JVM_CPU if evidence.kind in JVM_CPU_TYPES else MEMORY
 
 
-def _network(evidence: ComponentEvidence, apache_errors: bool) -> Reasons:
-    """Lost packets end in failed requests at the Apaches; a delay alone in slow ones."""
-    return (LOSS, LATENCY) if apache_errors else (LATENCY, LOSS)
+def _network(evidence: ComponentEvidence, loss: bool) -> Reasons:
+    """`loss`: the signs of lost packets of the version (`loss_signs`)."""
+    return (LOSS, LATENCY) if loss else (LATENCY, LOSS)
 
 
 def _fixed(reasons: Reasons) -> Callable[[ComponentEvidence, bool], Reasons]:
-    return lambda evidence, apache_errors: reasons
+    return lambda evidence, loss: reasons
 
 
+# The second argument: whether the component shows signs of lost packets (`loss_signs`).
 ReasonRule = Callable[[ComponentEvidence, bool], Reasons]
 # The rule table: the first line whose rules the component holds names its reasons.
 RULE_REASONS: tuple[tuple[frozenset[str], ReasonRule], ...] = (
@@ -202,14 +223,67 @@ FAMILY_REASONS: dict[Family, ReasonRule] = {
 DEFAULT_REASONS: Reasons = (CPU, MEMORY)
 
 
-def reason_of(evidence: ComponentEvidence, apache_errors: bool) -> Reasons:
-    """The likeliest and the second reason of a component (the module docstring)."""
+def reason_of(evidence: ComponentEvidence, loss: bool) -> Reasons:
+    """The likeliest and the second reason of a component (the module docstring); `loss`,
+    its signs of lost packets (`loss_signs`)."""
     for rules, rule in RULE_REASONS:
         if evidence.rules & rules:
-            return rule(evidence, apache_errors)
+            return rule(evidence, loss)
     top = evidence.top_family
     rule = FAMILY_REASONS.get(Family(top)) if top is not None else None
-    return rule(evidence, apache_errors) if rule is not None else DEFAULT_REASONS
+    return rule(evidence, loss) if rule is not None else DEFAULT_REASONS
+
+
+@dataclass(frozen=True)
+class LossSplit:
+    """The split of the network line by the slowed inbound calls (the module docstring)."""
+
+    slow_gap_ms: float  # a call slower than this is slow
+    min_slow_calls: int  # fewer slow calls give no spread
+    spread: float  # a q90 / q10 of the slow calls at or over this is a loss
+
+
+@dataclass(frozen=True)
+class Version:
+    """What separates the passes of the rules explainer (the module docstring); None: the
+    change is not made. `tuning_in_view`: the version was chosen with the tuning days in view,
+    so its number on them is a chosen one."""
+
+    name: str
+    standing_after: timedelta | None  # a rule whose run started longer before counts for nothing
+    loss_split: LossSplit | None
+    tuning_in_view: bool
+
+
+V1 = Version("rules-v1", None, None, tuning_in_view=False)
+# From the train days (scratch `rules-v2/`, 2026-12-18), then measured once on the tuning days.
+V2 = Version(
+    "rules-v2",
+    # On train, 0 of the 43 incidents' rule runs started before t0 and no run of any rule
+    # lasted over 14 minutes: a run already raised 15 minutes at the trigger is longer than any.
+    standing_after=timedelta(minutes=15),
+    loss_split=LossSplit(
+        # An inbound call's normal gap is 1 to 4 ms; a delay or a loss puts it in seconds.
+        slow_gap_ms=1000.0,
+        # The train packet loss on MG02 has exactly 5 slow calls at 300 s: the level keeps it.
+        min_slow_calls=5,
+        # q90 / q10 of the slow calls at 300 s on train: 1.01 to 2.68 on the 4 latency incidents
+        # with 5 slow calls or more (Tomcat03, 4 calls: 1.00; 2 others, none), 4.10 to 12.70 on
+        # 3 of the 4 packet losses (the Apache one, none); the level sits between.
+        spread=3.0,
+    ),
+    tuning_in_view=True,
+)
+VERSIONS = {version.name: version for version in (V1, V2)}
+
+
+def loss_signs(evidence: ComponentEvidence, apache_errors: bool, version: Version) -> bool:
+    """Whether `evidence`'s component shows lost packets: in v1, an Apache's errors; in v2, its
+    slow calls' spread when it has one, else the Apache errors."""
+    spread, split = evidence.slow_call_spread, version.loss_split
+    if split is None or spread is None:
+        return apache_errors
+    return spread >= split.spread
 
 
 def ranked(evidence: Sequence[ComponentEvidence]) -> list[ComponentEvidence]:
@@ -218,25 +292,29 @@ def ranked(evidence: Sequence[ComponentEvidence]) -> list[ComponentEvidence]:
 
 
 def candidate_pairs(
-    evidence: Sequence[ComponentEvidence], apache_errors: bool, design: Design
+    evidence: Sequence[ComponentEvidence], apache_errors: bool, design: Design, version: Version
 ) -> list[tuple[str, str]]:
     """At most `CANDIDATES` (component, reason), ranked (the module docstring)."""
+
+    def reasons(e: ComponentEvidence) -> Reasons:
+        return reason_of(e, loss_signs(e, apache_errors, version))
+
     order = ranked(evidence)
     if design is Design.D2:
-        return [(e.component, reason_of(e, apache_errors)[0]) for e in order[:CANDIDATES]]
+        return [(e.component, reasons(e)[0]) for e in order[:CANDIDATES]]
     first, *others = order
-    likeliest, second = reason_of(first, apache_errors)
+    likeliest, second = reasons(first)
     pairs = [(first.component, likeliest), (first.component, second)]
-    pairs += [(e.component, reason_of(e, apache_errors)[0]) for e in others[:1]]
+    pairs += [(e.component, reasons(e)[0]) for e in others[:1]]
     return pairs
 
 
 def component_evidence(
-    judged: pl.DataFrame, fired: Mapping[str, frozenset[str]]
+    judged: pl.DataFrame, fired: Mapping[str, frozenset[str]], spreads: Mapping[str, float]
 ) -> tuple[list[ComponentEvidence], bool]:
     """The evidence of every component of the closed list, from the calibrated families
-    (`Calibration.judge`) and the rules that decided per component; and whether an Apache's
-    errors are abnormal."""
+    (`Calibration.judge`), the rules that decided per component and the slow-call spreads per
+    component (`slow_call_spreads`); and whether an Apache's errors are abnormal."""
     p: dict[str, dict[str, float]] = {component: {} for component in COMPONENTS}
     excess: dict[str, dict[str, float]] = {component: {} for component in COMPONENTS}
     apache_errors = False
@@ -247,7 +325,8 @@ def component_evidence(
             p[component][family] = p_value
             excess[component][family] = excess_value
     evidence = [
-        ComponentEvidence(c, fired.get(c, frozenset()), p[c], excess[c]) for c in COMPONENTS
+        ComponentEvidence(c, fired.get(c, frozenset()), p[c], excess[c], spreads.get(c))
+        for c in COMPONENTS
     ]
     return evidence, apache_errors
 
@@ -296,6 +375,61 @@ def detector_decisions(
     return pl.concat([frame.select("rule", "component", "at") for frame in frames])
 
 
+def slow_call_spreads(
+    spans: pl.DataFrame, trigger_time: datetime, read_until: datetime, split: LossSplit
+) -> dict[str, float]:
+    """Per callee component of the inbound gap rule with at least `split.min_slow_calls` calls
+    (`ml.rule_features.inbound_call_gaps`) slower than `split.slow_gap_ms` known in
+    `(T - TRIGGER_LEAD, read_until]`: the q90 over the q10 of their gaps (nearest ranks)."""
+    at = pl.col("at")
+    gap = pl.col("gap")
+    inside = (at > instant(trigger_time - TRIGGER_LEAD)) & (at <= instant(read_until))
+    slow = inbound_call_gaps(spans).filter(inside & (gap > split.slow_gap_ms))
+    spreads = (
+        slow.group_by("component")
+        .agg(
+            pl.len().alias("calls"),
+            (
+                gap.quantile(0.9, interpolation="nearest")
+                / gap.quantile(0.1, interpolation="nearest")
+            ).alias("spread"),
+        )
+        .filter(pl.col("calls") >= split.min_slow_calls)
+    )
+    return dict(spreads.select("component", "spread").iter_rows())
+
+
+def standing_rules(
+    decided: pl.DataFrame,
+    read: tuple[datetime, datetime],
+    quiet: timedelta,
+    standing_after: timedelta,
+) -> frozenset[tuple[str, str]]:
+    """The (component, rule) of `decided` (`rule`, `component`, `at`) that decided in
+    `(T - TRIGGER_LEAD, R]`, `read` being (T, R), only inside runs started over
+    `standing_after` before T. A run: consecutive decisions of a (component, rule) less than
+    `quiet` apart; a gap of `quiet` or more starts another, as the detector opens a new
+    episode (`service-anomaly-detector/src/grouping.rs`).
+
+    The detector groups per component; a run here is per (component, rule). Per component, a
+    rule raised for hours would chain into its episode the new rule an incident raises on the
+    same component, and drop it with the standing one; per rule, the new one stays fresh."""
+    trigger_time, read_until = read
+    keys = ["component", "rule"]
+    gap = pl.col("at").diff().over(keys)
+    runs = decided.sort(*keys, "at").with_columns(
+        ((gap >= quiet) | gap.is_null()).cum_sum().over(keys).alias("run")
+    )
+    onsets = runs.with_columns(pl.col("at").min().over(*keys, "run").alias("onset"))
+    at = pl.col("at")
+    inside = onsets.filter(
+        (at > instant(trigger_time - TRIGGER_LEAD)) & (at <= instant(read_until))
+    )
+    fresh = pl.col("onset") >= instant(trigger_time - standing_after)
+    judged = inside.group_by(keys).agg(fresh.any().alias("fresh")).filter(~pl.col("fresh"))
+    return frozenset(judged.select(keys).iter_rows())
+
+
 def rule_levels(rows: Sequence[tuple[str, str, str, Any]]) -> pl.DataFrame:
     """The levels (`component`, `series`, `level`) of a `rule_level.v1` version's rows."""
     return pl.DataFrame(
@@ -307,13 +441,15 @@ def rule_levels(rows: Sequence[tuple[str, str, str, Any]]) -> pl.DataFrame:
 
 @dataclass(frozen=True)
 class DetectorEvidence:
-    """The frozen detector as the explainer reads it: its experiment, its rules, its levels."""
+    """The frozen detector as the explainer reads it: its experiment, its rules, its levels,
+    and the quiet period that groups its decisions (`[detector].quiet_minutes`)."""
 
     experiment: str
     experiment_id: str
     rules: DetectorRules
     levels: pl.DataFrame
     levels_fitted_on: tuple[date, ...]
+    quiet: timedelta
 
 
 @dataclass(frozen=True)
@@ -323,15 +459,22 @@ class RulesExplainer:
     detector: DetectorEvidence
     source: Source = Source.RULES
     design: Design = Design.D1
-    name: str = NAME
+    version: Version = V1
 
     def __post_init__(self) -> None:
         needed = history_needed(self.detector.rules)
+        if self.version.standing_after is not None:
+            # A run's onset is seen when a quiet period before it is read too.
+            needed += self.version.standing_after + self.detector.quiet
         if LOOKBACK < needed:
             raise ValueError(
                 f"Lookback {LOOKBACK}: expected at least {needed}, the history the "
                 f"evidence of {self.detector.experiment} needs"
             )
+
+    @property
+    def name(self) -> str:
+        return self.version.name
 
     @property
     def title(self) -> str:
@@ -353,17 +496,33 @@ class RulesExplainer:
         wait_s = wait_seconds(trigger_time, read_until)
         points = family_points(telemetry, self.calibration.counters)
         judged = self.calibration.judge(window_scores(points, trigger_time, read_until), wait_s)
-        evidence, apache_errors = component_evidence(judged, self._fired(telemetry, trigger_time))
-        pairs = candidate_pairs(evidence, apache_errors, self.design)
+        split = self.version.loss_split
+        spreads = (
+            {}
+            if split is None
+            else slow_call_spreads(telemetry.spans, trigger_time, read_until, split)
+        )
+        fired = self._fired(telemetry, trigger_time)
+        evidence, apache_errors = component_evidence(judged, fired, spreads)
+        pairs = candidate_pairs(evidence, apache_errors, self.design, self.version)
         return tuple(Candidate(component, reason, trigger_time) for component, reason in pairs)
 
     def _fired(self, telemetry: Telemetry, trigger_time: datetime) -> dict[str, frozenset[str]]:
-        """Per component, the rules that decided in `(T - TRIGGER_LEAD, read limit]`."""
+        """Per component, the rules that decided in `(T - TRIGGER_LEAD, read limit]`, but for
+        the standing ones of the version (`standing_rules`)."""
         if self.source is Source.FAMILIES:
             return {}
         decided = detector_decisions(telemetry, self.detector.levels, self.detector.rules)
         after = pl.col("at") > instant(trigger_time - TRIGGER_LEAD)
         inside = decided.filter(after & (pl.col("at") <= instant(telemetry.end)))
+        standing = self.version.standing_after
+        if standing is not None:
+            read = (trigger_time, telemetry.end)
+            dropped = standing_rules(decided, read, self.detector.quiet, standing)
+            is_standing = pl.struct("component", "rule").is_in(
+                [{"component": c, "rule": r} for c, r in dropped]
+            )
+            inside = inside.filter(~is_standing)
         grouped = inside.group_by("component").agg(pl.col("rule").unique())
         return {component: frozenset(rules) for component, rules in grouped.iter_rows()}
 
@@ -383,7 +542,21 @@ class RulesExplainer:
             "explainer.lookback_s": LOOKBACK.total_seconds(),
             "explainer.reads_telemetry": True,
             **{f"explainer.hand.{key}": value for key, value in hand_values().items()},
+            **self._version_params(),
         }
+
+    def _version_params(self) -> dict[str, Any]:
+        """The values of the changes of the version; none for rules-v1."""
+        version, params = self.version, {}
+        if version.standing_after is not None:
+            params["explainer.standing_after_s"] = version.standing_after.total_seconds()
+            params["explainer.run_quiet_s"] = self.detector.quiet.total_seconds()
+        split = version.loss_split
+        if split is not None:
+            params["explainer.slow_gap_ms"] = split.slow_gap_ms
+            params["explainer.min_slow_calls"] = split.min_slow_calls
+            params["explainer.loss_spread"] = split.spread
+        return params
 
     def describe(self) -> str:
         """One line for the result table."""
@@ -398,7 +571,24 @@ class RulesExplainer:
             f"{rules}the cause families calibrated by {self.calibration.version_id} "
             f"(fitted on {_days(self.calibration.fitted_on)}); reads the telemetry from "
             f"{LOOKBACK.total_seconds() / 60:.0f} min before the trigger to its read limit"
+            f"{self._version_text()}"
         )
+
+    def _version_text(self) -> str:
+        version, text = self.version, ""
+        if version.standing_after is not None:
+            minutes = version.standing_after.total_seconds() / 60
+            text += (
+                f"; a rule run that started over {minutes:.0f} min before the trigger ranks nothing"
+            )
+        split = version.loss_split
+        if split is not None:
+            text += (
+                f"; packet loss against latency by the q90/q10 of the inbound calls slower than "
+                f"{split.slow_gap_ms:.0f} ms ({split.min_slow_calls} or more; a loss at "
+                f"{split.spread} or over), else by the Apache errors"
+            )
+        return text
 
 
 def _days(days: Sequence[date]) -> str:

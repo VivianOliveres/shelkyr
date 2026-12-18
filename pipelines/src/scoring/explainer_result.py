@@ -5,6 +5,8 @@
     just score-explainer train --wait 600
     just score-explainer tuning --wait 300 --explainer rules-v1 \
         --calibration family-calibration-train-v1 [--source families] [--design D2]
+    just score-explainer tuning --wait 300 --explainer rules-v2 \
+        --calibration family-calibration-train-v2
 
 A scenario is a name of the catalogue (`scenarios/bank.toml`), `days` for every day scenario,
 or `train` or `tuning` for the day scenarios of that role (`scoring.catalogue`). For each
@@ -15,11 +17,12 @@ computed once over the pooled incidents.
 
 The explainer (`--explainer`) is, by default, the constant of `explainer.constant`, the number
 to beat (`rca-evaluation` rule 11), fitted here on the labels of the train days and nothing
-else. `rules-v1` is the rules explainer of `explainer.rules`: it reads the telemetry up to each
-trigger's read limit, the normal state of levels its detector experiment names and the
-calibration `--calibration` names, both read from Postgres and fitted on train days only;
-`--source` (`rules`, the default, or `families`) and `--design` (`D1`, the default, or `D2`)
-choose its variant and are refused with the constant. Scored on a day an explainer was fitted
+else. `rules-v1` and `rules-v2` are the versions of the rules explainer of `explainer.rules`
+(`VERSIONS`): it reads the telemetry up to each trigger's read limit, the normal state of
+levels its detector experiment names and the calibration `--calibration` names, both read
+from Postgres and fitted on train days only, and that experiment's quiet period; `--source`
+(`rules`, the default, or `families`) and `--design` (`D1`, the default, or `D2`) choose its
+variant and are refused with the constant. Scored on a day an explainer was fitted
 on, the result is in-sample and says so.
 
 A list holding a scenario of an eval day is refused before anything is read unless
@@ -27,7 +30,7 @@ A list holding a scenario of an eval day is refused before anything is read unle
 names the day roles pooled, the stage and the wait.
 
 Reads: the labels (`scoring.labels`) of the listed scenarios, and the train days' for the
-constant. For `rules-v1`: the bronze telemetry around each trigger, up to its read limit
+constant. For a rules explainer: the bronze telemetry around each trigger, up to its read limit
 (`explainer.telemetry`), the two normal states (Postgres, read only), the experiment file.
 Writes: one MLflow run (experiment `RESULT_MLFLOW_EXPERIMENT`): the day roles, the stage, the
 wait, the explainer's parameters, the scoring parameters, the code provenance, the metrics,
@@ -51,13 +54,13 @@ from explainer.calibration import CalibrationMismatchError, calibration_of
 from explainer.constant import NAME, ConstantExplainer, fit_constant_explainer
 from explainer.rules import (
     DETECTOR_EXPERIMENT,
+    VERSIONS,
     Design,
     DetectorEvidence,
     RulesExplainer,
     Source,
     rule_levels,
 )
-from explainer.rules import NAME as RULES_NAME
 from ml.normal_state import UnknownVersionError, check_version_id, read_version
 from ml.reproducibility import log_run_provenance
 from ml.rule_features import LEVEL_KIND, DetectorRules
@@ -132,7 +135,8 @@ EXPECTED_ERRORS: tuple[type[Exception], ...] = (
     UnknownVersionError,  # a normal state of the rules explainer is not written
     CalibrationMismatchError,  # its calibration was scored with other hand values
 )
-EXPLAINERS = (NAME, RULES_NAME)
+EXPLAINERS = (NAME, *VERSIONS)
+_RULES_NAMES = " and ".join(VERSIONS)
 _ELEMENT_NAMES = {Element.ALL: "all three"}
 
 
@@ -184,6 +188,20 @@ class ExplainerResult:
             return ()
         return tuple(day for day in self.scored_days if day_role(day) is DayRole.TUNING)
 
+    @property
+    def version_tuning_in_view(self) -> bool:
+        """The explainer is a rules version chosen with the tuning days in view."""
+        explainer = self.explainer
+        return isinstance(explainer, RulesExplainer) and explainer.version.tuning_in_view
+
+    @property
+    def chosen_tuning_days(self) -> tuple[date, ...]:
+        """The tuning days scored by a version chosen with them in view: its number on them is
+        a chosen one (`.claude/decisions/architecture.md`, 2026-12-18, rules-v2)."""
+        if not self.version_tuning_in_view:
+            return ()
+        return tuple(day for day in self.scored_days if day_role(day) is DayRole.TUNING)
+
 
 def wait_choices() -> list[int]:
     """The waits the command offers, in seconds."""
@@ -224,17 +242,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--source",
         choices=[source.value for source in Source],
-        help="rules-v1 only: what ranks the components; default rules",  # pragma: no mutate
+        help="rules explainers only: what ranks the components; default rules",  # pragma: no mutate
     )
     parser.add_argument(
         "--design",
         choices=[design.value for design in Design],
-        help="rules-v1 only: the order of the candidates; default D1",  # pragma: no mutate
+        help="rules explainers only: the order of the candidates; default D1",  # pragma: no mutate
     )
     parser.add_argument(
         "--calibration",
         type=check_version_id,
-        help="rules-v1 only, required: the version of its family calibration",  # pragma: no mutate
+        help="rules explainers only, required: the version of its calibration",  # pragma: no mutate
     )
     return parser
 
@@ -243,13 +261,13 @@ def _variant(parser: argparse.ArgumentParser, args: argparse.Namespace) -> dict[
     """The explainer's fields of the request; a variant option of another explainer, or the
     rules explainer without its calibration, is refused (exit 2)."""
     variant = {"source": args.source, "design": args.design, "calibration": args.calibration}
-    if args.explainer != RULES_NAME:
+    if args.explainer not in VERSIONS:
         given = [f"--{key}" for key, value in variant.items() if value is not None]
         if given:
-            parser.error(f"{', '.join(given)}: options of {RULES_NAME} only")
+            parser.error(f"{', '.join(given)}: options of {_RULES_NAMES} only")
         return {"explainer": args.explainer}
     if args.calibration is None:
-        parser.error(f"--explainer {RULES_NAME} needs --calibration VERSION")
+        parser.error(f"--explainer {args.explainer} needs --calibration VERSION")
     return {
         "explainer": args.explainer,
         "source": Source(args.source or Source.RULES.value),
@@ -275,11 +293,13 @@ def parse_request(argv: list[str] | None = None) -> ExplainerRequest:
 
 
 def load_rules_explainer(db: Any, s3: S3Client, request: ExplainerRequest) -> RulesExplainer:
-    """The rules explainer of `request`: its detector experiment's rules (the experiment file
-    of `DETECTOR_EXPERIMENT`), the normal state of levels it names and the calibration of the
-    request, both read from `db` and fitted on train days only (`TrainDaysOnlyError`)."""
+    """The rules explainer of `request`, of the version it names: its detector experiment's
+    rules and quiet period (the experiment file of `DETECTOR_EXPERIMENT`), the normal state of
+    levels it names and the calibration of the request, both read from `db` and fitted on
+    train days only (`TrainDaysOnlyError`)."""
     experiment = load_experiment(repository_root() / "experiments" / f"{DETECTOR_EXPERIMENT}.toml")
-    rules = DetectorRules.of_section(experiment.config["detector"])
+    section = experiment.config["detector"]
+    rules = DetectorRules.of_section(section)
     levels_days, level_rows = read_version(db, rules.normal_state, LEVEL_KIND)
     calibration_days, calibration_rows = read_version(
         db, request.calibration or "", CALIBRATION_KIND
@@ -290,11 +310,14 @@ def load_rules_explainer(db: Any, s3: S3Client, request: ExplainerRequest) -> Ru
         rules,
         rule_levels(level_rows),
         tuple(require_train_days(levels_days)),
+        timedelta(minutes=section["quiet_minutes"]),
     )
     calibration = calibration_of(
         request.calibration or "", require_train_days(calibration_days), calibration_rows
     )
-    return RulesExplainer(s3, calibration, detector, request.source, request.design)
+    return RulesExplainer(
+        s3, calibration, detector, request.source, request.design, VERSIONS[request.explainer]
+    )
 
 
 def compute_result(
@@ -354,7 +377,17 @@ def log_result(result: ExplainerResult) -> str:
 
 
 def _tags(result: ExplainerResult) -> dict[str, str]:
+    # Only for a version chosen on the tuning days: the tags of the others are unchanged.
+    chosen = (
+        {
+            "version_chosen_with_tuning_in_view": "true",
+            "tuning_number_chosen": str(bool(result.chosen_tuning_days)).lower(),
+        }
+        if result.version_tuning_in_view
+        else {}
+    )
     return {
+        **chosen,
         "day_roles": ",".join(roles_in_order(result.listed)),
         "eval_days_scored": str(DayRole.EVAL in roles_in_order(result.listed)).lower(),
         "stage": STAGE,
@@ -414,6 +447,12 @@ def render_table(result: ExplainerResult) -> str:
             f"RULES IN VIEW: the detector's rules were designed with these days in view ({days}): "
             "a rules-source score on them flatters the variant, not a clean measure"
         )
+    if result.chosen_tuning_days:
+        days = ", ".join(str(day) for day in result.chosen_tuning_days)
+        lines.append(
+            f"CHOSEN ON THE TUNING DAYS: {result.explainer.name} was chosen with these days in "
+            f"view ({days}): its number on them is a chosen one, not a clean measure"
+        )
     lines += [
         f"{len(result.listed)} scenario(s): {', '.join(s.name for s in result.listed)}; "
         f"{incidents} incident(s)",
@@ -472,7 +511,7 @@ def run(request: ExplainerRequest, config: Config) -> str:
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     s3 = S3Client.from_config(config)
     explainer = None
-    if request.explainer == RULES_NAME:
+    if request.explainer in VERSIONS:
         # autocommit: set, checked by require_shelkyr_endpoints; read only, it loads.
         with psycopg.connect(config.database_url or "", autocommit=True) as db:
             db.read_only = True

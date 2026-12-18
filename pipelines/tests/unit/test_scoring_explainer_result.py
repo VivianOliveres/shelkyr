@@ -17,7 +17,7 @@ import scoring.explainer_result as cli
 from config import load_config
 from explainer.calibration import CalibrationMismatchError, scoring_values
 from explainer.constant import NAME, ConstantExplainer
-from explainer.rules import Design, Source
+from explainer.rules import V1, V2, Design, Source
 from ml.normal_state import UnknownVersionError
 from replayer.isolation import ForeignEndpointError
 from scoring.catalogue import render
@@ -487,12 +487,26 @@ def test_parse_request_of_the_rules_explainer_reads_its_variant_with_its_default
     assert parse_request(["tuning", "--wait", "300"]).explainer == NAME
 
 
+def test_parse_request_of_rules_v2_reads_it_with_the_variant_of_rules_v1():
+    found = parse_request(
+        ["tuning", "--wait", "300", "--explainer", "rules-v2", "--calibration", "cal-v1"]
+    )
+
+    assert (found.explainer, found.source, found.design, found.calibration) == (
+        "rules-v2",
+        Source.RULES,
+        Design.D1,
+        "cal-v1",
+    )
+
+
 @pytest.mark.parametrize(
     ("argv", "named"),
     [
-        (["--source", "families"], "--source: options of rules-v1 only"),
+        (["--source", "families"], "--source: options of rules-v1 and rules-v2 only"),
         (["--design", "D2", "--calibration", "cal-v1"], "--design, --calibration: options of"),
-        (["--explainer", "rules-v1"], "needs --calibration VERSION"),
+        (["--explainer", "rules-v1"], "--explainer rules-v1 needs --calibration VERSION"),
+        (["--explainer", "rules-v2"], "--explainer rules-v2 needs --calibration VERSION"),
         (["--explainer", "rules-v1", "--calibration", "Bad Id"], "invalid check_version_id value"),
         (["--explainer", "other"], "invalid choice"),
     ],
@@ -570,6 +584,24 @@ def test_load_rules_explainer_reads_its_experiment_levels_and_calibration(s3):
     assert loaded.params()["explainer.calibration_version"] == "cal-v1"
 
 
+@pytest.mark.parametrize(("name", "version"), [("rules-v1", V1), ("rules-v2", V2)])
+def test_load_rules_explainer_gives_the_version_named_and_the_detector_quiet_period(
+    s3, name, version
+):
+    db = Versions(
+        {
+            "rule-levels-train-v4": ("rule_level", [D04], [LEVEL_ROW]),
+            "cal-v1": ("family_calibration", [D04], [controls_row()]),
+        }
+    )
+
+    loaded = cli.load_rules_explainer(db, s3, dataclasses.replace(rules_request(), explainer=name))
+
+    assert loaded.version is version
+    # `quiet_minutes` of experiments/rule-levels-v4.toml.
+    assert loaded.detector.quiet == timedelta(minutes=15)
+
+
 @pytest.mark.parametrize("fitted", ["rule-levels-train-v4", "cal-v1"])
 def test_load_rules_explainer_of_a_normal_state_fitted_on_a_tuning_day_refuses(s3, fitted):
     versions = {
@@ -643,6 +675,17 @@ def test_run_of_the_rules_explainer_loads_it_on_a_read_only_connection(
     assert connections == [((INVENTED_URL,), {"autocommit": True})]
 
 
+def test_run_of_rules_v2_loads_it_like_rules_v1(monkeypatch, opened, connections):
+    monkeypatch.setattr(cli, "load_rules_explainer", lambda db, s3, r: f"loaded {r.explainer}")
+    monkeypatch.setattr(cli, "compute_result", lambda s3, r, e: f"result of {e}")
+    monkeypatch.setattr(cli, "log_result", lambda result: f"run-id of {result}")
+    monkeypatch.setattr(cli, "render_table", lambda result: "table")
+    request = dataclasses.replace(rules_request(), explainer="rules-v2")
+
+    assert cli.run(request, load_config(OWN)) == "run-id of result of loaded rules-v2"
+    assert len(connections) == 1
+
+
 def test_run_of_the_constant_opens_no_database(monkeypatch, opened, connections):
     monkeypatch.setattr(cli, "compute_result", lambda s3, r, e: f"result of {e}")
     monkeypatch.setattr(cli, "log_result", lambda result: f"run-id of {result}")
@@ -676,15 +719,18 @@ RULES_IN_VIEW_LINE = (
 )
 
 
-def rules_result(s3, scenario: Scenario, source: Source) -> cli.ExplainerResult:
-    """A result over `scenario`, its explainer the rules explainer of `source`."""
+def rules_result(
+    s3, scenario: Scenario, source: Source, name: str = "rules-v1"
+) -> cli.ExplainerResult:
+    """A result over `scenario`, its explainer the rules explainer `name` of `source`."""
     db = Versions(
         {
             "rule-levels-train-v4": ("rule_level", [D04], [LEVEL_ROW]),
             "cal-v1": ("family_calibration", [D04], [controls_row()]),
         }
     )
-    loaded = cli.load_rules_explainer(db, s3, rules_request(source=source))
+    asked = dataclasses.replace(rules_request(source=source), explainer=name)
+    loaded = cli.load_rules_explainer(db, s3, asked)
     return dataclasses.replace(compute_result(s3, request(scenario)), explainer=loaded)
 
 
@@ -705,6 +751,35 @@ def test_a_rules_source_result_on_tuning_days_says_the_rules_were_designed_on_th
 
     assert (RULES_IN_VIEW_LINE in render_table(result).split("\n")) is in_view
     assert mlflow.tags["detector_rules_in_view"] == str(in_view).lower()
+
+
+CHOSEN_LINE = (
+    "CHOSEN ON THE TUNING DAYS: rules-v2 was chosen with these days in view (2021-03-09): its "
+    "number on them is a chosen one, not a clean measure"
+)
+CHOSEN_TAGS = ("version_chosen_with_tuning_in_view", "tuning_number_chosen")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("rules-v2", TUNING, True, {CHOSEN_TAGS[0]: "true", CHOSEN_TAGS[1]: "true"}),
+        ("rules-v2", TRAIN, False, {CHOSEN_TAGS[0]: "true", CHOSEN_TAGS[1]: "false"}),
+        ("rules-v1", TUNING, False, {}),  # rules-v1's output and tags are unchanged
+    ],
+)
+def test_a_result_of_a_version_chosen_on_the_tuning_days_says_its_tuning_number_is_chosen(
+    s3, mlflow, case
+):
+    name, scenario, line, tags = case
+    result = rules_result(s3, scenario, Source.RULES, name)
+
+    log_result(result)
+
+    lines = render_table(result).split("\n")
+    assert (CHOSEN_LINE in lines) is line
+    assert line or not any(text.startswith("CHOSEN ON") for text in lines)
+    assert {key: value for key, value in mlflow.tags.items() if key in CHOSEN_TAGS} == tags
 
 
 def test_a_constant_result_on_tuning_days_has_no_rules_in_view(s3, mlflow):

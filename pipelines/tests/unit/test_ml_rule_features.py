@@ -26,6 +26,7 @@ from ml.rule_features import (
     RuleSettings,
     component_type,
     decisions,
+    inbound_call_gaps,
     inbound_calls,
     kpi_filter,
     kpi_readings,
@@ -248,6 +249,22 @@ def test_inbound_calls_mean_the_gaps_of_the_calls_of_each_callee_and_minute():
     assert found.rows() == [
         ("MG01", at(4, 10), 1, 7.0),
         ("Tomcat01", at(4, 10), 3, 30.0),
+    ]
+
+
+def test_inbound_call_gaps_give_each_call_of_a_callee_type_its_gap_at_its_later_span():
+    rows = [
+        a_span("Tomcat01", ("c1", "10"), (0, 59), 500),
+        a_span("MG01", ("11", "c1"), (1, 1), 100),
+        *a_call(("Tomcat02", "Tomcat01"), 2, (2, 30), 30),
+        *a_call(("Tomcat01", "Mysql01"), 5, (0, 50), 1000),  # not a type of the rule
+    ]
+
+    found = inbound_call_gaps(spans(rows)).sort("at")
+
+    assert found.rows() == [
+        ("MG01", at(4, 10, 1, 1), 400.0),
+        ("Tomcat01", at(4, 10, 2, 30), 30.0),
     ]
 
 

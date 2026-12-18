@@ -10,7 +10,7 @@ from datetime import date, timedelta
 import numpy as np
 import polars as pl
 import pytest
-from replayer_bronze import D04, REPO, at, container, log, write_bronze
+from replayer_bronze import D04, REPO, at, container, log, span, write_bronze
 
 import explainer.rules as rules_module
 from explainer.calibration import P_ABNORMAL, Calibration, calibration_of, scoring_values
@@ -26,18 +26,26 @@ from explainer.rules import (
     LOSS,
     MEMORY,
     OOM,
+    V1,
+    V2,
+    VERSIONS,
     ComponentEvidence,
     Design,
     DetectorEvidence,
+    LossSplit,
     RulesExplainer,
     Source,
+    Version,
     candidate_pairs,
     component_evidence,
     detector_decisions,
     history_needed,
+    loss_signs,
     ranked,
     reason_of,
     rule_levels,
+    slow_call_spreads,
+    standing_rules,
 )
 from explainer.telemetry import APACHE_ACCESS, TIME, Telemetry
 from ml.rule_features import DetectorRules
@@ -209,7 +217,7 @@ def test_candidate_pairs_d1_give_the_first_component_twice_then_the_second():
     first = evidence("Tomcat02", {"memory_rise"})
     second = evidence("Mysql02", disk_io=0.002)
 
-    pairs = candidate_pairs(all_components(Tomcat02=first, Mysql02=second), False, Design.D1)
+    pairs = candidate_pairs(all_components(Tomcat02=first, Mysql02=second), False, Design.D1, V1)
 
     assert pairs == [("Tomcat02", MEMORY), ("Tomcat02", OOM), ("Mysql02", DISK_IO)]
 
@@ -221,7 +229,7 @@ def test_candidate_pairs_d2_give_the_first_three_components_with_their_likeliest
         "MG01": evidence("MG01", trace_gap=0.004),
     }
 
-    pairs = candidate_pairs(all_components(**given), True, Design.D2)
+    pairs = candidate_pairs(all_components(**given), True, Design.D2, V1)
 
     assert pairs == [("Tomcat02", MEMORY), ("Mysql02", DISK_IO), ("MG01", LOSS)]
     assert len(pairs) == CANDIDATES
@@ -248,7 +256,7 @@ def test_component_evidence_keeps_cause_families_and_reads_the_apache_errors_as_
         ("dockerA1", "cpu", 0.002),  # off the closed list
     ]
 
-    found, apache_errors = component_evidence(judged(rows), {"MG01": frozenset({"cpu_high"})})
+    found, apache_errors = component_evidence(judged(rows), {"MG01": frozenset({"cpu_high"})}, {})
 
     by_name = {e.component: e for e in found}
     assert [e.component for e in found] == list(COMPONENTS)
@@ -260,7 +268,7 @@ def test_component_evidence_keeps_cause_families_and_reads_the_apache_errors_as_
 
 def test_component_evidence_with_apache_errors_over_the_level_is_no_splitter():
     _found, apache_errors = component_evidence(
-        judged([("apache01", "log_errors", np.nextafter(P_ABNORMAL, 1))]), {}
+        judged([("apache01", "log_errors", np.nextafter(P_ABNORMAL, 1))]), {}, {}
     )
 
     assert not apache_errors
@@ -292,7 +300,12 @@ def detector(rules: DetectorRules | None = None) -> DetectorEvidence:
         )
     ]
     return DetectorEvidence(
-        "rule-levels-v4", "0123456789abcdef", rules or v4_rules(), rule_levels(rows), (D04,)
+        "rule-levels-v4",
+        "0123456789abcdef",
+        rules or v4_rules(),
+        rule_levels(rows),
+        (D04,),
+        timedelta(minutes=15),
     )
 
 
@@ -457,7 +470,7 @@ def test_rules_explainer_params_name_its_variant_normal_states_and_hand_values()
 
 
 def test_component_evidence_reads_errors_of_the_apaches_only_as_the_splitter():
-    _found, apache_errors = component_evidence(judged([("Tomcat01", "log_errors", 0.001)]), {})
+    _found, apache_errors = component_evidence(judged([("Tomcat01", "log_errors", 0.001)]), {}, {})
 
     assert not apache_errors
 
@@ -492,7 +505,7 @@ def test_candidate_pairs_d1_split_the_network_reasons_of_both_components_by_the_
         "MG01": evidence("MG01", trace_share=0.002),
     }
 
-    pairs = candidate_pairs(all_components(**given), True, Design.D1)
+    pairs = candidate_pairs(all_components(**given), True, Design.D1, V1)
 
     assert pairs == [("Tomcat01", LOSS), ("Tomcat01", LATENCY), ("MG01", LOSS)]
 
@@ -500,13 +513,13 @@ def test_candidate_pairs_d1_split_the_network_reasons_of_both_components_by_the_
 def test_component_evidence_keeps_the_splitter_once_one_apache_errors_is_abnormal():
     rows = [("apache01", "log_errors", ABNORMAL), ("apache02", "log_errors", 0.5)]
 
-    _found, apache_errors = component_evidence(judged(rows), {})
+    _found, apache_errors = component_evidence(judged(rows), {}, {})
 
     assert apache_errors
 
 
 def test_component_evidence_keeps_the_excess_of_each_cause_family():
-    found, _ = component_evidence(judged([("Tomcat01", "cpu", 0.2)]), {})
+    found, _ = component_evidence(judged([("Tomcat01", "cpu", 0.2)]), {}, {})
 
     assert next(e for e in found if e.component == "Tomcat01").excess == {"cpu": 2.0}
 
@@ -786,3 +799,345 @@ def test_the_reader_keeps_every_log_the_frozen_rules_read():
     assert count is not None and count.gate is not None and share is not None
 
     assert {count.log_name, count.gate.log_name, share.log_name} <= set(LOG_NAMES)
+
+
+# --- rules-v2: the two changes, each against rules-v1 on the same evidence -----------------
+
+
+def test_versions_are_v1_unchanged_and_v2_with_its_two_rules():
+    # Every value of a version, written out: a later version cannot change rules-v2 silently.
+    assert VERSIONS == {"rules-v1": V1, "rules-v2": V2}
+    assert V1 == Version("rules-v1", None, None, tuning_in_view=False)
+    assert V2 == Version(
+        "rules-v2",
+        timedelta(minutes=15),
+        LossSplit(slow_gap_ms=1000.0, min_slow_calls=5, spread=3.0),
+        tuning_in_view=True,
+    )
+
+
+def _v2_values() -> tuple[timedelta, LossSplit]:
+    assert V2.standing_after is not None and V2.loss_split is not None
+    return V2.standing_after, V2.loss_split
+
+
+STANDING_AFTER, SPLIT = _v2_values()
+SLOW_GAP_MS, MIN_SLOW_CALLS, LOSS_SPREAD = SPLIT.slow_gap_ms, SPLIT.min_slow_calls, SPLIT.spread
+
+
+def decided(rows: list[tuple[str, str, float]]) -> pl.DataFrame:
+    """Rule decisions (rule, component, minutes after T)."""
+    return pl.DataFrame(
+        [(r, c, T + timedelta(minutes=m)) for r, c, m in rows],
+        schema={"rule": pl.String, "component": pl.String, "at": TIME},
+        orient="row",
+    )
+
+
+QUIET = timedelta(minutes=15)
+
+
+def test_standing_rules_name_a_rule_whose_run_started_over_the_standing_age_before_the_trigger():
+    rows = [
+        # Raised every 2 minutes since T - 40: one run, started 40 minutes before.
+        *(("tier_share_low", "Tomcat02", m) for m in range(-40, 3, 2)),
+        ("inbound_gap_high", "Tomcat02", 1),  # a fresh rule of the same component
+        ("inbound_gap_high", "Tomcat01", 2),
+        ("cpu_high", "MG01", -14),  # started 14 minutes before: under the standing age
+        ("cpu_high", "MG01", -1),
+        ("cpu_high", "MG01", 1),
+        ("memory_rise", "IG01", -30),  # nothing in the window: not a rule that decided
+        # Raised until 2 minutes before, then 1 ms after the read limit: none in the window.
+        *(("cpu_high", "IG02", m) for m in range(-30, -1, 2)),
+        ("cpu_high", "IG02", 5 + 1 / 60_000),
+    ]
+
+    found = standing_rules(decided(rows), (T, T + WAIT), QUIET, STANDING_AFTER)
+
+    assert found == {("Tomcat02", "tier_share_low")}
+
+
+@pytest.mark.parametrize(
+    ("before", "standing"),
+    [
+        # An onset at the standing age before the trigger is not over it; 1 ms earlier is.
+        ([-15.0, -5.0], False),
+        ([-15.0 - 1 / 60_000, -5.0], True),
+        # Gaps under the quiet period chain one run; a gap of the quiet period starts another,
+        # as the detector opens a new episode (`service-anomaly-detector/src/grouping.rs`).
+        ([-20.0, -5.0 - 1 / 60_000], True),
+        ([-20.0, -5.0], False),
+    ],
+)
+def test_standing_rules_chain_a_run_up_to_the_quiet_period_and_judge_its_onset(before, standing):
+    rows = [*(("cpu_high", "MG01", m) for m in before), ("cpu_high", "MG01", 1)]
+
+    found = standing_rules(decided(rows), (T, T + WAIT), QUIET, STANDING_AFTER)
+
+    assert (("MG01", "cpu_high") in found) is standing
+
+
+def test_standing_rules_read_the_decisions_in_any_order():
+    rows = [*(("tier_share_low", "Tomcat02", m) for m in range(-40, 3, 2))]
+    rows += [("cpu_high", "MG01", -30), ("cpu_high", "MG01", 1)]  # 31 minutes apart: fresh
+
+    found = standing_rules(decided(rows[::-1]), (T, T + WAIT), QUIET, STANDING_AFTER)
+
+    assert found == {("Tomcat02", "tier_share_low")}
+
+
+def test_standing_rules_read_the_window_after_the_lead_up_to_the_read_limit_included():
+    rows = [
+        # A standing run whose last decision is at the lead: not in the window.
+        *(("memory_rise", "Redis01", m) for m in range(-40, -1, 2)),
+        ("memory_rise", "Redis01", -1),
+        # A standing run whose one decision in the window is at the read limit: in it.
+        *(("memory_rise", "Redis02", m) for m in range(-40, -1, 2)),
+        ("memory_rise", "Redis02", WAIT.total_seconds() / 60),
+    ]
+
+    found = standing_rules(decided(rows), (T, T + WAIT), QUIET, STANDING_AFTER)
+
+    assert found == {("Redis02", "memory_rise")}
+
+
+def test_fired_of_v2_drops_a_standing_rule_and_v1_keeps_it(monkeypatch):
+    rows = [*(("tier_share_low", "Tomcat02", m) for m in range(-40, 3, 2))]
+    rows.append(("inbound_gap_high", "Tomcat01", 2))
+    # Decided 40 minutes before, then quiet for longer than the detector's quiet period: fresh.
+    rows += [("inbound_gap_high", "Tomcat03", -40), ("inbound_gap_high", "Tomcat03", 2)]
+    # Started 20 minutes before, chained by gaps of 14 and 7 minutes: standing.
+    rows += [("cpu_high", "Tomcat04", m) for m in (-20, -6, 1)]
+    monkeypatch.setattr(rules_module, "detector_decisions", lambda t, levels, rules: decided(rows))
+    v1 = RulesExplainer(None, a_calibration(CONTROLS), detector())  # type: ignore[arg-type]
+    v2 = RulesExplainer(None, a_calibration(CONTROLS), detector(), version=V2)  # type: ignore[arg-type]
+
+    assert v1._fired(telemetry([], T + WAIT), T) == {
+        "Tomcat02": {"tier_share_low"},
+        "Tomcat01": {"inbound_gap_high"},
+        "Tomcat03": {"inbound_gap_high"},
+        "Tomcat04": {"cpu_high"},
+    }
+    assert v2._fired(telemetry([], T + WAIT), T) == {
+        "Tomcat01": {"inbound_gap_high"},
+        "Tomcat03": {"inbound_gap_high"},
+    }
+
+
+STANDING_ON_TOMCAT02 = [*(("tier_share_low", "Tomcat02", m) for m in range(-40, 3, 2))]
+
+
+def test_explain_read_of_v2_ranks_a_standing_rule_below_a_component_of_its_families(monkeypatch):
+    # A rise of 2 points on Tomcat03: no rule; its family rarer than every control.
+    rows = fs_rows("Tomcat03", [*flat_hour("Tomcat03"), (60, 42.0)])
+    monkeypatch.setattr(
+        rules_module, "detector_decisions", lambda t, levels, r: decided(STANDING_ON_TOMCAT02)
+    )
+    found = {
+        version.name: RulesExplainer(
+            None,
+            a_calibration(CONTROLS),
+            detector(),
+            version=version,  # type: ignore[arg-type]
+        ).explain_read(telemetry(rows, T + WAIT), T)[0]
+        for version in (V1, V2)
+    }
+
+    assert (found["rules-v1"].component, found["rules-v1"].reason) == ("Tomcat02", LATENCY)
+    assert (found["rules-v2"].component, found["rules-v2"].reason) == ("Tomcat03", DISK_SPACE)
+
+
+def test_explain_read_of_v2_still_nominates_a_standing_component_by_its_families(monkeypatch):
+    rows = fs_rows("Tomcat02", [*flat_hour("Tomcat02"), (60, 42.0)])
+    monkeypatch.setattr(
+        rules_module, "detector_decisions", lambda t, levels, r: decided(STANDING_ON_TOMCAT02)
+    )
+    explainer = RulesExplainer(None, a_calibration(CONTROLS), detector(), version=V2)  # type: ignore[arg-type]
+
+    found = explainer.explain_read(telemetry(rows, T + WAIT), T)
+
+    # Named by its disk space family, not by the network line of the standing rule.
+    assert (found[0].component, found[0].reason) == ("Tomcat02", DISK_SPACE)
+
+
+def a_call_to(callee: str, n: int, seconds: float, gap: float) -> list[dict]:
+    """A client span of Tomcat01 and the server span of `callee` it parents, both ending
+    `seconds` after T, the client `gap` ms longer."""
+    end = T + timedelta(seconds=seconds)
+    client = {**span(end, f"c{n}", int(100 + gap)), "parent_id": f"{n}0"}
+    server = {**span(end, f"{n}1", 100), "cmdb_id": callee, "parent_id": f"c{n}"}
+    return [client, server]
+
+
+def calls_to(callee: str, gaps: list[float], seconds: float = 60.0, first: int = 1) -> list[dict]:
+    return [
+        row for i, gap in enumerate(gaps) for row in a_call_to(callee, first + i, seconds + i, gap)
+    ]
+
+
+def test_slow_call_spreads_give_q90_over_q10_of_the_slow_calls_of_each_callee():
+    rows = (
+        calls_to("MG01", [1500, 3000, 6000, 12000, 24000])
+        # Not slow, the 1 s included; two of them, or the q10 of seven would not show one.
+        + calls_to("MG01", [2, 3, SLOW_GAP_MS, SLOW_GAP_MS], first=10)
+        + calls_to("Tomcat04", [13000, 13100, 13200, 13300, 13400], first=20)
+        + calls_to("Tomcat03", [5000] * (MIN_SLOW_CALLS - 1), first=30)  # too few
+        + calls_to("Mysql01", [5000, 9000, 20000, 40000, 80000], first=40)  # not a callee type
+    )
+
+    found = slow_call_spreads(spans_of(rows), T, T + WAIT, SPLIT)
+
+    assert found.keys() == {"MG01", "Tomcat04"}
+    assert found["MG01"] == pytest.approx(24000 / 1500)
+    assert found["Tomcat04"] == pytest.approx(13400 / 13000)
+
+
+def test_slow_call_spreads_read_calls_after_the_trigger_lead_up_to_the_read_limit():
+    # Four slow calls inside the window, others on each bound: those at the lead are not
+    # inside, the one at the read limit is. Two at the lead and two after the limit: read, each
+    # pair would lower the q10 of the calls.
+    inside = calls_to("MG01", [2000, 2000, 2000, 2000], seconds=10)
+    at_lead = a_call_to("MG01", 10, -60, 1500) + a_call_to("MG01", 13, -60, 1500)
+    at_limit = a_call_to("MG01", 11, WAIT.total_seconds(), 40000)
+    late = WAIT.total_seconds() + 0.001
+    after = a_call_to("MG01", 12, late, 1200) + a_call_to("MG01", 14, late, 1200)
+
+    found = slow_call_spreads(spans_of(inside + at_lead + at_limit + after), T, T + WAIT, SPLIT)
+
+    assert found == {"MG01": pytest.approx(40000 / 2000)}
+
+
+def spans_of(rows: list[dict]) -> pl.DataFrame:
+    return build_frame("bronze_bank_trace_span", rows)
+
+
+@pytest.mark.parametrize(
+    ("spread", "apache_errors", "v1", "v2"),
+    [
+        (None, True, True, True),  # no slow calls: the Apache errors, as in v1
+        (None, False, False, False),
+        (LOSS_SPREAD, False, False, True),  # at the level: a loss
+        (float(np.nextafter(LOSS_SPREAD, 0)), True, True, False),  # tight slow calls: a delay
+    ],
+)
+def test_loss_signs_of_v2_are_the_slow_call_spread_else_the_apache_errors(
+    spread, apache_errors, v1, v2
+):
+    found = ComponentEvidence("Tomcat01", frozenset({"inbound_gap_high"}), slow_call_spread=spread)
+
+    assert loss_signs(found, apache_errors, V1) is v1
+    assert loss_signs(found, apache_errors, V2) is v2
+
+
+def test_candidate_pairs_of_v2_split_each_component_by_its_own_slow_calls():
+    given = {
+        "Tomcat01": ComponentEvidence(
+            "Tomcat01", frozenset({"inbound_gap_high"}), slow_call_spread=1.01
+        ),
+        "MG01": ComponentEvidence("MG01", p={"trace_share": 0.002}, slow_call_spread=12.0),
+    }
+
+    assert candidate_pairs(all_components(**given), True, Design.D1, V2) == [
+        ("Tomcat01", LATENCY),
+        ("Tomcat01", LOSS),
+        ("MG01", LOSS),
+    ]
+    assert candidate_pairs(all_components(**given), True, Design.D1, V1) == [
+        ("Tomcat01", LOSS),
+        ("Tomcat01", LATENCY),
+        ("MG01", LOSS),
+    ]
+
+
+def test_component_evidence_gives_each_component_its_slow_call_spread():
+    found, _ = component_evidence(judged([]), {}, {"Tomcat04": 9.5, "dockerA1": 2.0})
+
+    by_name = {e.component: e for e in found}
+    assert by_name["Tomcat04"].slow_call_spread == 9.5
+    assert by_name["Tomcat01"].slow_call_spread is None
+
+
+@pytest.mark.parametrize(
+    ("gaps", "v1", "v2"),
+    [
+        ([13000, 13100, 13200, 13300, 13400], LOSS, LATENCY),  # tight: a delay
+        ([2000, 5000, 7000, 61000, 67000], LOSS, LOSS),  # spread: retransmissions
+    ],
+)
+def test_explain_read_of_v2_splits_a_network_rule_by_the_slow_calls_of_the_nominee(
+    gaps, v1, v2, monkeypatch
+):
+    lines = [
+        {
+            **log(T + timedelta(seconds=30), f"e{i}"),
+            "cmdb_id": "apache02",
+            "log_name": APACHE_ACCESS,
+            "value": APACHE_502,
+        }
+        for i in range(5)
+    ]
+    telemetry_ = Telemetry(
+        T - LOOKBACK,
+        T + WAIT,
+        build_frame("bronze_bank_metric_container", []),
+        spans_of(calls_to("Tomcat04", gaps)),
+        build_frame("bronze_bank_log_service", lines),
+    )
+    controls = {("apache02", "log_errors", 300): [0.0] * 99}
+    monkeypatch.setattr(
+        RulesExplainer, "_fired", lambda self, t, at: {"Tomcat04": frozenset({"inbound_gap_high"})}
+    )
+    found = {
+        version.name: RulesExplainer(
+            None,
+            a_calibration(controls),
+            detector(),
+            version=version,  # type: ignore[arg-type]
+        ).explain_read(telemetry_, T)[0]
+        for version in (V1, V2)
+    }
+
+    assert (found["rules-v1"].component, found["rules-v1"].reason) == ("Tomcat04", v1)
+    assert (found["rules-v2"].component, found["rules-v2"].reason) == ("Tomcat04", v2)
+
+
+def test_rules_explainer_v2_needs_the_standing_age_and_a_quiet_period_inside_the_lookback():
+    rules = v4_rules()
+    # A history of 1 + 60 minutes: v1 reads it; v2 needs 15 + 15 minutes more, inside 120.
+    fits = rules.settings.__class__(restart_silence_minutes=89)
+    longer = rules.settings.__class__(restart_silence_minutes=90)
+    of = lambda settings: DetectorRules(  # noqa: E731
+        rules.normal_state, settings, rules.rises, rules.log_share_drop
+    )
+
+    RulesExplainer(None, a_calibration(CONTROLS), detector(of(fits)), version=V2)  # type: ignore[arg-type]
+    RulesExplainer(None, a_calibration(CONTROLS), detector(of(longer)), version=V1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Lookback 2:00:00: expected at least 2:01:00"):
+        RulesExplainer(None, a_calibration(CONTROLS), detector(of(longer)), version=V2)  # type: ignore[arg-type]
+
+
+def test_rules_explainer_v2_params_add_its_values_and_v1_none_of_them():
+    v1 = RulesExplainer(None, a_calibration(CONTROLS), detector()).params()  # type: ignore[arg-type]
+    v2 = RulesExplainer(None, a_calibration(CONTROLS), detector(), version=V2).params()  # type: ignore[arg-type]
+
+    added = {
+        "explainer.standing_after_s": STANDING_AFTER.total_seconds(),
+        "explainer.run_quiet_s": 900.0,
+        "explainer.slow_gap_ms": SLOW_GAP_MS,
+        "explainer.min_slow_calls": MIN_SLOW_CALLS,
+        "explainer.loss_spread": LOSS_SPREAD,
+    }
+    assert v2 == {**v1, "explainer.name": "rules-v2", **added}
+    assert not set(added) & set(v1)
+
+
+def test_rules_explainer_v2_names_and_describes_its_two_rules():
+    explainer = RulesExplainer(None, a_calibration(CONTROLS), detector(), version=V2)  # type: ignore[arg-type]
+
+    assert explainer.name == explainer.version.name == "rules-v2"
+    assert explainer.title == "rules-v2 rules D1"
+    assert explainer.describe().endswith(
+        "; a rule run that started over 15 min before the trigger ranks nothing; packet loss "
+        "against latency by the q90/q10 of the inbound calls slower than 1000 ms (5 or more; "
+        "a loss at 3.0 or over), else by the Apache errors"
+    )
