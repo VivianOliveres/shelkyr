@@ -897,3 +897,214 @@ def test_decisions_with_a_silence_and_no_restart_points_silence_nothing():
     found = decisions(readings(rows), levels([("MG02", NOCACHE, 1.0)]), SILENCE)
 
     assert found["at"].to_list() == [minute(5)]
+
+
+# --- The rise rules ---------------------------------------------------------------------------
+
+FS = "OSLinux-OSLinux_FILESYSTEM_-tomcat_FSCapacity"
+FS_HOME = "OSLinux-OSLinux_FILESYSTEM_-home_FSCapacity"
+READ_WRITE = "OSLinux-OSLinux_LOCALDISK_LOCALDISK-sdb_DSKReadWrite"
+SPACE = rule_features.Rise("disk_space", "_FSCapacity", 5.0, 5)
+IO = rule_features.Rise("disk_io", "LOCALDISK-sdb_DSKReadWrite", 50000.0, 5)
+
+
+def fs_points(rows: list[tuple[float, float]], component: str = "Tomcat01", kpi: str = FS):
+    """Container rows of `kpi` on `component`: (seconds after 03-04 10:00 UTC+8, value)."""
+    return build_frame(
+        "bronze_bank_metric_container",
+        [
+            {**container(at(4, 10, second=s), kpi), "cmdb_id": component, "value": v}
+            for s, v in rows
+        ],
+    )
+
+
+def decided_seconds(frame: pl.DataFrame) -> list[float]:
+    return [(t - at(4, 10)).total_seconds() for t in frame["at"]]
+
+
+def test_rise_decisions_decide_a_rise_at_or_above_rise_min_over_the_lowest_before():
+    points = fs_points([(0, 50.0), (60, 52.0), (120, 55.0), (180, 54.999), (240, 59.0)])
+
+    found = rule_features.rise_decisions(points, [SPACE])
+
+    # 55 - 50 = 5 decides; 54.999 - 50 does not; 59 - 50 decides.
+    assert decided_seconds(found) == [120, 240]
+    assert found["rise"].to_list() == [5.0, 9.0]
+    assert found.select("rule", "family").unique().rows() == [("disk_space_rise", "disk_space")]
+
+
+def test_rise_decisions_read_the_lowest_from_exactly_within_minutes_before_and_not_earlier():
+    # The low point at 0 s is in [300 - 300, 300) for the point at 300 s, not for 300.001 s.
+    at_bound = fs_points([(0, 50.0), (299, 54.0), (300, 55.0)])
+    past_bound = fs_points([(0, 50.0), (299, 54.0), (300.001, 55.0)])
+
+    assert decided_seconds(rule_features.rise_decisions(at_bound, [SPACE])) == [300]
+    assert rule_features.rise_decisions(past_bound, [SPACE]).is_empty()
+
+
+def test_rise_decisions_without_an_earlier_point_or_on_a_drop_decide_nothing():
+    alone = fs_points([(0, 90.0)])
+    drop = fs_points([(0, 90.0), (60, 50.0), (120, 50.0)])
+
+    assert rule_features.rise_decisions(alone, [SPACE]).is_empty()
+    assert rule_features.rise_decisions(drop, [SPACE]).is_empty()
+
+
+def test_rise_decisions_decide_again_on_a_held_level_while_its_low_point_is_in_the_window():
+    points = fs_points([(0, 50.0), (60, 60.0), (120, 60.0), (300, 60.0), (360, 60.0)])
+
+    # The low point at 0 s leaves the window of the point at 360 s.
+    assert decided_seconds(rule_features.rise_decisions(points, [SPACE])) == [60, 120, 300]
+
+
+def test_rise_decisions_keep_the_first_of_equal_times_and_drop_non_finite_values():
+    points = fs_points([(0, 50.0), (60, 56.0), (60, 50.0), (120, math.nan), (180, math.inf)])
+
+    found = rule_features.rise_decisions(points, [SPACE])
+
+    assert decided_seconds(found) == [60]
+
+
+def test_rise_decisions_keep_series_and_components_apart_and_read_any_component():
+    points = pl.concat(
+        [
+            fs_points([(0, 50.0)]),
+            fs_points([(60, 56.0)], kpi=FS_HOME),  # another series: no earlier point
+            fs_points([(60, 56.0)], component="Tomcat02"),  # another component: none either
+            fs_points([(0, 1.0), (60, 7.0)], component="dockerA1"),  # no type filter
+        ]
+    )
+
+    found = rule_features.rise_decisions(points, [SPACE])
+
+    assert found.select("component", "series").rows() == [("dockerA1", FS)]
+
+
+def test_rise_decisions_give_each_rule_the_kpis_of_its_suffix_only():
+    points = pl.concat(
+        [
+            fs_points([(0, 50.0), (60, 56.0)]),
+            fs_points([(0, 0.0), (60, 50000.0)], kpi=READ_WRITE),
+            fs_points([(0, 0.0), (60, 90.0)], kpi="OSLinux-CPU_CPU_CPUCpuUtil"),
+        ]
+    )
+
+    found = rule_features.rise_decisions(points, [SPACE, IO])
+
+    assert found.select("rule", "series").sort("rule").rows() == [
+        ("disk_io_rise", READ_WRITE),
+        ("disk_space_rise", FS),
+    ]
+    assert rule_features.rise_decisions(points, []).columns == found.columns
+
+
+def test_rises_of_read_one_table_or_an_array_in_its_order():
+    space = {"family": "disk_space", "suffix": "_FSCapacity", "rise_min": 5.0, "within_minutes": 5}
+    io = {
+        "family": "disk_io",
+        "suffix": "LOCALDISK-sdb_DSKReadWrite",
+        "rise_min": 50000.0,
+        "within_minutes": 5,
+    }
+
+    assert rule_features.rises_of(space) == (SPACE,)
+    assert rule_features.rises_of([io, space]) == (IO, SPACE)
+
+
+@pytest.mark.parametrize(
+    ("section", "named"),
+    [
+        ([], "non-empty array"),
+        ("_FSCapacity", "non-empty array"),
+        ({"family": "disk_space", "suffix": "_FSCapacity", "rise_min": 5.0}, "exactly"),
+        ({"family": "x", "suffix": "_a", "rise_min": 5.0, "within_minutes": 5, "y": 1}, "exactly"),
+        ({"family": "", "suffix": "_a", "rise_min": 5.0, "within_minutes": 5}, "family ''"),
+        ({"family": "x", "suffix": "_a", "rise_min": 0, "within_minutes": 5}, "rise_min 0"),
+        ({"family": "x", "suffix": "_a", "rise_min": math.inf, "within_minutes": 5}, "rise_min"),
+        ({"family": "x", "suffix": "_a", "rise_min": True, "within_minutes": 5}, "rise_min"),
+        ({"family": "x", "suffix": "_a", "rise_min": 1.0, "within_minutes": 0}, "within_minutes"),
+        ({"family": "x", "suffix": "_a", "rise_min": 1.0, "within_minutes": 1.5}, "within"),
+    ],
+)
+def test_rises_of_a_wrong_section_raise_naming_it(section, named):
+    with pytest.raises(ValueError, match=named):
+        rule_features.rises_of(section)
+
+
+def test_rises_of_two_rules_of_one_family_or_of_overlapping_suffixes_raise():
+    space = {"family": "disk_space", "suffix": "_FSCapacity", "rise_min": 5.0, "within_minutes": 5}
+    longer = {**space, "family": "home", "suffix": "-home_FSCapacity"}
+
+    with pytest.raises(ValueError, match="'disk_space' twice"):
+        rule_features.rises_of([space, {**space, "suffix": "_other"}])
+    with pytest.raises(ValueError, match="one ends with the other"):
+        rule_features.rises_of([space, longer])
+    with pytest.raises(ValueError, match="one ends with the other"):
+        rule_features.rises_of([longer, space])
+
+
+def test_rise_accepts_the_lowest_values_allowed():
+    least = rule_features.Rise("x", "_a", 0.001, 1)
+
+    assert (least.rise_min, least.within_minutes) == (0.001, 1)
+    assert rule_features.Rise("x", "_a", 3, 1).rise_min == 3
+
+
+def v4_detector() -> dict:
+    return tomllib.loads((REPO / "experiments/rule-levels-v4.toml").read_text())["detector"]
+
+
+def test_detector_rules_of_rule_levels_v4_hold_its_settings_rises_and_log_share_drop():
+    found = rule_features.DetectorRules.of_section(v4_detector())
+
+    assert found.normal_state == "rule-levels-train-v4"
+    assert found.rises == (SPACE, IO)
+    assert found.settings.restart_silence_minutes == 60
+    assert dict(found.settings.floors) == {
+        "memory_rise": 2.0,
+        "inbound_gap_high": 500.0,
+        "nonheap_rise": 2000000.0,
+    }
+    assert dict(found.settings.static_levels) == {"tier_share_low": 0.05}
+    assert found.log_share_drop is not None
+    assert found.log_share_drop.components == ("apache01", "apache02")
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("rules", ["cpu_high"]),
+        ("hold_readings", 2),
+        ("rise_within_minutes", 10),
+        ("min_calls", 5),
+        ("pairing_minutes", 5),
+        ("min_tier_spans", 10),
+        ("tiers", {"MG": ["MG01", "MG02"]}),
+    ],
+)
+def test_detector_rules_of_another_rule_table_raise_naming_the_key(key, value):
+    detector = v4_detector()
+    detector["rule_levels"][key] = value
+
+    with pytest.raises(ValueError, match=f"rule_levels.{key} = "):
+        rule_features.DetectorRules.of_section(detector)
+
+
+def test_detector_rules_without_rise_log_share_drop_or_settings_have_none():
+    detector = v4_detector()
+    for key in ("rise", "log_share_drop"):
+        del detector[key]
+    for key in ("floors", "static_levels", "restart_silence_minutes"):
+        del detector["rule_levels"][key]
+
+    found = rule_features.DetectorRules.of_section(detector)
+
+    assert (found.rises, found.log_share_drop) == ((), None)
+    assert found.settings == RuleSettings()
+
+
+def test_rise_decisions_ignore_a_later_point_of_an_equal_time_even_when_it_would_rise():
+    points = fs_points([(0, 50.0), (60, 50.0), (60, 56.0)])
+
+    assert rule_features.rise_decisions(points, [SPACE]).is_empty()

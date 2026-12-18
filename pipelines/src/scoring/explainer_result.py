@@ -3,6 +3,8 @@
 
     just score-explainer tuning --wait 180
     just score-explainer train --wait 600
+    just score-explainer tuning --wait 300 --explainer rules-v1 \
+        --calibration family-calibration-train-v1 [--source families] [--design D2]
 
 A scenario is a name of the catalogue (`scenarios/bank.toml`), `days` for every day scenario,
 or `train` or `tuning` for the day scenarios of that role (`scoring.catalogue`). For each
@@ -11,15 +13,22 @@ explainer reads up to the trigger time plus `--wait`, one of the three waits, an
 ranked candidates; each incident is scored by `scoring.root_cause` and every metric is
 computed once over the pooled incidents.
 
-The explainer is the constant of `explainer.constant`, the number to beat (`rca-evaluation`
-rule 11), fitted here on the labels of the train days and nothing else; scored on a train day,
-the result is in-sample and says so.
+The explainer (`--explainer`) is, by default, the constant of `explainer.constant`, the number
+to beat (`rca-evaluation` rule 11), fitted here on the labels of the train days and nothing
+else. `rules-v1` is the rules explainer of `explainer.rules`: it reads the telemetry up to each
+trigger's read limit, the normal state of levels its detector experiment names and the
+calibration `--calibration` names, both read from Postgres and fitted on train days only;
+`--source` (`rules`, the default, or `families`) and `--design` (`D1`, the default, or `D2`)
+choose its variant and are refused with the constant. Scored on a day an explainer was fitted
+on, the result is in-sample and says so.
 
 A list holding a scenario of an eval day is refused before anything is read unless
 `--eval-days-granted-by-owner` is given (`scoring.day_roles`). The first line of the table
 names the day roles pooled, the stage and the wait.
 
-Reads: the labels (`scoring.labels`), the train days' and the listed scenarios'. No telemetry.
+Reads: the labels (`scoring.labels`) of the listed scenarios, and the train days' for the
+constant. For `rules-v1`: the bronze telemetry around each trigger, up to its read limit
+(`explainer.telemetry`), the two normal states (Postgres, read only), the experiment file.
 Writes: one MLflow run (experiment `RESULT_MLFLOW_EXPERIMENT`): the day roles, the stage, the
 wait, the explainer's parameters, the scoring parameters, the code provenance, the metrics,
 every incident with its trigger and candidates, the breakdowns and the table.
@@ -34,10 +43,25 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import mlflow
+import psycopg
 
 from config import Config, get_config
+from explainer.calibration import KIND as CALIBRATION_KIND
+from explainer.calibration import CalibrationMismatchError, calibration_of
 from explainer.constant import NAME, ConstantExplainer, fit_constant_explainer
+from explainer.rules import (
+    DETECTOR_EXPERIMENT,
+    Design,
+    DetectorEvidence,
+    RulesExplainer,
+    Source,
+    rule_levels,
+)
+from explainer.rules import NAME as RULES_NAME
+from ml.normal_state import UnknownVersionError, check_version_id, read_version
 from ml.reproducibility import log_run_provenance
+from ml.rule_features import LEVEL_KIND, DetectorRules
+from replayer.experiment import load_experiment
 from replayer.isolation import ForeignEndpointError, require_shelkyr_endpoints
 from replayer.replay import DATASET_VERSION
 from scoring.catalogue import (
@@ -45,6 +69,7 @@ from scoring.catalogue import (
     ROLE_SCENARIOS,
     catalogue_path,
     read_catalogue,
+    repository_root,
     select_scenarios,
 )
 from scoring.day_roles import (
@@ -54,6 +79,7 @@ from scoring.day_roles import (
     EvalDaysNotGrantedError,
     TrainDaysOnlyError,
     require_eval_days_granted,
+    require_train_days,
     roles_in_order,
     roles_line,
 )
@@ -102,7 +128,10 @@ EXPECTED_ERRORS: tuple[type[Exception], ...] = (
     ExpectedIncidentsError,  # the labels changed since: another count than the scenario's
     TrainDaysOnlyError,  # the labels of the train days hold an incident of another day
     UnknownLabelError,  # a label off the closed lists
+    UnknownVersionError,  # a normal state of the rules explainer is not written
+    CalibrationMismatchError,  # its calibration was scored with other hand values
 )
+EXPLAINERS = (NAME, RULES_NAME)
 _ELEMENT_NAMES = {Element.ALL: "all three"}
 
 
@@ -111,6 +140,10 @@ class ExplainerRequest:
     scenarios: tuple[Scenario, ...]  # in the order given
     wait: timedelta  # one of `WAITS`
     eval_days_granted: bool = False  # the owner granted scoring the eval days, this time
+    explainer: str = NAME  # one of `EXPLAINERS`
+    source: Source = Source.RULES  # of the rules explainer
+    design: Design = Design.D1  # of the rules explainer
+    calibration: str | None = None  # the calibration version of the rules explainer
 
 
 @dataclass(frozen=True)
@@ -121,7 +154,7 @@ class ScenarioExplained:
 
 @dataclass(frozen=True)
 class ExplainerResult:
-    explainer: ConstantExplainer
+    explainer: ConstantExplainer | RulesExplainer
     wait: timedelta
     scenarios: tuple[ScenarioExplained, ...]  # in the order of the request
     score: RootCauseScore
@@ -171,7 +204,47 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="The owner granted scoring the eval days, this time",  # pragma: no mutate - help
     )
+    parser.add_argument(
+        "--explainer",
+        choices=EXPLAINERS,
+        default=NAME,
+        help="The explainer scored; default the constant, the number to beat",  # pragma: no mutate
+    )
+    parser.add_argument(
+        "--source",
+        choices=[source.value for source in Source],
+        help="rules-v1 only: what ranks the components; default rules",  # pragma: no mutate
+    )
+    parser.add_argument(
+        "--design",
+        choices=[design.value for design in Design],
+        help="rules-v1 only: the order of the candidates; default D1",  # pragma: no mutate
+    )
+    parser.add_argument(
+        "--calibration",
+        type=check_version_id,
+        help="rules-v1 only, required: the version of its family calibration",  # pragma: no mutate
+    )
     return parser
+
+
+def _variant(parser: argparse.ArgumentParser, args: argparse.Namespace) -> dict[str, Any]:
+    """The explainer's fields of the request; a variant option of another explainer, or the
+    rules explainer without its calibration, is refused (exit 2)."""
+    variant = {"source": args.source, "design": args.design, "calibration": args.calibration}
+    if args.explainer != RULES_NAME:
+        given = [f"--{key}" for key, value in variant.items() if value is not None]
+        if given:
+            parser.error(f"{', '.join(given)}: options of {RULES_NAME} only")
+        return {"explainer": args.explainer}
+    if args.calibration is None:
+        parser.error(f"--explainer {RULES_NAME} needs --calibration VERSION")
+    return {
+        "explainer": args.explainer,
+        "source": Source(args.source or Source.RULES.value),
+        "design": Design(args.design or Design.D1.value),
+        "calibration": args.calibration,
+    }
 
 
 def parse_request(argv: list[str] | None = None) -> ExplainerRequest:
@@ -183,17 +256,49 @@ def parse_request(argv: list[str] | None = None) -> ExplainerRequest:
     except ValueError as error:  # CatalogueError, OverlappingWindowsError
         parser.error(str(error))
     return ExplainerRequest(
-        tuple(scenarios), timedelta(seconds=args.wait), args.eval_days_granted_by_owner
+        tuple(scenarios),
+        timedelta(seconds=args.wait),
+        args.eval_days_granted_by_owner,
+        **_variant(parser, args),
     )
 
 
-def compute_result(s3: S3Client, request: ExplainerRequest) -> ExplainerResult:
-    """Read only: the constant fitted on the train days' labels, then each scenario's
-    incidents explained from a trigger at their t0 and scored. An eval scenario without the
-    grant is refused before anything is read."""
+def load_rules_explainer(db: Any, s3: S3Client, request: ExplainerRequest) -> RulesExplainer:
+    """The rules explainer of `request`: its detector experiment's rules (the experiment file
+    of `DETECTOR_EXPERIMENT`), the normal state of levels it names and the calibration of the
+    request, both read from `db` and fitted on train days only (`TrainDaysOnlyError`)."""
+    experiment = load_experiment(repository_root() / "experiments" / f"{DETECTOR_EXPERIMENT}.toml")
+    rules = DetectorRules.of_section(experiment.config["detector"])
+    levels_days, level_rows = read_version(db, rules.normal_state, LEVEL_KIND)
+    calibration_days, calibration_rows = read_version(
+        db, request.calibration or "", CALIBRATION_KIND
+    )
+    detector = DetectorEvidence(
+        experiment.name,
+        experiment.experiment_id,
+        rules,
+        rule_levels(level_rows),
+        tuple(require_train_days(levels_days)),
+    )
+    calibration = calibration_of(
+        request.calibration or "", require_train_days(calibration_days), calibration_rows
+    )
+    return RulesExplainer(s3, calibration, detector, request.source, request.design)
+
+
+def compute_result(
+    s3: S3Client, request: ExplainerRequest, explainer: RulesExplainer | None = None
+) -> ExplainerResult:
+    """Read only: each scenario's incidents explained from a trigger at their t0 and scored,
+    by `explainer`, or by the constant fitted on the train days' labels when None. An eval
+    scenario without the grant is refused before anything is read."""
     require_eval_days_granted(request.scenarios, request.eval_days_granted)
-    train = read_dataset_incidents(s3, list(TRAIN_DAYS))
-    explainer = fit_constant_explainer(train, TRAIN_DAYS)
+    scored: ConstantExplainer | RulesExplainer
+    if explainer is None:
+        train = read_dataset_incidents(s3, list(TRAIN_DAYS))
+        scored = fit_constant_explainer(train, TRAIN_DAYS)
+    else:
+        scored = explainer
     triggered, scenario_of, missing_days = [], {}, set()
     for scenario in request.scenarios:
         incidents, missing = read_incidents(s3, scenario.window)
@@ -205,7 +310,7 @@ def compute_result(s3: S3Client, request: ExplainerRequest) -> ExplainerResult:
             scenario_of[trigger.trigger_id] = scenario.name
         missing_days |= set(missing)
     # One call over every scenario: the triggers are explained in time order across them.
-    explained = explain_supplied(explainer, triggered, request.wait)
+    explained = explain_supplied(scored, triggered, request.wait)
     scenarios = tuple(
         ScenarioExplained(
             scenario, tuple(e for e in explained if scenario_of[e[0].trigger_id] == scenario.name)
@@ -214,14 +319,14 @@ def compute_result(s3: S3Client, request: ExplainerRequest) -> ExplainerResult:
     )
     # Pooled in time order: the interval does not depend on the order the scenarios are listed.
     score = pool_results([result for _, result in explained])
-    return ExplainerResult(explainer, request.wait, scenarios, score, tuple(sorted(missing_days)))
+    return ExplainerResult(scored, request.wait, scenarios, score, tuple(sorted(missing_days)))
 
 
 def log_result(result: ExplainerResult) -> str:
     """One MLflow run for the result; returns its id."""
     mlflow.set_experiment(RESULT_MLFLOW_EXPERIMENT)
     roles = ", ".join(roles_in_order(result.listed))
-    run_name = f"{NAME} on {roles}, wait {result.wait.total_seconds():.0f} s"
+    run_name = f"{result.explainer.title} on {roles}, wait {result.wait.total_seconds():.0f} s"
     with mlflow.start_run(run_name=run_name, tags=_tags(result)) as run:
         mlflow.log_params(_params(result))
         log_run_provenance(DATASET_VERSION)
@@ -242,7 +347,7 @@ def _tags(result: ExplainerResult) -> dict[str, str]:
         "day_roles": ",".join(roles_in_order(result.listed)),
         "eval_days_scored": str(DayRole.EVAL in roles_in_order(result.listed)).lower(),
         "stage": STAGE,
-        "explainer_name": NAME,
+        "explainer_name": result.explainer.name,
         "in_sample": str(bool(result.in_sample_days)).lower(),
         "time_given_by_trigger": "true",
         "time_element_note": TIME_ELEMENT_NOTE,
@@ -279,13 +384,10 @@ def incidents_record(result: ExplainerResult) -> list[dict[str, Any]]:
 
 def render_table(result: ExplainerResult) -> str:
     """The result as printed and logged."""
-    fitted = result.explainer
     incidents = int(result.score.metrics["root_cause.incidents"])
     lines = [
         f"{roles_line(result.listed)}. Stage: {STAGE}, wait {result.wait.total_seconds():.0f} s",
-        f"Explainer {NAME}: {fitted.component}, {fitted.reason} at the trigger time; fitted on "
-        f"{fitted.incidents} incident(s) of {', '.join(str(d) for d in fitted.fitted_on)}; "
-        "reads no telemetry",
+        result.explainer.describe(),
         f"TIME GIVEN BY THE TRIGGER: {TIME_ELEMENT_NOTE}",
     ]
     if result.in_sample_days:
@@ -350,7 +452,14 @@ def run(request: ExplainerRequest, config: Config) -> str:
     require_eval_days_granted(request.scenarios, request.eval_days_granted)
     require_shelkyr_endpoints(config)
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
-    result = compute_result(S3Client.from_config(config), request)
+    s3 = S3Client.from_config(config)
+    explainer = None
+    if request.explainer == RULES_NAME:
+        # autocommit: set, checked by require_shelkyr_endpoints; read only, it loads.
+        with psycopg.connect(config.database_url or "", autocommit=True) as db:
+            db.read_only = True
+            explainer = load_rules_explainer(db, s3, request)
+    result = compute_result(s3, request, explainer)
     run_id = log_result(result)
     logger.info("Result logged to MLflow run %s:\n%s", run_id, render_table(result))
     return run_id

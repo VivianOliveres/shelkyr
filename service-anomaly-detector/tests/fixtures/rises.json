@@ -1,0 +1,201 @@
+{
+ "about": "The rules are those of `experiments/rule-levels-v4.toml` (`[[detector.rise]]`), read by `ml.rule_features.rises_of`, the reader the explainer uses; the container points are synthetic, of production shape (the bronze columns, event and available times in ms, in the stream's order); the decisions are what `ml.rule_features.rise_decisions` computes from them, with the rise of each. `rise.rs` reads the fixture and decides the same points (`a_rise_decides_the_points_of_the_parity_fixture`); `pipelines/tests/unit/test_rises_fixture.py` fails when the committed file differs from what this writes. From the repository root:",
+ "regenerate": "PYTHONPATH=pipelines/src uv run --project pipelines python service-anomaly-detector/tests/fixtures/generate_rises.py",
+ "relative_tolerance": 1e-09,
+ "rises": [
+  {
+   "family": "disk_space",
+   "suffix": "_FSCapacity",
+   "rise_min": 5.0,
+   "within_minutes": 5
+  },
+  {
+   "family": "disk_io",
+   "suffix": "LOCALDISK-sdb_DSKReadWrite",
+   "rise_min": 50000.0,
+   "within_minutes": 5
+  }
+ ],
+ "container": [
+  {
+   "timestamp": 1614823200,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-OSLinux_FILESYSTEM_-tomcat_FSCapacity",
+   "value": 50.0,
+   "event_time_ms": 1614823200000,
+   "available_time_ms": 1614823200000
+  },
+  {
+   "timestamp": 1614823200,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-OSLinux_FILESYSTEM_-home_FSCapacity",
+   "value": 10.0,
+   "event_time_ms": 1614823200000,
+   "available_time_ms": 1614823200000
+  },
+  {
+   "timestamp": 1614823200,
+   "cmdb_id": "Mysql02",
+   "kpi_name": "OSLinux-OSLinux_LOCALDISK_LOCALDISK-sdb_DSKReadWrite",
+   "value": 1000.0,
+   "event_time_ms": 1614823200000,
+   "available_time_ms": 1614823200000
+  },
+  {
+   "timestamp": 1614823200,
+   "cmdb_id": "dockerA1",
+   "kpi_name": "OSLinux-OSLinux_FILESYSTEM_-tomcat_FSCapacity",
+   "value": 20.0,
+   "event_time_ms": 1614823200000,
+   "available_time_ms": 1614823200000
+  },
+  {
+   "timestamp": 1614823200,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-CPU_CPU_CPUCpuUtil",
+   "value": 10.0,
+   "event_time_ms": 1614823200000,
+   "available_time_ms": 1614823200000
+  },
+  {
+   "timestamp": 1614823260,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-OSLinux_FILESYSTEM_-tomcat_FSCapacity",
+   "value": 54.999,
+   "event_time_ms": 1614823260000,
+   "available_time_ms": 1614823260000
+  },
+  {
+   "timestamp": 1614823260,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-OSLinux_FILESYSTEM_-home_FSCapacity",
+   "value": 15.0,
+   "event_time_ms": 1614823260000,
+   "available_time_ms": 1614823260000
+  },
+  {
+   "timestamp": 1614823260,
+   "cmdb_id": "Mysql02",
+   "kpi_name": "OSLinux-OSLinux_LOCALDISK_LOCALDISK-sdb_DSKReadWrite",
+   "value": 51000.0,
+   "event_time_ms": 1614823260000,
+   "available_time_ms": 1614823260000
+  },
+  {
+   "timestamp": 1614823260,
+   "cmdb_id": "dockerA1",
+   "kpi_name": "OSLinux-OSLinux_FILESYSTEM_-tomcat_FSCapacity",
+   "value": 26.0,
+   "event_time_ms": 1614823260000,
+   "available_time_ms": 1614823260000
+  },
+  {
+   "timestamp": 1614823260,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-CPU_CPU_CPUCpuUtil",
+   "value": 95.0,
+   "event_time_ms": 1614823260000,
+   "available_time_ms": 1614823260000
+  },
+  {
+   "timestamp": 1614823320,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-OSLinux_FILESYSTEM_-tomcat_FSCapacity",
+   "value": 56.0,
+   "event_time_ms": 1614823320000,
+   "available_time_ms": 1614823320000
+  },
+  {
+   "timestamp": 1614823320,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-OSLinux_FILESYSTEM_-tomcat_FSCapacity",
+   "value": 40.0,
+   "event_time_ms": 1614823320000,
+   "available_time_ms": 1614823320000
+  },
+  {
+   "timestamp": 1614823380,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-OSLinux_FILESYSTEM_-tomcat_FSCapacity",
+   "value": 40.0,
+   "event_time_ms": 1614823380000,
+   "available_time_ms": 1614823380000
+  },
+  {
+   "timestamp": 1614823380,
+   "cmdb_id": "Mysql02",
+   "kpi_name": "OSLinux-OSLinux_LOCALDISK_LOCALDISK-sdb_DSKReadWrite",
+   "value": 900.0,
+   "event_time_ms": 1614823380000,
+   "available_time_ms": 1614823380000
+  },
+  {
+   "timestamp": 1614823500,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-OSLinux_FILESYSTEM_-home_FSCapacity",
+   "value": 15.0,
+   "event_time_ms": 1614823500000,
+   "available_time_ms": 1614823500000
+  },
+  {
+   "timestamp": 1614823500,
+   "cmdb_id": "Tomcat01",
+   "kpi_name": "OSLinux-OSLinux_FILESYSTEM_-home_FSCapacity",
+   "value": 15.0,
+   "event_time_ms": 1614823500001,
+   "available_time_ms": 1614823500001
+  },
+  {
+   "timestamp": 1614823600,
+   "cmdb_id": "Mysql02",
+   "kpi_name": "OSLinux-OSLinux_LOCALDISK_LOCALDISK-sdb_DSKReadWrite",
+   "value": 60000.0,
+   "event_time_ms": 1614823600000,
+   "available_time_ms": 1614823600000
+  }
+ ],
+ "decisions": [
+  {
+   "family": "disk_io",
+   "component": "Mysql02",
+   "series": "OSLinux-OSLinux_LOCALDISK_LOCALDISK-sdb_DSKReadWrite",
+   "at_ms": 1614823260000,
+   "rise": 50000.0
+  },
+  {
+   "family": "disk_space",
+   "component": "Tomcat01",
+   "series": "OSLinux-OSLinux_FILESYSTEM_-home_FSCapacity",
+   "at_ms": 1614823260000,
+   "rise": 5.0
+  },
+  {
+   "family": "disk_space",
+   "component": "dockerA1",
+   "series": "OSLinux-OSLinux_FILESYSTEM_-tomcat_FSCapacity",
+   "at_ms": 1614823260000,
+   "rise": 6.0
+  },
+  {
+   "family": "disk_space",
+   "component": "Tomcat01",
+   "series": "OSLinux-OSLinux_FILESYSTEM_-tomcat_FSCapacity",
+   "at_ms": 1614823320000,
+   "rise": 6.0
+  },
+  {
+   "family": "disk_space",
+   "component": "Tomcat01",
+   "series": "OSLinux-OSLinux_FILESYSTEM_-home_FSCapacity",
+   "at_ms": 1614823500000,
+   "rise": 5.0
+  },
+  {
+   "family": "disk_io",
+   "component": "Mysql02",
+   "series": "OSLinux-OSLinux_LOCALDISK_LOCALDISK-sdb_DSKReadWrite",
+   "at_ms": 1614823600000,
+   "rise": 59100.0
+  }
+ ]
+}

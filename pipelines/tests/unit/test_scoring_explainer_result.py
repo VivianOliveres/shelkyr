@@ -8,15 +8,19 @@ from types import SimpleNamespace
 
 import pytest
 from mlflow_fake import FakeMlflow
+from normal_state_db import Forbidden
 from replayer_bronze import at
 from scoring_labels import label, write_labels
 
 import scoring.explainer_result as cli
 from config import load_config
+from explainer.calibration import CalibrationMismatchError, scoring_values
 from explainer.constant import NAME, ConstantExplainer
+from explainer.rules import Design, Source
+from ml.normal_state import UnknownVersionError
 from replayer.isolation import ForeignEndpointError
 from scoring.catalogue import render
-from scoring.day_roles import TRAIN_DAYS, EvalDaysNotGrantedError
+from scoring.day_roles import TRAIN_DAYS, EvalDaysNotGrantedError, TrainDaysOnlyError
 from scoring.explainer_result import (
     BREAKDOWN_ARTIFACT,
     EXIT_FAILED,
@@ -43,8 +47,9 @@ TRAIN = Scenario("2021-03-06-day", ScenarioKind.DAY, D06, at(6, 0), at(7, 0), 1,
 EVAL = Scenario(
     "2021-03-23-day", ScenarioKind.DAY, date(2021, 3, 23), at(23, 0), at(24, 0), 1, False
 )
+INVENTED_URL = "postgresql://u:invented-pw@127.0.0.1:25432/shelkyr"
 OWN = {
-    "SHELKYR_DATABASE_URL": "postgresql://u:invented-pw@127.0.0.1:25432/shelkyr",
+    "SHELKYR_DATABASE_URL": INVENTED_URL,
     "SHELKYR_S3_ACCESS_KEY_ID": "invented-id",
     "SHELKYR_S3_SECRET_ACCESS_KEY": "invented-secret",
 }
@@ -296,7 +301,7 @@ def opened(monkeypatch) -> dict[str, list]:
 
 def test_run_computes_on_the_opened_store_logs_and_prints_the_table(monkeypatch, opened):
     config = load_config(OWN)
-    monkeypatch.setattr(cli, "compute_result", lambda s3, r: f"result on {s3} of {r.wait}")
+    monkeypatch.setattr(cli, "compute_result", lambda s3, r, e: f"result on {s3} of {r.wait}")
     monkeypatch.setattr(cli, "log_result", lambda result: f"run-id of {result}")
     monkeypatch.setattr(cli, "render_table", lambda result: f"table of {result}")
     records: list[str] = []
@@ -315,7 +320,7 @@ def test_run_computes_on_the_opened_store_logs_and_prints_the_table(monkeypatch,
 
 
 def test_run_of_an_eval_scenario_granted_by_the_owner_computes_it(monkeypatch, opened):
-    monkeypatch.setattr(cli, "compute_result", lambda s3, r: r.scenarios)
+    monkeypatch.setattr(cli, "compute_result", lambda s3, r, e: r.scenarios)
     monkeypatch.setattr(cli, "log_result", lambda result: "run-id")
     monkeypatch.setattr(cli, "render_table", lambda result: "table")
 
@@ -445,3 +450,218 @@ def test_compute_result_explains_every_trigger_in_time_order_across_the_scenario
     assert [s.scenario for s in result.scenarios] == [TUNING, TRAIN]
     assert [len(s.explained) for s in result.scenarios] == [2, 1]
     assert [r.incident.t0 for r in result.score.results] == recorder.seen
+
+
+# The rules explainer.
+
+
+def test_parse_request_of_the_rules_explainer_reads_its_variant_with_its_defaults():
+    plain = parse_request(
+        ["tuning", "--wait", "300", "--explainer", "rules-v1", "--calibration", "cal-v1"]
+    )
+    variant = parse_request(
+        [
+            "tuning",
+            "--wait",
+            "300",
+            "--explainer",
+            "rules-v1",
+            "--calibration",
+            "cal-v1",
+            "--source",
+            "families",
+            "--design",
+            "D2",
+        ]
+    )
+
+    assert (plain.explainer, plain.source, plain.design, plain.calibration) == (
+        "rules-v1",
+        Source.RULES,
+        Design.D1,
+        "cal-v1",
+    )
+    assert (variant.source, variant.design) == (Source.FAMILIES, Design.D2)
+    assert parse_request(["tuning", "--wait", "300"]).explainer == NAME
+
+
+@pytest.mark.parametrize(
+    ("argv", "named"),
+    [
+        (["--source", "families"], "--source: options of rules-v1 only"),
+        (["--design", "D2", "--calibration", "cal-v1"], "--design, --calibration: options of"),
+        (["--explainer", "rules-v1"], "needs --calibration VERSION"),
+        (["--explainer", "rules-v1", "--calibration", "Bad Id"], "invalid check_version_id value"),
+        (["--explainer", "other"], "invalid choice"),
+    ],
+)
+def test_parse_request_refuses_a_variant_of_the_constant_or_rules_without_calibration(
+    argv, named, capsys
+):
+    with pytest.raises(SystemExit) as refused:
+        parse_request(["tuning", "--wait", "300", *argv])
+
+    assert refused.value.code == 2
+    assert named in capsys.readouterr().err
+
+
+class Versions:
+    """A connection holding normal state versions: version id to (kind, days, rows)."""
+
+    def __init__(self, versions: dict[str, tuple[str, list, list]]) -> None:
+        self.versions = versions
+        self.params: tuple = ()
+        self.statement = ""
+
+    def execute(self, statement: str, params: tuple = ()) -> "Versions":
+        self.statement, self.params = statement, params
+        return self
+
+    def fetchone(self):
+        kind, days, _rows = self.versions.get(self.params[0], (None, None, None))
+        return None if kind is None else (kind, days)
+
+    def fetchall(self):
+        return self.versions[self.params[0]][2]
+
+
+LEVEL_ROW = (
+    "Tomcat01",
+    "OSLinux-CPU_CPU_CPUCpuUtil",
+    "rule_level.v1",
+    {"rule": "cpu_high", "level": 80.0, "quantile": 0.999, "points": 100},
+)
+
+
+def controls_row() -> tuple:
+    return (
+        "Tomcat01",
+        "cpu@300s",
+        "family_controls.v1",
+        {"family": "cpu", "wait_s": 300, "scores": [2.0, 1.0], "scoring": scoring_values()},
+    )
+
+
+def rules_request(**fields) -> ExplainerRequest:
+    return ExplainerRequest(
+        (TUNING,), timedelta(seconds=300), explainer="rules-v1", calibration="cal-v1", **fields
+    )
+
+
+def test_load_rules_explainer_reads_its_experiment_levels_and_calibration(s3):
+    db = Versions(
+        {
+            "rule-levels-train-v4": ("rule_level", [D04, D05], [LEVEL_ROW]),
+            "cal-v1": ("family_calibration", [D04, D06], [controls_row()]),
+        }
+    )
+
+    loaded = cli.load_rules_explainer(db, s3, rules_request(design=Design.D2))
+
+    assert loaded.detector.experiment == "rule-levels-v4"
+    assert len(loaded.detector.experiment_id) == 16
+    assert loaded.detector.levels.rows() == [("Tomcat01", "OSLinux-CPU_CPU_CPUCpuUtil", 80.0)]
+    assert loaded.calibration.controls[("Tomcat01", "cpu", 300)].tolist() == [1.0, 2.0]
+    assert (loaded.source, loaded.design) == (Source.RULES, Design.D2)
+    assert loaded.fitted_on == (D04, D05, D06)
+    assert loaded.s3 is s3
+
+
+@pytest.mark.parametrize("fitted", ["rule-levels-train-v4", "cal-v1"])
+def test_load_rules_explainer_of_a_normal_state_fitted_on_a_tuning_day_refuses(s3, fitted):
+    versions = {
+        "rule-levels-train-v4": ("rule_level", [D04], [LEVEL_ROW]),
+        "cal-v1": ("family_calibration", [D04], [controls_row()]),
+    }
+    kind, _days, rows = versions[fitted]
+    versions[fitted] = (kind, [D04, D09], rows)
+
+    with pytest.raises(TrainDaysOnlyError, match="2021-03-09"):
+        cli.load_rules_explainer(Versions(versions), s3, rules_request())
+
+
+def test_load_rules_explainer_of_a_missing_calibration_refuses(s3):
+    db = Versions({"rule-levels-train-v4": ("rule_level", [D04], [LEVEL_ROW])})
+
+    with pytest.raises(UnknownVersionError, match="'cal-v1': no such version"):
+        cli.load_rules_explainer(db, s3, rules_request())
+
+
+def test_compute_result_with_an_explainer_scores_it_and_fits_no_constant(s3, monkeypatch):
+    recorder = Recorder("Mysql01", "network packet loss", (D04,), 1)
+    recorder.seen = []
+    monkeypatch.setattr(cli, "fit_constant_explainer", Forbidden("the constant"))
+
+    result = compute_result(s3, request(TUNING), recorder)  # type: ignore[arg-type]
+
+    assert result.explainer is recorder
+    assert result.score.metrics["root_cause.all_top1"] == 1  # 09 00:50, Mysql01 packet loss
+    assert render_table(result).splitlines()[1] == recorder.describe()
+
+
+@pytest.fixture
+def connections(monkeypatch) -> list:
+    """`psycopg.connect`'s arguments then the connection, per call."""
+    made: list = []
+
+    class Connection:
+        read_only = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+    def connect(*args, **options):
+        made.append((args, options))
+        return Connection()
+
+    monkeypatch.setattr(cli.psycopg, "connect", connect)
+    return made
+
+
+def test_run_of_the_rules_explainer_loads_it_on_a_read_only_connection(
+    monkeypatch, opened, connections
+):
+    loaded = []
+    monkeypatch.setattr(
+        cli,
+        "load_rules_explainer",
+        lambda db, s3, r: loaded.append((db.read_only, s3, r)) or "rules",
+    )
+    monkeypatch.setattr(cli, "compute_result", lambda s3, r, e: f"result of {e}")
+    monkeypatch.setattr(cli, "log_result", lambda result: f"run-id of {result}")
+    monkeypatch.setattr(cli, "render_table", lambda result: "table")
+    config = load_config(OWN)
+
+    assert cli.run(rules_request(), config) == "run-id of result of rules"
+    assert loaded == [(True, "s3", rules_request())]
+    assert connections == [((INVENTED_URL,), {"autocommit": True})]
+
+
+def test_run_of_the_constant_opens_no_database(monkeypatch, opened, connections):
+    monkeypatch.setattr(cli, "compute_result", lambda s3, r, e: f"result of {e}")
+    monkeypatch.setattr(cli, "log_result", lambda result: f"run-id of {result}")
+    monkeypatch.setattr(cli, "render_table", lambda result: "table")
+
+    assert cli.run(request(TUNING), load_config(OWN)) == "run-id of result of None"
+    assert connections == []
+
+
+def test_log_result_names_the_run_and_tags_by_the_explainer_title(s3, mlflow):
+    recorder = Recorder("Mysql01", "network packet loss", (D04,), 1)
+    recorder.seen = []
+    result = compute_result(s3, request(TUNING), recorder)  # type: ignore[arg-type]
+    object.__setattr__(recorder, "name", "rules-v1")
+
+    log_result(result)
+
+    assert mlflow.run_name == "rules-v1 on tuning, wait 180 s"
+    assert mlflow.tags["explainer_name"] == "rules-v1"
+
+
+def test_the_refusals_of_the_rules_explainer_are_expected_errors():
+    assert {UnknownVersionError, CalibrationMismatchError, TrainDaysOnlyError} <= set(
+        EXPECTED_ERRORS
+    )

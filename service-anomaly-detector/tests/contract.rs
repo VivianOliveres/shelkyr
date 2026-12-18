@@ -292,14 +292,15 @@ fn series_spread_payload_kind_is_the_fit_step_s() {
 
 #[test]
 fn rule_level_kinds_are_the_fit_step_s() {
-    // The detector refuses a version or a row of any other kind.
-    let step = read("pipelines/src/steps/fit_rule_levels.py");
+    // The detector refuses a version or a row of any other kind. The fit step writes the
+    // kinds of `ml.rule_features`, which the rules explainer reads them by too.
+    let features = read("pipelines/src/ml/rule_features.py");
     assert_eq!(
-        python_assignment(&step, "KIND"),
+        python_assignment(&features, "LEVEL_KIND"),
         format!("\"{}\"", rule_levels::KIND)
     );
     assert_eq!(
-        python_assignment(&step, "PAYLOAD_KIND"),
+        python_assignment(&features, "LEVEL_PAYLOAD"),
         format!("\"{}\"", rule_levels::PAYLOAD_KIND)
     );
 }

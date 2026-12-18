@@ -1,5 +1,6 @@
 """The write of a normal state version, shared by the steps that fit one
-(`steps.fit_series_spread`, `steps.fit_rule_levels`): the tables of
+(`steps.fit_series_spread`, `steps.fit_rule_levels`, `steps.fit_family_calibration`), and its
+read by an offline reader (the explainer's scoring): the tables of
 `infra-local/migrations/000006_normal_state.up.sql`.
 
 A version is immutable: the version id is a lowercase slug, an existing id is refused before
@@ -27,6 +28,11 @@ BATCH_ROWS = 1000
 _VERSION_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
 
 _SELECT_VERSION = "SELECT kind FROM normal_state_version WHERE version_id = %s"
+_SELECT_KIND_DAYS = "SELECT kind, days FROM normal_state_version WHERE version_id = %s"
+_SELECT_ROWS = """
+    SELECT component, series, payload_kind, payload FROM normal_state
+    WHERE version_id = %s ORDER BY component COLLATE "C", series COLLATE "C"
+"""
 _INSERT_VERSION = """
     INSERT INTO normal_state_version (version_id, kind, days, code_version)
     VALUES (%s, %s, %s, %s)
@@ -43,6 +49,10 @@ class VersionIdError(ValueError):
 
 class VersionExistsError(RuntimeError):
     """The version id is already written: a version is immutable."""
+
+
+class UnknownVersionError(LookupError):
+    """No version of that id and kind, or one without a row."""
 
 
 @dataclass(frozen=True)
@@ -91,6 +101,24 @@ def write_version(db: Any, version: NormalStateVersion, rows: Sequence[tuple[Any
         for batch in itertools.batched(rows, BATCH_ROWS):
             cursor.executemany(_INSERT_STATE, batch)
     logger.info("Version %s written: %d series", version.version_id, len(rows))
+
+
+def read_version(
+    db: Any, version_id: str, kind: str
+) -> tuple[tuple[date, ...], list[tuple[str, str, str, Any]]]:
+    """The days a version was fitted on and its rows (`component`, `series`, `payload_kind`,
+    `payload`), sorted by component and series. Raises `UnknownVersionError` for a version
+    that does not exist, is of another kind or has no row. `db`: a psycopg connection."""
+    found = db.execute(_SELECT_KIND_DAYS, (version_id,)).fetchone()
+    if found is None or found[0] != kind:
+        what = "no such version" if found is None else f"a version of kind {found[0]}"
+        raise UnknownVersionError(
+            f"Normal state version {version_id!r}: {what}. Expected a version of kind {kind}"
+        )
+    rows = [tuple(row) for row in db.execute(_SELECT_ROWS, (version_id,)).fetchall()]
+    if not rows:
+        raise UnknownVersionError(f"Normal state version {version_id!r} has no row")
+    return tuple(found[1]), rows
 
 
 def code_version(provenance: dict[str, str]) -> str:

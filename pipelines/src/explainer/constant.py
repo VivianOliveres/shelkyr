@@ -32,6 +32,20 @@ class ConstantExplainer:
     fitted_on: tuple[date, ...]  # the train days whose labels were counted, sorted
     incidents: int  # the incidents counted
 
+    name: str = NAME
+
+    @property
+    def title(self) -> str:
+        return self.name
+
+    def describe(self) -> str:
+        """One line for the result table."""
+        days = ", ".join(str(day) for day in self.fitted_on)
+        return (
+            f"Explainer {self.name}: {self.component}, {self.reason} at the trigger time; "
+            f"fitted on {self.incidents} incident(s) of {days}; reads no telemetry"
+        )
+
     def explain(self, trigger_time: datetime, read_until: datetime) -> tuple[Candidate, ...]:
         """Its constant at `trigger_time`; `read_until` is not used: nothing is read."""
         return (Candidate(self.component, self.reason, trigger_time),)

@@ -145,6 +145,8 @@ from ml.normal_state import (
 from ml.reproducibility import log_run_provenance
 from ml.rule_features import (
     FITTED_RULES,
+    LEVEL_KIND,
+    LEVEL_PAYLOAD,
     MIN_CALLS,
     MIN_TIER_SPANS,
     PAIRING_MINUTES,
@@ -179,8 +181,8 @@ logger = get_logger(__name__)
 STEP = "fit_rule_levels"
 CONTAINER = "bronze_bank_metric_container"
 SPANS = "bronze_bank_trace_span"
-KIND = "rule_level"
-PAYLOAD_KIND = "rule_level.v1"
+KIND = LEVEL_KIND
+PAYLOAD_KIND = LEVEL_PAYLOAD
 MLFLOW_EXPERIMENT = "normal-state"
 DEFAULT_QUANTILE = 0.999
 # Too little to fit: the thresholds of the offline study the levels come from.

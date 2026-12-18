@@ -67,16 +67,33 @@ series before it are all at or under `level`, and the readings of the series wit
 `min_prior_readings` with a median (the mean of the two middle values of an even count) at
 or above `prior_level`: a component that was taking its part and stops, not one out of the
 pool for long. It decides again at each reading while that holds.
+
+The rise rules (`[detector.rise]`, `Rise`) are not rules of the table either: no level is
+fitted, each has its own `rise_min` (`rise.rs`). A container point of a KPI whose name ends
+with a rule's `suffix`, of any component, decides its component when its value minus the
+lowest point of its series with time in `[t - within_minutes, t)` is at or above
+`rise_min`; none without an earlier point in those minutes. Its points are read as a KPI
+rule's (finite, the first of equal times). The suffixes of two rules never overlap, so a KPI
+name is read by one rule at most. Their parity fixture:
+`service-anomaly-detector/tests/fixtures/rises.json`, written by `generate_rises.py` beside it.
+
+`DetectorRules.of_section` reads all of it from an experiment's `[detector]` section, refusing
+one whose readings, rules or tiers are not the ones this module computes.
 """
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
+from typing import Any
 
 import polars as pl
 
+# The normal state of the levels: its kind and the payload of its rows (`steps.fit_rule_levels`
+# writes them, the service and the explainer read them).
+LEVEL_KIND = "rule_level"
+LEVEL_PAYLOAD = "rule_level.v1"
 READINGS = 3  # "for 3 readings": the reading and the two before it
 RISE_WITHIN_MINUTES = 5  # the 5 minutes of `rise.rs`
 # The parameters of the trace features: those of the edge gap and the tier share of the
@@ -646,3 +663,167 @@ def log_share_decisions(readings: pl.DataFrame, drop: LogShareDrop) -> pl.DataFr
         .select("rule", pl.lit(drop.family).alias("family"), "component", "series", "at")
         .sort("at", "component")
     )
+
+
+RISE_KEYS = ("family", "suffix", "rise_min", "within_minutes")
+
+
+@dataclass(frozen=True)
+class Rise:
+    """One rise rule of an experiment, a table of `[detector.rise]` (the module docstring).
+    Checked when built (`ValueError`), as `rise.rs` checks it."""
+
+    family: str
+    suffix: str
+    rise_min: float
+    within_minutes: int
+
+    def __post_init__(self) -> None:
+        problems = [
+            f"{key} {value!r}, expected a non-empty string"
+            for key, value in (("family", self.family), ("suffix", self.suffix))
+            if type(value) is not str or not value
+        ]
+        number = type(self.rise_min) in (int, float)
+        if not number or not math.isfinite(self.rise_min) or self.rise_min <= 0:
+            problems.append(f"rise_min {self.rise_min!r}, expected a number above 0")
+        if type(self.within_minutes) is not int or self.within_minutes < 1:
+            problems.append(
+                f"within_minutes {self.within_minutes!r}, expected an integer of at least 1"
+            )
+        if problems:
+            raise ValueError(f"rise: {'; '.join(problems)}")
+
+    @property
+    def name(self) -> str:
+        """The rule's name in a decision: its family's, so that two rules never share it."""
+        return f"{self.family}_rise"
+
+    def overlaps(self, other: "Rise") -> bool:
+        """Whether a KPI name could end with both suffixes: one ends with the other."""
+        return self.suffix.endswith(other.suffix) or other.suffix.endswith(self.suffix)
+
+
+def rises_of(section: object) -> tuple[Rise, ...]:
+    """The rise rules of `[detector.rise]`: one table or an array of tables, not empty, each
+    with exactly the keys of `RISE_KEYS`; two rules of one family or of overlapping suffixes
+    are refused (`ValueError`), as `rise.rs` refuses them."""
+    tables = [section] if isinstance(section, Mapping) else section
+    if not isinstance(tables, list) or not tables:
+        raise ValueError(f"rise {section!r}: expected a table or a non-empty array of tables")
+    rules: list[Rise] = []
+    for table in tables:
+        if not isinstance(table, Mapping) or sorted(table) != sorted(RISE_KEYS):
+            raise ValueError(f"rise {table!r}: expected a table of exactly {list(RISE_KEYS)}")
+        rule = Rise(**table)
+        if any(earlier.family == rule.family for earlier in rules):
+            raise ValueError(f"rise.family {rule.family!r} twice: expected one rule per family")
+        clash = next((earlier for earlier in rules if rule.overlaps(earlier)), None)
+        if clash is not None:
+            raise ValueError(
+                f"rise.suffix {rule.suffix!r} and {clash.suffix!r}: one ends with the other, "
+                "expected suffixes of which none ends with another"
+            )
+        rules.append(rule)
+    return tuple(rules)
+
+
+def rise_decisions(points: pl.DataFrame, rises: Sequence[Rise]) -> pl.DataFrame:
+    """The decisions of the rise rules on container rows (`cmdb_id`, `kpi_name`, `value`,
+    `available_time`): `rule` (`Rise.name`), `family`, `component`, `series`, `at` and `rise`,
+    one row per point that decides, sorted by time, rule, component and series."""
+    finite = points.filter(pl.col("value").is_finite())
+    frames = []
+    for rise in rises:
+        series = (
+            finite.filter(pl.col("kpi_name").str.ends_with(rise.suffix))
+            .select(
+                pl.col("cmdb_id").alias("component"),
+                pl.col("kpi_name").alias("series"),
+                pl.col("available_time").cast(TIME).alias("at"),
+                pl.col("value").cast(pl.Float64),
+            )
+            .sort("component", "series", "at", maintain_order=True)
+            .unique(["component", "series", "at"], keep="first", maintain_order=True)
+        )
+        lowest = (
+            pl.col("value")
+            .rolling_min_by("at", timedelta(minutes=rise.within_minutes), closed="left")
+            .over("component", "series")
+        )
+        frames.append(
+            series.with_columns((pl.col("value") - lowest).alias("rise"))
+            .filter(pl.col("rise") >= rise.rise_min)
+            .select(
+                pl.lit(rise.name).alias("rule"),
+                pl.lit(rise.family).alias("family"),
+                "component",
+                "series",
+                "at",
+                "rise",
+            )
+        )
+    schema = pl.Schema(
+        {
+            "rule": pl.String,
+            "family": pl.String,
+            "component": pl.String,
+            "series": pl.String,
+            "at": TIME,
+            "rise": pl.Float64,
+        }
+    )
+    if not frames:
+        return pl.DataFrame(schema=schema)
+    return pl.concat(frames).cast(schema).sort("at", "rule", "component", "series")
+
+
+def _drop_args(drop: Mapping[str, Any]) -> dict[str, Any]:
+    """`[detector.log_share_drop]` as the arguments of `LogShareDrop`."""
+    return {**drop, "components": tuple(drop["components"])}
+
+
+@dataclass(frozen=True)
+class DetectorRules:
+    """What an experiment's `[detector]` section sets for the rules this module computes:
+    the normal state of the levels, the settings, the rise rules and the log share drop (None
+    without one)."""
+
+    normal_state: str
+    settings: RuleSettings
+    rises: tuple[Rise, ...]
+    log_share_drop: LogShareDrop | None
+
+    @classmethod
+    def of_section(cls, detector: Mapping[str, Any]) -> "DetectorRules":
+        """Read from `[detector]`; `ValueError` naming the key when the section enables
+        another set of rules or sets readings, a rise window, call or tier parameters or
+        tiers other than this module's: they are constants here, the values the levels were
+        fitted with."""
+        table = detector["rule_levels"]
+        expected = {
+            "rules": [rule.name for rule in RULES],
+            "hold_readings": READINGS,
+            "rise_within_minutes": RISE_WITHIN_MINUTES,
+            "min_calls": MIN_CALLS,
+            "pairing_minutes": PAIRING_MINUTES,
+            "min_tier_spans": MIN_TIER_SPANS,
+            "tiers": {tier: list(members) for tier, members in TIERS.items()},
+        }
+        for key, value in expected.items():
+            if table.get(key) != value:
+                raise ValueError(
+                    f"rule_levels.{key} = {table.get(key)!r}. Expected {value!r}, the value of "
+                    "ml.rule_features"
+                )
+        drop = detector.get("log_share_drop")
+        return cls(
+            normal_state=table["normal_state"],
+            settings=RuleSettings(
+                floors=table.get("floors", {}),
+                static_levels=table.get("static_levels", {}),
+                restart_silence_minutes=table.get("restart_silence_minutes"),
+            ),
+            rises=rises_of(detector["rise"]) if "rise" in detector else (),
+            log_share_drop=(None if drop is None else LogShareDrop(**_drop_args(drop))),
+        )

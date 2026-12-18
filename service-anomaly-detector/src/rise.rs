@@ -1090,4 +1090,100 @@ mod tests {
         assert_eq!(families(rw20k, 25_000.0), [json!("disk_io")]);
         assert_eq!(families(rw50k, 25_000.0), Vec::<Json>::new());
     }
+
+    // The parity fixture of the Python reference (`tests/fixtures/generate_rises.py`).
+
+    /// The rise rules of the fixture, in its order.
+    fn fixture_rises(fixture: &Json) -> Vec<Rise> {
+        let rule = |rise: &Json| {
+            let within = rise["within_minutes"].as_u64().unwrap();
+            Rise::new(&RiseParams {
+                family: rise["family"].as_str().unwrap().into(),
+                suffix: rise["suffix"].as_str().unwrap().into(),
+                rise_min: rise["rise_min"].as_f64().unwrap(),
+                within_minutes: u32::try_from(within).unwrap(),
+            })
+        };
+        fixture["rises"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(rule)
+            .collect()
+    }
+
+    /// A container row of the fixture and its point: the row's event time, the row's
+    /// available time as the clock.
+    fn fixture_point(row: &Json) -> (MetricContainer, Point) {
+        let metric = MetricContainer {
+            timestamp: row["timestamp"].as_i64().unwrap(),
+            cmdb_id: row["cmdb_id"].as_str().unwrap().into(),
+            kpi_name: row["kpi_name"].as_str().unwrap().into(),
+            value: row["value"].as_f64().unwrap(),
+        };
+        let point = Point {
+            event_ms: row["event_time_ms"].as_i64().unwrap(),
+            clock_ms: row["available_time_ms"].as_i64().unwrap(),
+            value: metric.value,
+        };
+        (metric, point)
+    }
+
+    /// The fixture's rows as the method hands them to a rise rule, the first that watches the
+    /// KPI: (family, component, KPI, event time, rise) of each that decides.
+    fn fixture_decisions(fixture: &Json) -> Vec<(String, String, String, i64, f64)> {
+        let mut rises = fixture_rises(fixture);
+        let mut decide = |(metric, point): (MetricContainer, Point)| {
+            let rise = rises
+                .iter_mut()
+                .find(|rise| rise.watches(&metric.kpi_name))?;
+            let rise_value = rise.decides(&metric, point)?["rise"].as_f64().unwrap();
+            let family = rise.family().to_owned();
+            Some((
+                family,
+                metric.cmdb_id,
+                metric.kpi_name,
+                point.event_ms,
+                rise_value,
+            ))
+        };
+        let rows = fixture["container"].as_array().unwrap();
+        rows.iter()
+            .map(fixture_point)
+            .filter_map(&mut decide)
+            .collect()
+    }
+
+    #[test]
+    fn a_rise_decides_the_points_of_the_parity_fixture() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rises.json");
+        let fixture: Json = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let tolerance = fixture["relative_tolerance"].as_f64().unwrap();
+        let mut decided = fixture_decisions(&fixture);
+        decided.sort_by(|a, b| (a.3, &a.0, &a.1, &a.2).cmp(&(b.3, &b.0, &b.1, &b.2)));
+        let expected = fixture["decisions"].as_array().unwrap();
+        assert_eq!(decided.len(), expected.len(), "{decided:?}");
+        for (found, row) in decided.iter().zip(expected) {
+            let key = (
+                row["family"].as_str().unwrap(),
+                row["component"].as_str().unwrap(),
+                row["series"].as_str().unwrap(),
+                row["at_ms"].as_i64().unwrap(),
+            );
+            assert_eq!(
+                (
+                    found.0.as_str(),
+                    found.1.as_str(),
+                    found.2.as_str(),
+                    found.3
+                ),
+                key
+            );
+            let rise = row["rise"].as_f64().unwrap();
+            assert!(
+                (found.4 - rise).abs() <= tolerance * rise.abs(),
+                "{found:?} {row}"
+            );
+        }
+    }
 }

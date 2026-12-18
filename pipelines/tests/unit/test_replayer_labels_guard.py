@@ -18,7 +18,10 @@ The exclusions of the unlabelled failures (`scenarios/bank-exclusions.toml`) are
 truth like the labels, held the same way: only through their reader `scoring.exclusions`.
 
 An explainer (the `explainer` package) is held the same way: its graph reaches neither the
-labels nor the exclusions, nor the stage that joins the triggers back to their incidents.
+labels nor the exclusions, nor the stage that joins the triggers back to their incidents, nor
+the fit-only abnormal windows. The step that fits the rules explainer's calibration
+(`steps.fit_family_calibration`) picks its control times out of the normal period, so it reads
+the labels, the exclusions and the abnormal windows, through their readers only.
 
 What a detector reads offline is held the same way: the step that fits a normal state
 (`steps.fit_series_spread`) reaches neither the labels nor the exclusions. The step that fits
@@ -243,11 +246,30 @@ def test_explainer_import_graph_never_reaches_the_labels():
     # An explainer is a component under test: what it is fitted on arrives as values.
     closure = project_closure(package_modules("explainer"))
 
-    # The closed lists and the candidate type are reached: the walk is not vacuous.
-    assert {"explainer.constant", "scoring.root_cause"} <= closure.keys()
+    # The closed lists, the candidate type and every module of the rules explainer, its
+    # evidence reader first, are reached: the walk is not vacuous.
+    explainer = {"explainer.rules", "explainer.telemetry", "explainer.families"}
+    assert {"explainer.constant", "scoring.root_cause", *explainer} <= closure.keys()
+    assert {"explainer.calibration", "ml.rule_features", "storage.s3_client"} <= closure.keys()
     assert not READERS & closure.keys()
     assert "scoring.supplied_trigger" not in closure
     assert label_references(closure) == []
+    assert fit_only_references(closure) == []
+
+
+def test_family_calibration_fit_reaches_the_labels_and_abnormal_windows_only_through_readers():
+    with_readers = project_closure(["steps.fit_family_calibration"])
+    without_readers = project_closure(
+        ["steps.fit_family_calibration"], excluded=READERS | {FIT_ONLY_READER}
+    )
+
+    references = " ".join(label_references(with_readers))
+    assert f"{LABEL_READER}:" in references
+    assert f"{EXCLUSION_READER}:" in references
+    assert f"{FIT_ONLY_READER} is imported" in fit_only_references(with_readers)
+    assert {"explainer.families", "explainer.telemetry"} <= without_readers.keys()
+    assert label_references(without_readers) == []
+    assert fit_only_references(without_readers) == []
 
 
 def test_rule_features_import_graph_never_reaches_the_labels():

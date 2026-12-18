@@ -2,16 +2,67 @@
 steps that fit a normal state. The write itself (keys, payload, one transaction) is held
 against Postgres by `tests/integration/test_steps_fit_series_spread.py`."""
 
+from datetime import date
+
 import pytest
 from normal_state_db import Answers
 
 from ml.normal_state import (
+    UnknownVersionError,
     VersionExistsError,
     VersionIdError,
     check_version_id,
     code_version,
+    read_version,
     require_new_version,
 )
+
+
+class Stored:
+    """A connection holding one version (`kind`, `days`) and its `rows`; records the
+    statements."""
+
+    def __init__(self, version: tuple | None, rows: list[tuple]) -> None:
+        self.version, self.rows = version, rows
+        self.statements: list[tuple[str, tuple]] = []
+        self._last = ""
+
+    def execute(self, statement: str, params: tuple = ()) -> "Stored":
+        self.statements.append((statement, params))
+        self._last = statement
+        return self
+
+    def fetchone(self) -> tuple | None:
+        return self.version
+
+    def fetchall(self) -> list[tuple]:
+        return self.rows
+
+
+def test_read_version_gives_the_days_and_the_rows_of_a_version_of_its_kind():
+    rows = [("MG01", "cpu@300s", "family_controls.v1", {"scores": [1.0]})]
+    db = Stored(("family_calibration", [date(2021, 3, 4)]), rows)
+
+    days, found = read_version(db, "v1", "family_calibration")
+
+    assert days == (date(2021, 3, 4),)
+    assert found == rows
+    assert [params for _, params in db.statements] == [("v1",), ("v1",)]
+    assert "FROM normal_state_version" in db.statements[0][0]
+    assert 'ORDER BY component COLLATE "C", series COLLATE "C"' in db.statements[1][0]
+
+
+@pytest.mark.parametrize(
+    ("version", "rows", "named"),
+    [
+        (None, [], "no such version"),
+        (("rule_level", [date(2021, 3, 4)]), [("a", "b", "c", {})], "a version of kind rule_level"),
+        (("family_calibration", [date(2021, 3, 4)]), [], "has no row"),
+    ],
+)
+def test_read_version_of_a_missing_version_of_another_kind_or_empty_raises(version, rows, named):
+    with pytest.raises(UnknownVersionError, match=named):
+        read_version(Stored(version, rows), "v1", "family_calibration")
 
 
 @pytest.mark.parametrize("version_id", ["series-spread-train-v1", "a", "v1.2_b"])
