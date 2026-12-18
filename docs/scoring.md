@@ -287,6 +287,117 @@ first on 32, 36 and 38 of 43 at the three waits; `families`: 28, 27 and 29.
   component, one from two rules deciding at once, one from a near tie.
 - The runs were logged from the working tree before its commit (`4febd7b`).
 
+### The rules explainer `rules-v2`, measured on 2026-12-18
+
+The one pass the owner allowed before the eval days (`.claude/decisions/architecture.md`,
+2026-12-18, "The explainer waits 300 s and gives the first component twice; `rules-v2` fixes
+two rules before the eval days"). `rules-v1` is unchanged and still runs
+(`--explainer rules-v1`); `rules-v2` (`--explainer rules-v2`) changes two rules and nothing
+else (`pipelines/src/explainer/rules.py`, `Version`). Both were designed on the four train
+days only (scratch `rules-v2/`), then measured once on the tuning days.
+
+**A rule raised long before the trigger ranks nothing.** A run is the decisions of one rule
+on one component, split where two consecutive ones are the detector's quiet period apart or
+more (15 minutes, `quiet_minutes` of `rule-levels-v4`), as the detector opens a new episode.
+The detector groups per component; a run is per rule so that a rule raised for hours on a
+component does not swallow the new rule an incident raises on the same component. A rule whose run started over 15 minutes before the trigger is dropped
+from the evidence: it neither ranks its component first nor names its reason. The component
+can still rank by its cause families. Train evidence: the rules of the labelled component
+start 0 to 5 minutes after t0 on the 43 incidents at 300 s (0 to 10 at 600 s), never
+before it. Over the four whole train days the frozen detector's rules make 97 runs, the
+longest 14 minutes, those near a label at most 9 minutes. At none of the 43 train triggers
+does another component hold a rule run that started before the trigger. So 15 minutes is
+"raised longer than any run of the train days". The train days hold no standing rule, so
+they bound the value from one side only: it was never tested there against a standing rule.
+
+**Packet loss against latency by the spread of the slowed calls.** On the 12 network
+incidents of the train days (8 latency, 4 packet loss), the error counters of the network
+KPIs stay at 0 under both reasons. TCP connections and packets fall and `TCP-FIN-WAIT` rises
+under both. The dataset has no span status. The Apaches' non-2xx lines appear only on the
+two packet losses whose calls ran into the 60 s timeout, which is the `rules-v1` splitter.
+What separates the two is the shape of the slowed calls. A delay slows every call by about
+the same amount. Lost packets are sent again after timeouts that double, so the calls they
+slow are slowed by amounts far apart. For the inbound calls of a component (MG and Tomcat,
+the callees of the inbound gap rule) slower than 1 s, the ratio q90 / q10 of their gaps
+(client duration minus callee duration) at 300 s:
+
+| reason | incidents with 5 or more slow calls | q90 / q10 |
+|---|---|---|
+| network latency | Tomcat04, Tomcat01, Tomcat02, MG01 (Tomcat03: 4 calls) | 1.02, 1.01, 1.01, 2.68 (1.00) |
+| network packet loss | MG02, Tomcat04, Tomcat01 | 4.10, 9.55, 12.70 |
+
+The rule: with 5 or more slow calls (the train packet loss on MG02 has exactly 5), a ratio of
+3 or over is a packet loss and under 3 a latency. Otherwise the Apache errors decide, as in `rules-v1`. Two latency incidents have no
+slow call by 300 s (Tomcat02 on 03-04, MG01 on 03-06 15:36), and the Apaches emit no span:
+neither Apache incident of the train days (one of each reason) gets a reading. At 600 s the
+window also holds the recovery: Tomcat03's latency reads 13.98 and becomes a packet loss.
+
+Train days, 43 incidents, in-sample (both rules were written from them), source `rules`,
+design D1; counts with their 95% bootstrap interval resampled by incident:
+
+| version | wait | component | reason | both | both, top-3 | MLflow run |
+|---|---|---|---|---|---|---|
+| rules-v1 | 180 s | 37 [32, 41] | 33 [27, 38] | 32 [26, 37] | 35 [29, 40] | `97e62172f9ee4bd3a843a2f99e016ede` |
+| rules-v2 | 180 s | 37 [32, 41] | 33 [27, 38] | 32 [26, 37] | 35 [29, 40] | `00ad66176aa548f0a68a2f0b7f2dcf24` |
+| rules-v1 | 300 s | 41 [38, 43] | 36 [31, 40] | 36 [31, 40] | 39 [35, 42] | `030fe0235d4e4352b6a001f94937ed98` |
+| rules-v2 | 300 s | 41 [38, 43] | 37 [32, 41] | 37 [32, 41] | 39 [35, 42] | `b9a3f696934143f98ba3df15a0f7364e` |
+| rules-v1 | 600 s | 43 [43, 43] | 38 [34, 42] | 38 [34, 42] | 42 [40, 43] | `ad4a968bff4d4d0f948aabe648f0c3fc` |
+| rules-v2 | 600 s | 43 [43, 43] | 39 [35, 42] | 39 [35, 42] | 42 [40, 43] | `ed4f16b8d0134616b2771071e705eba8` |
+
+Tuning days, 50 incidents, same columns:
+
+| version | wait | component | reason | both | both, top-3 | MLflow run |
+|---|---|---|---|---|---|---|
+| constant | any | 8 | 12 | 1 | 1 | `6ed7eb5972904d2f9753f91e644cd972` |
+| rules-v1 | 180 s | 44 [39, 48] | 38 [32, 43] | 35 [29, 41] | 46 [42, 49] | `e1aa56b53edb46328780e86a873315fc` |
+| rules-v2 | 180 s | 46 [42, 49] | 41 [36, 46] | 39 [34, 45] | 46 [42, 49] | `375722dbdd56498db07ba8c9256ba9e4` |
+| rules-v1 | 300 s | 46 [42, 49] | 42 [37, 47] | 39 [33, 45] | 48 [45, 50] | `07263185b7ca4dc58d10f23e6cb0bd3c` |
+| rules-v2 | 300 s | 47 [43, 50] | 45 [41, 49] | 43 [38, 47] | 48 [45, 50] | `b765ccd866eb4390ad766e09a0262741` |
+| rules-v1 | 600 s | 47 [43, 50] | 39 [33, 44] | 36 [30, 42] | 49 [47, 50] | `8d47aedc5b9543fd8a4ffd87b7ff556b` |
+| rules-v2 | 600 s | 48 [45, 50] | 41 [35, 46] | 39 [33, 44] | 49 [47, 50] | `3f3c3b2212f1436687bb2dd9ccb78962` |
+
+- **The tuning number of `rules-v2` was chosen with the tuning days in view.** Its two
+  rules were written from the train days, but the misses they fix were found on the tuning
+  days, and the pass was decided after reading them. 43 of 50 is a tuning number, not a
+  measure of what the explainer does on unseen days. The eval days, not read, are that
+  measure. The `RULES IN VIEW` line of the `rules-v1` rows holds for these rows too.
+- **The gain is inside the intervals**: at 300 s, both right first goes from 39 to 43 of
+  50, and each count lies inside the other's interval. It is four incidents, read one by one
+  below, not a measured improvement.
+- **Same code, same result.** The `rules-v1` rows are runs of the current code. Their
+  candidates equal, incident by incident, those of the runs first reported for `rules-v1`
+  (`dfb6eff`, `1f5fa126`, `c57f5da0`, `b0f749c4`; 0 of 193 incidents differ). Two runs of
+  `rules-v2` on the train days at 300 s give the same candidates on all 43 incidents
+  (`b9a3f696`, `2f5b52d8`). The runs are tagged `git_dirty=true` (logged before the commit,
+  from the tree at `39bab3c`).
+
+**What changed on the tuning days, per incident.** At 180 s and 300 s no incident gets
+worse. At 300 s, four get better: three packet losses on MG01 and MG02 (spread slow calls)
+and apache02 on 03-09 00:13, no longer outranked by Tomcat02's `tier_share_low`, dropped as
+standing (also at the triggers of 01:18 and 01:57). The other incident that rule outranked (IG02 on 03-09 01:18) still
+has a wrong first component: apache02 in place of Tomcat02. At 600 s, two latency incidents
+of Tomcat01 (03-09 03:20 and 03-10 08:42) get worse: they become packet loss, as Tomcat03
+does on the train days at 600 s. The longer window holds slowed calls from after the fault
+that widen the spread.
+
+**The 7 misses of `rules-v2` on the tuning days at 300 s**, and what they share:
+
+- 4 packet losses on an Apache (apache01 03-09 12:25; apache02 03-10 07:02, 03-12 08:26 and
+  15:33), 3 of them named as latency with the right component, and 15:33 with no rule at all
+  (Tomcat03 ranks first). An Apache emits no span, so the slow-call rule has nothing to read.
+  The Apache errors do not appear on these days. The train days have one Apache packet loss
+  (apache02, 03-06), also missed: no signal for it was found on train.
+- 1 packet loss on MG02 (03-12 06:03) with tight slow calls (q90 / q10 = 1.13): the rule
+  reads latency. This is the case where the train-designed rule fails.
+- 1 packet loss on IG02 (03-09 01:18): no rule decides on IG02, which is not among the three
+  candidates (apache02 ranks first). An IG is not a callee of the inbound gap rule, so the
+  slow-call rule has nothing to read either.
+- 1 high CPU usage on Tomcat04 (03-09 01:57) with two rules at once: IG02's `user_cpu_high`
+  outranks Tomcat04's `cpu_high` (out of this pass, as decided).
+
+Five of the seven are packet losses on components without inbound spans (the Apaches, an IG),
+where neither the slow calls nor the Apache errors give a reading on these days.
+
 ## Sources
 
 1. A. Lavin, S. Ahmad, "Evaluating Real-time Anomaly Detection Algorithms – the Numenta
