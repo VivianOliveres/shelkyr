@@ -13,7 +13,7 @@ from scoring_labels import label, write_labels
 
 import scoring.explainer_result as cli
 from config import load_config
-from explainer.constant import NAME
+from explainer.constant import NAME, ConstantExplainer
 from replayer.isolation import ForeignEndpointError
 from scoring.catalogue import render
 from scoring.day_roles import TRAIN_DAYS, EvalDaysNotGrantedError
@@ -33,7 +33,7 @@ from scoring.explainer_result import (
 from scoring.replay_run import MISSING_LABEL_DAYS_TAG, ExpectedIncidentsError
 from scoring.root_cause import UnknownLabelError
 from scoring.scenarios import Scenario, ScenarioKind
-from scoring.supplied_trigger import WAITS
+from scoring.supplied_trigger import TIME_ELEMENT_NOTE, WAITS
 from storage.s3_client import S3Client
 
 D04, D05, D06, D07, D09 = (date(2021, 3, day) for day in (4, 5, 6, 7, 9))
@@ -172,7 +172,12 @@ def test_render_table_opens_with_the_roles_the_stage_and_the_wait(s3):
         f"Explainer {NAME}: Tomcat01, high CPU usage at the trigger time; fitted on 4 "
         "incident(s) of 2021-03-04, 2021-03-05, 2021-03-06, 2021-03-07; reads no telemetry"
     )
-    assert lines[2] == "1 scenario(s): 2021-03-09-day; 2 incident(s)"
+    assert lines[2] == (
+        "TIME GIVEN BY THE TRIGGER: at the supplied-trigger stage the trigger is t0, so the "
+        "time element is not a measure of the explainer, and all three is component and "
+        "reason together"
+    )
+    assert lines[3] == "1 scenario(s): 2021-03-09-day; 2 incident(s)"
 
 
 def test_render_table_gives_each_element_at_top_one_and_top_three_with_counts(s3):
@@ -203,7 +208,7 @@ def test_render_table_of_a_train_day_warns_it_is_in_sample(s3):
     lines = render_table(compute_result(s3, request(TRAIN))).split("\n")
 
     assert lines[0].startswith("Day role: train. ")
-    assert lines[2] == (
+    assert lines[3] == (
         "IN-SAMPLE: scored on days the explainer was fitted on (2021-03-06): not a measure of "
         "what it does on other days"
     )
@@ -241,6 +246,8 @@ def test_log_result_logs_one_run_with_the_roles_the_stage_the_explainer_and_the_
         "stage": "trigger supplied at t0",
         "explainer_name": NAME,
         "in_sample": "false",
+        "time_given_by_trigger": "true",
+        "time_element_note": TIME_ELEMENT_NOTE,
         # The margin days around 03-09, outside the dataset: read as no incident.
         MISSING_LABEL_DAYS_TAG: "2021-03-08,2021-03-10",
     }
@@ -413,3 +420,28 @@ def test_a_result_of_two_roles_lists_each_scenario_role_and_day(s3, mlflow):
     assert "2 scenario(s): 2021-03-06-day, 2021-03-09-day; 3 incident(s)" in render_table(result)
     trigger = mlflow.artifacts[INCIDENTS_ARTIFACT]["incidents"][0]
     assert trigger["trigger_time"] == "2021-03-05T16:30:00+00:00"
+
+
+class Recorder(ConstantExplainer):
+    """The constant explainer, recording the trigger times it is asked about."""
+
+    seen: list = []
+
+    def explain(self, trigger_time, read_until):  # type: ignore[override]
+        self.seen.append(trigger_time)
+        return super().explain(trigger_time, read_until)
+
+
+def test_compute_result_explains_every_trigger_in_time_order_across_the_scenarios(s3, monkeypatch):
+    # Listed later day first: one explainer instance must still never see a later t0 before an
+    # earlier trigger.
+    recorder = Recorder("Tomcat01", "high CPU usage", TRAIN_DAYS, 4)
+    recorder.seen = []
+    monkeypatch.setattr(cli, "fit_constant_explainer", lambda incidents, days: recorder)
+
+    result = compute_result(s3, request(TUNING, TRAIN))
+
+    assert recorder.seen == sorted(recorder.seen) == [at(6, 0, 30), at(9, 0, 30), at(9, 0, 50)]
+    assert [s.scenario for s in result.scenarios] == [TUNING, TRAIN]
+    assert [len(s.explained) for s in result.scenarios] == [2, 1]
+    assert [r.incident.t0 for r in result.score.results] == recorder.seen

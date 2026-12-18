@@ -77,7 +77,14 @@ from scoring.root_cause import (
     scoring_params,
 )
 from scoring.scenarios import Scenario
-from scoring.supplied_trigger import STAGE, WAITS, Trigger, explain_supplied, supplied_triggers
+from scoring.supplied_trigger import (
+    STAGE,
+    TIME_ELEMENT_NOTE,
+    WAITS,
+    Trigger,
+    explain_supplied,
+    supplied_triggers,
+)
 from storage.s3_client import MissingPartitionError, S3Client
 from utils.logging import get_logger
 
@@ -187,20 +194,27 @@ def compute_result(s3: S3Client, request: ExplainerRequest) -> ExplainerResult:
     require_eval_days_granted(request.scenarios, request.eval_days_granted)
     train = read_dataset_incidents(s3, list(TRAIN_DAYS))
     explainer = fit_constant_explainer(train, TRAIN_DAYS)
-    scenarios, missing_days = [], set()
+    triggered, scenario_of, missing_days = [], {}, set()
     for scenario in request.scenarios:
         incidents, missing = read_incidents(s3, scenario.window)
         require_labelled_dataset_days(s3, missing)
         inside = incidents_inside(incidents, scenario.window)
         require_expected_incidents(len(inside), scenario.expected_incidents, scenario.window)
-        triggered = supplied_triggers(scenario.name, inside)
-        explained = explain_supplied(explainer, triggered, request.wait)
-        scenarios.append(ScenarioExplained(scenario, tuple(explained)))
+        for trigger, incident in supplied_triggers(scenario.name, inside):
+            triggered.append((trigger, incident))
+            scenario_of[trigger.trigger_id] = scenario.name
         missing_days |= set(missing)
-    score = pool_results([result for s in scenarios for _, result in s.explained])
-    return ExplainerResult(
-        explainer, request.wait, tuple(scenarios), score, tuple(sorted(missing_days))
+    # One call over every scenario: the triggers are explained in time order across them.
+    explained = explain_supplied(explainer, triggered, request.wait)
+    scenarios = tuple(
+        ScenarioExplained(
+            scenario, tuple(e for e in explained if scenario_of[e[0].trigger_id] == scenario.name)
+        )
+        for scenario in request.scenarios
     )
+    # Pooled in time order: the interval does not depend on the order the scenarios are listed.
+    score = pool_results([result for _, result in explained])
+    return ExplainerResult(explainer, request.wait, scenarios, score, tuple(sorted(missing_days)))
 
 
 def log_result(result: ExplainerResult) -> str:
@@ -230,6 +244,8 @@ def _tags(result: ExplainerResult) -> dict[str, str]:
         "stage": STAGE,
         "explainer_name": NAME,
         "in_sample": str(bool(result.in_sample_days)).lower(),
+        "time_given_by_trigger": "true",
+        "time_element_note": TIME_ELEMENT_NOTE,
     }
 
 
@@ -253,7 +269,7 @@ def incidents_record(result: ExplainerResult) -> list[dict[str, Any]]:
             "scenario": explained.scenario.name,
             "trigger_id": trigger.trigger_id,
             "trigger_time": _iso(trigger.time),
-            "read_until": _iso(trigger.time + result.wait),
+            "read_until": _iso(trigger.read_until(result.wait)),
             **result_record(incident_result),
         }
         for explained in result.scenarios
@@ -270,6 +286,7 @@ def render_table(result: ExplainerResult) -> str:
         f"Explainer {NAME}: {fitted.component}, {fitted.reason} at the trigger time; fitted on "
         f"{fitted.incidents} incident(s) of {', '.join(str(d) for d in fitted.fitted_on)}; "
         "reads no telemetry",
+        f"TIME GIVEN BY THE TRIGGER: {TIME_ELEMENT_NOTE}",
     ]
     if result.in_sample_days:
         days = ", ".join(str(day) for day in result.in_sample_days)

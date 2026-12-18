@@ -72,3 +72,21 @@ def test_explain_supplied_with_a_wait_that_is_not_one_of_the_three_raises_naming
 def test_explain_supplied_with_too_many_candidates_raises():
     with pytest.raises(TooManyCandidatesError):
         explain_supplied(Spy(copies=4), supplied_triggers("s", [EARLY]), WAITS[0])
+
+
+def test_explain_supplied_explains_the_triggers_in_time_order_whatever_the_order_given():
+    spy = Spy()
+    late = supplied_triggers("2021-03-12-day", [LATE])
+    early = supplied_triggers("2021-03-09-day", [EARLY])
+
+    explained = explain_supplied(spy, late + early, WAITS[0])
+
+    assert [args[0] for args, _ in spy.calls] == [EARLY.t0, LATE.t0]
+    assert [trigger.trigger_id for trigger, _ in explained] == [
+        "2021-03-09-day/01",
+        "2021-03-12-day/01",
+    ]
+
+
+def test_trigger_read_until_is_its_time_plus_the_wait():
+    assert Trigger("s/01", EARLY.t0).read_until(WAITS[2]) == EARLY.t0 + timedelta(minutes=10)

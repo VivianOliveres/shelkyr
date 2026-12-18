@@ -163,6 +163,11 @@ def test_score_incident_of_a_label_outside_the_closed_lists_raises_naming_it():
         score_incident(Incident(T0, "Tomcat09", "disk full"), [right()])
 
 
+def test_candidate_with_a_naive_time_raises_naming_it_and_the_expected_form():
+    with pytest.raises(ValueError, match=r"2021-03-09T10:00:00 has no UTC offset.*aware instant"):
+        Candidate("Tomcat01", "high CPU usage", T0.replace(tzinfo=None))
+
+
 def test_score_incident_of_a_label_with_one_value_outside_the_lists_raises():
     with pytest.raises(UnknownLabelError, match="'disk full'"):
         score_incident(Incident(T0, "Tomcat01", "disk full"), [right()])

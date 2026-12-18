@@ -94,6 +94,13 @@ class Candidate:
     reason: str
     time: datetime
 
+    def __post_init__(self) -> None:
+        if self.time.utcoffset() is None:
+            raise ValueError(
+                f"Candidate time {self.time.isoformat()} has no UTC offset. Expected an aware "
+                "instant, such as the trigger time"
+            )
+
     @property
     def valid(self) -> bool:
         """Its component and its reason are on the closed lists."""
