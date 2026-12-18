@@ -1060,3 +1060,28 @@ series, the form listed as rejected.
 **Open** (the owner's calls): `Tomcat-` sessions and threads stay a cause family (busy
 threads can be a saturation); `CPUWio` is now in no family; the intermediate normal state
 `family-calibration-train-v2-without-a3a4` stays in Postgres until the owner deletes it.
+
+## 2026-12-18: The explainer waits 300 s and gives the first component twice; `rules-v2` fixes two rules before the eval days
+
+**Problem**: `rules-v1` left two choices open (the wait, the order of the three candidates)
+and two families of misses on the tuning days at 300 s: 7 of 11 name network latency for a
+packet loss, with the right reason as second candidate, and 2 rank first a detector rule
+raised for hours before the trigger (`Tomcat02`, 03-09), which says nothing about the new
+incident (`docs/scoring.md`).
+**Decided** (by the owner, 2026-12-18):
+- The wait kept is 300 s. The three waits are inside each other's intervals; 300 s is the
+  best count on tuning and sufficient on train.
+- The candidates are the first component with its two likeliest reasons, then the second
+  component (48 of 50 in the top 3 on tuning, against 41 for three components).
+- One pass, named `rules-v2`, changes the rule that separates packet loss from latency and
+  the rank of a rule already raised well before the trigger. Each change is designed and
+  checked on the train days first, then measured on the tuning days. `rules-v1` stays
+  runnable: the comparison on the same days is the evidence.
+- The tuning number of `rules-v2` is a number chosen on the tuning days and is reported as
+  such; the eval days, not read, are the clean measure and need the owner's grant.
+- The normal state `family-calibration-train-v2-without-a3a4` stays in Postgres.
+**Rejected**:
+- Going to the eval days with `rules-v1` as it is: its two families of misses are known
+  and cheap to try, and the eval days are scored once.
+- More than one pass on the tuning days: each pass makes the tuning number less clean.
+**Open**: the two smaller misses (two rules at once, a near tie) are not part of this pass.
