@@ -982,8 +982,9 @@ method family.
 **Open** (the owner's calls, none taken):
 - How a dismissed alert is scored, on a true alert and on a false one (a metric
   definition).
-- The explainer's metric: what makes a candidate right on component, reason and time, and
-  how many candidates count.
+- Within the explainer's metric, which is rule 9 of the `rca-evaluation` skill (component
+  and reason exact, time within one minute of t0, top-1 and top-k): the k the explainer
+  outputs.
 - What a supplied trigger carries beyond its time, and where the replay clock stands when
   the explainer reads its evidence.
 - The role of the days for the explainer: the eval days have been scored three times for
