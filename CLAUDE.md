@@ -89,7 +89,9 @@ Python trains and benchmarks; Rust serves. Why, and the build order:
 ## Environment
 
 `infra-local/.env` is read by Compose and by every `just` recipe. A command run by hand
-loads it first: `set -a; . infra-local/.env; set +a`.
+by the owner loads it first: `set -a; . infra-local/.env; set +a`. An agent never does (the
+guard hook refuses it, and a wrapper script around it is the same read): it runs a `just`
+recipe, and a scratch script through `just scratch <script.py>`.
 
 ## Storage conventions
 

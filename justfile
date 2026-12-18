@@ -27,6 +27,15 @@ test:
 step name *args:
     cd pipelines/src && uv run python -m steps.{{name}} {{args}}
 
+# Run a scratch Python script with the environment and the pipelines' modules, from its own directory: `just scratch trace-sample/measure.py 2021-03-04` (a `.py` file under ~/.local/state/shelkyr/scratch/; any other path is refused). For a study: a reported number comes from a recipe of its own
+scratch script *args:
+    root="$(realpath -- "$HOME/.local/state/shelkyr/scratch")" && \
+    path="$(realpath -- "$root"/{{quote(script)}})" && \
+    if [[ "$path" != "$root"/*.py || ! -f "$path" ]]; then echo "scratch: $path is not a .py file under $root" >&2; exit 1; fi && \
+    cd "$(dirname -- "$path")" && \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH={{quote(justfile_directory() / "pipelines/src")}} \
+        uv run --no-sync --project {{quote(justfile_directory() / "pipelines")}} python "$path" {{args}}
+
 # Replay a scenario: `just replay experiments/skeleton.toml --scenario 2021-03-12-01 [--speed 60]` (a scenario of an eval day is refused without `--eval-days-granted-by-owner`). A window by hand, publish-only: `just replay experiments/publish-only.toml --start 2021-03-04T10:00:00+08:00 --end 2021-03-04T11:00:00+08:00`
 replay experiment *args:
     experiment="$(realpath -- {{quote(experiment)}})" && cd pipelines/src && uv run python -m replayer "$experiment" {{args}}
