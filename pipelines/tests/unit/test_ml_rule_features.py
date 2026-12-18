@@ -1108,3 +1108,391 @@ def test_rise_decisions_ignore_a_later_point_of_an_equal_time_even_when_it_would
     points = fs_points([(0, 50.0), (60, 50.0), (60, 56.0)])
 
     assert rule_features.rise_decisions(points, [SPACE]).is_empty()
+
+
+# --- The log count drop ---------------------------------------------------------------------
+
+ACCESS = "apache_access_log"
+TOMCAT_ACCESS = "localhost_access_log"
+APACHES = ("apache01", "apache02")
+COUNT_DROP = rule_features.LogCountDrop("network", ACCESS, APACHES, 0.5, 10.0, 30, 10)
+GATED = rule_features.LogCountDrop(
+    "network",
+    ACCESS,
+    APACHES,
+    0.5,
+    10.0,
+    30,
+    10,
+    rule_features.LogCountGate(TOMCAT_ACCESS, ("Tomcat01", "Tomcat02"), 0.5),
+)
+T0 = at(4, 10)  # 03-04 10:00 UTC+8, a whole minute
+
+
+def minute_at(index: int) -> datetime:
+    return T0 + timedelta(minutes=index)
+
+
+def lines_of(index: int, counts: dict[tuple[str, str], int]) -> list[dict]:
+    """Log rows in minute `index`: `counts` per (component, log name), a tenth of a second
+    apart from the minute's first second."""
+    rows, n = [], 0
+    for (component, log_name), lines in counts.items():
+        for _ in range(lines):
+            moment = minute_at(index) + timedelta(seconds=1, milliseconds=100 * n)
+            rows.append(
+                {**log(moment, f"l{index}-{n}"), "cmdb_id": component, "log_name": log_name}
+            )
+            n += 1
+    return rows
+
+
+def server_spans_of(index: int, counts: dict[str, int], parent: str = "client-1") -> list[dict]:
+    """Spans in minute `index` whose parent is `parent`: a client id makes them server spans."""
+    rows, n = [], 0
+    for component, spans in counts.items():
+        for _ in range(spans):
+            moment = minute_at(index) + timedelta(seconds=2, milliseconds=100 * n)
+            rows.append(
+                {**span(moment, f"{index}{n:04d}"), "cmdb_id": component, "parent_id": parent}
+            )
+            n += 1
+    return rows
+
+
+def apache_minutes(indices: range, lines: int = 20) -> list[dict]:
+    return [row for i in indices for row in lines_of(i, {(c, ACCESS): lines for c in APACHES})]
+
+
+def count_decided(
+    logs: list[dict], drop=COUNT_DROP, spans: list[dict] | None = None, end_index: int = 13
+) -> list[tuple[int, str]]:
+    """(minute index, component) of each decision, read from T0 to the start of `end_index`."""
+    found = rule_features.log_count_decisions(
+        build_frame("bronze_bank_log_service", logs),
+        build_frame("bronze_bank_trace_span", spans or []),
+        drop,
+        (T0, minute_at(end_index)),
+    )
+    assert set(found["rule"]) <= {"log_count_drop"} and set(found["family"]) <= {"network"}
+    return [
+        (int((at_ - T0) / timedelta(minutes=1)) - 1, c)
+        for at_, c in found.select("at", "component").rows()
+    ]
+
+
+def test_log_count_decisions_test_a_minute_on_min_points_minutes_before_it_and_not_fewer():
+    # Minute 9 has 9 minutes before it, minute 10 has 10.
+    nine = count_decided(apache_minutes(range(9)), end_index=10)
+    ten = count_decided(apache_minutes(range(10)), end_index=11)
+
+    assert nine == []
+    assert ten == [(10, "apache01"), (10, "apache02")]
+
+
+def test_log_count_decisions_decide_a_count_at_ratio_times_the_median_and_not_one_more():
+    logs = apache_minutes(range(12)) + lines_of(
+        12, {("apache01", ACCESS): 10, ("apache02", ACCESS): 11}
+    )
+
+    assert count_decided(logs) == [(12, "apache01")]
+
+
+def test_log_count_decisions_test_only_a_median_at_or_above_min_reference():
+    at_min = count_decided(apache_minutes(range(12), lines=10))
+    # Six minutes of 9 and six of 10: a median of 9.5.
+    under = count_decided(
+        [row for i in range(12) for row in lines_of(i, {(c, ACCESS): 9 + i % 2 for c in APACHES})]
+    )
+
+    assert at_min == [(12, "apache01"), (12, "apache02")]
+    assert under == []
+
+
+def test_log_count_decisions_count_only_the_log_of_a_listed_component():
+    logs = apache_minutes(range(12)) + lines_of(
+        12, {("apache01", "error_log"): 20, ("Tomcat01", ACCESS): 20, ("apache02", ACCESS): 20}
+    )
+
+    assert count_decided(logs) == [(12, "apache01")]
+
+
+def test_log_count_decisions_read_the_window_before_the_minute_its_first_minute_included():
+    short = rule_features.LogCountDrop("network", ACCESS, APACHES, 0.5, 10.0, 3, 3)
+    # 20, 20, 20 then 0: minute 3 decides; minute 4 against 20, 20, 0 too; minute 5 against
+    # 20, 0, 0 does not (a median of 0).
+    decided = count_decided(apache_minutes(range(3)), drop=short, end_index=6)
+
+    assert decided == [(3, "apache01"), (3, "apache02"), (4, "apache01"), (4, "apache02")]
+
+
+def test_log_count_decisions_judge_a_minute_once_its_end_is_read_and_not_before():
+    logs = apache_minutes(range(12))
+    open_minute = rule_features.log_count_decisions(
+        build_frame("bronze_bank_log_service", logs),
+        build_frame("bronze_bank_trace_span", []),
+        COUNT_DROP,
+        (T0, minute_at(13) - timedelta(milliseconds=1)),
+    )
+
+    assert count_decided(logs, end_index=13) == [(12, "apache01"), (12, "apache02")]
+    assert open_minute.is_empty()
+
+
+def test_log_count_decisions_cover_the_minutes_from_the_one_of_the_start():
+    # Read from minute 1 on: minute 10 has nine minutes before it, from the start.
+    found = rule_features.log_count_decisions(
+        build_frame("bronze_bank_log_service", apache_minutes(range(10))),
+        build_frame("bronze_bank_trace_span", []),
+        COUNT_DROP,
+        (minute_at(1) + timedelta(seconds=30), minute_at(11)),
+    )
+
+    assert found.is_empty()
+
+
+GATE_BASELINE = {("Tomcat01", TOMCAT_ACCESS): 10, ("Tomcat02", TOMCAT_ACCESS): 10}
+
+
+def gated_minutes(indices: range) -> tuple[list[dict], list[dict]]:
+    logs = [
+        row
+        for i in indices
+        for row in lines_of(i, {**{(c, ACCESS): 20 for c in APACHES}, **GATE_BASELINE})
+    ]
+    spans = [row for i in indices for row in server_spans_of(i, {"Tomcat01": 10, "Tomcat02": 10})]
+    return logs, spans
+
+
+@pytest.mark.parametrize(
+    ("tomcat_lines", "decided"),
+    [
+        # Lines at 4 of 20 (0.2) under 0.5 times the spans' 1: the collection looks stopped.
+        (2, []),
+        # 10 of 20 (0.5): not under 0.5 times 1, the minute is judged.
+        (5, [(12, "apache01"), (12, "apache02")]),
+    ],
+)
+def test_log_count_decisions_hold_a_minute_whose_gate_lines_fall_under_its_spans(
+    tomcat_lines, decided
+):
+    logs, spans = gated_minutes(range(12))
+    logs += lines_of(
+        12, {("Tomcat01", TOMCAT_ACCESS): tomcat_lines, ("Tomcat02", TOMCAT_ACCESS): tomcat_lines}
+    )
+    spans += server_spans_of(12, {"Tomcat01": 10, "Tomcat02": 10})
+
+    assert count_decided(logs, GATED, spans) == decided
+
+
+def test_log_count_decisions_gate_count_server_spans_only_and_judge_a_minute_without_any():
+    logs, spans = gated_minutes(range(12))
+    # Minute 12: no line nor span of the gate at all, both quotients 0: judged.
+    silent = count_decided(logs, GATED, spans)
+    # Spans of an inner call (a numbered parent) do not count: the gate's spans fall with its
+    # lines, nothing looks stopped.
+    inner = server_spans_of(12, {"Tomcat01": 10, "Tomcat02": 10}, parent="21030400016288654732")
+    with_inner = count_decided(
+        logs + lines_of(12, {k: 2 for k in GATE_BASELINE}), GATED, spans + inner
+    )
+
+    assert silent == [(12, "apache01"), (12, "apache02")]
+    assert with_inner == [(12, "apache01"), (12, "apache02")]
+
+
+def count_table() -> dict:
+    return {
+        "family": "network",
+        "log_name": ACCESS,
+        "components": list(APACHES),
+        "ratio": 0.5,
+        "min_reference": 10.0,
+        "window_minutes": 30,
+        "min_points": 10,
+    }
+
+
+def test_log_count_drop_of_table_reads_the_rule_and_its_optional_gate():
+    gated = {
+        **count_table(),
+        "gate": {"log_name": TOMCAT_ACCESS, "components": ["Tomcat01", "Tomcat02"], "ratio": 0.5},
+    }
+
+    assert rule_features.LogCountDrop.of_table(count_table()) == COUNT_DROP
+    assert rule_features.LogCountDrop.of_table(gated) == GATED
+
+
+@pytest.mark.parametrize(
+    ("change", "named"),
+    [
+        ({"ratio": 1.0}, "ratio 1.0"),
+        ({"ratio": 0}, "ratio 0"),
+        ({"min_reference": 0}, "min_reference 0"),
+        ({"window_minutes": 0}, "window_minutes 0"),
+        ({"min_points": 31}, "min_points 31"),
+        ({"components": ["apache01", "apache01"]}, "components"),
+        ({"components": []}, "components"),
+        ({"family": ""}, "family"),
+        ({"tiers": {}}, "log_count_drop.tiers"),
+        ({"gate": {"log_name": "x", "components": ["Tomcat01"], "ratio": 1.5}}, "gate: ratio 1.5"),
+        ({"gate": {"log_name": "x", "components": ["Tomcat01"], "ratio": 0.5, "z": 1}}, "gate.z"),
+    ],
+)
+def test_log_count_drop_of_a_wrong_table_raises_naming_the_value(change, named):
+    with pytest.raises(ValueError, match=named):
+        rule_features.LogCountDrop.of_table({**count_table(), **change})
+
+
+def test_detector_rules_of_rule_levels_v4_hold_its_log_count_drop_and_gate():
+    found = rule_features.DetectorRules.of_section(v4_detector())
+
+    assert found.log_count_drop == rule_features.LogCountDrop(
+        "network",
+        ACCESS,
+        APACHES,
+        0.3,
+        100.0,
+        30,
+        10,
+        rule_features.LogCountGate(
+            TOMCAT_ACCESS, ("Tomcat01", "Tomcat02", "Tomcat03", "Tomcat04"), 0.5
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("edge_gap", {"family": "network"}),
+        ("tier_share", {"family": "network"}),
+        ("families", {"cpu": ["_JVM_CPULoad"]}),
+        ("algorithm", "fixed_rate"),
+    ],
+)
+def test_detector_rules_of_a_section_with_rules_without_a_python_form_raise_naming_it(key, value):
+    detector = v4_detector()
+    detector[key] = value
+
+    with pytest.raises(ValueError, match=f"detector.{key}"):
+        rule_features.DetectorRules.of_section(detector)
+
+
+def test_detector_rules_of_a_gate_whose_server_spans_are_not_read_raise():
+    detector = v4_detector()
+    detector["log_count_drop"]["gate"]["components"] = ["Tomcat01", "Redis01"]
+
+    with pytest.raises(ValueError, match="Redis01"):
+        rule_features.DetectorRules.of_section(detector)
+
+
+def test_log_count_decisions_gate_without_a_span_reference_has_no_quotient_and_judges():
+    # The gate's spans start in minute 12: their reference holds only zeros, a median of 0,
+    # so their quotient has no value and the gate holds nothing back.
+    logs, _ = gated_minutes(range(12))
+    logs += lines_of(12, {k: 2 for k in GATE_BASELINE})
+    spans = server_spans_of(12, {"Tomcat01": 10, "Tomcat02": 10})
+
+    assert count_decided(logs, GATED, spans) == [(12, "apache01"), (12, "apache02")]
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "expected"),
+    [
+        # From the minute of an off-minute start, to the last minute ended by an off-minute end.
+        (minute_at(1) + timedelta(seconds=30), minute_at(4) + timedelta(seconds=30), [1, 2, 3]),
+        (minute_at(1), minute_at(2), [1]),  # one minute, ended exactly
+        (minute_at(1), minute_at(2) - timedelta(milliseconds=1), []),
+    ],
+)
+def test_judged_minutes_are_the_minutes_ended_from_the_minute_of_the_start(start, end, expected):
+    found = rule_features.judged_minutes((start, end))
+
+    assert found.name == "minute" and found.dtype == rule_features.TIME
+    assert found.to_list() == [minute_at(i) for i in expected]
+
+
+def gate_stream(lines: tuple[int, int], spans: tuple[int, int]) -> tuple[list[dict], list[dict]]:
+    """Twelve minutes of Apache lines and of the gate's lines and server spans (per Tomcat,
+    `lines[0]` and `spans[0]`), then minute 12: Apaches silent, the gate at `lines[1]` and
+    `spans[1]`."""
+    logs, served = [], []
+    for i in range(13):
+        n_lines, n_spans = (lines[0], spans[0]) if i < 12 else (lines[1], spans[1])
+        apaches = {(c, ACCESS): 20 for c in APACHES} if i < 12 else {}
+        logs += lines_of(i, {**apaches, **{k: n_lines for k in GATE_BASELINE}})
+        served += server_spans_of(i, {"Tomcat01": n_spans})
+    return logs, served
+
+
+@pytest.mark.parametrize(
+    ("lines", "spans"),
+    [
+        # Lines at 10 of 40 (0.25) under 0.5 times the spans' 20 of 20: held back. Lines and
+        # spans have different medians: a product in place of the quotient would judge it.
+        ((20, 5), (20, 20)),
+        # A span median of 1 still gives a quotient: 2 of 20 lines under 0.5 times 1 of 1.
+        ((10, 1), (1, 1)),
+    ],
+)
+def test_log_count_decisions_gate_compares_each_count_to_its_own_median(lines, spans):
+    logs, served = gate_stream(lines, spans)
+
+    assert count_decided(logs, GATED, served) == []
+
+
+def test_log_count_decisions_gate_counts_only_its_log_of_its_components():
+    logs, served = gate_stream((10, 2), (10, 10))
+    # Lines of another component, and another log of a gate component: not the gate's.
+    logs += lines_of(12, {("Tomcat03", TOMCAT_ACCESS): 40, ("Tomcat01", "catalina.out"): 40})
+
+    assert count_decided(logs, GATED, served) == []
+
+
+def test_log_count_decisions_name_their_series_after_the_log():
+    found = rule_features.log_count_decisions(
+        build_frame("bronze_bank_log_service", apache_minutes(range(12))),
+        build_frame("bronze_bank_trace_span", []),
+        COUNT_DROP,
+        (T0, minute_at(13)),
+    )
+
+    assert found.columns == ["rule", "family", "component", "series", "at"]
+    assert set(found["series"]) == {"log_count:apache_access_log"}
+
+
+def test_log_count_drop_of_a_table_missing_a_key_raises_naming_it():
+    table = count_table()
+    del table["ratio"]
+
+    with pytest.raises(ValueError, match=r"missing \['ratio'\]"):
+        rule_features.LogCountDrop.of_table(table)
+
+
+def test_log_count_drop_takes_the_smallest_values_it_allows():
+    small = {**count_table(), "min_reference": 0.5, "window_minutes": 1, "min_points": 1}
+
+    found = rule_features.LogCountDrop.of_table(small)
+
+    assert (found.min_reference, found.window_minutes, found.min_points) == (0.5, 1, 1)
+
+
+@pytest.mark.parametrize(
+    ("change", "named"),
+    [
+        ({"log_name": ""}, "log_name ''"),
+        ({"components": ["apache01", 3]}, "components"),
+        ({"min_reference": math.nan}, "min_reference nan"),
+        ({"min_reference": "100"}, "min_reference '100'"),
+        ({"window_minutes": 30.0}, "window_minutes 30.0"),
+    ],
+)
+def test_log_count_drop_refuses_a_value_of_the_wrong_kind(change, named):
+    with pytest.raises(ValueError, match=named):
+        rule_features.LogCountDrop.of_table({**count_table(), **change})
+
+
+def test_detector_rules_of_a_section_without_a_log_count_drop_hold_none():
+    detector = v4_detector()
+    del detector["log_count_drop"]
+
+    assert rule_features.DetectorRules.of_section(detector).log_count_drop is None

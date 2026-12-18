@@ -113,7 +113,9 @@ def counter_series(steps: pl.DataFrame) -> pl.DataFrame:
     return steps.filter(counter).sort("component", "series")
 
 
-def window_scores(points: pl.DataFrame, trigger_time: datetime, read_until: datetime):
+def window_scores(
+    points: pl.DataFrame, trigger_time: datetime, read_until: datetime
+) -> pl.DataFrame:
     """`SCORES_SCHEMA`: the score of each family of each component at the trigger, from
     `points` (`POINTS_SCHEMA`, sorted by time) up to `read_until` (the module docstring)."""
     at = pl.col("at")

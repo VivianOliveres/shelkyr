@@ -28,7 +28,7 @@ from ml.rule_features import span_filter
 from scoring.day_roles import DAY_ROLES
 from scoring.root_cause import COMPONENTS
 from storage.datasets import BANK_AVAILABLE_TIME, build_frame
-from storage.paths import iter_days, partition_date
+from storage.paths import iter_days, partition_bounds, partition_date
 from storage.s3_client import S3Client
 
 TIME = pl.Datetime("ms", "UTC")
@@ -60,7 +60,9 @@ READ: dict[str, tuple[pl.Expr, tuple[str, ...]]] = {
 @dataclass(frozen=True)
 class Telemetry:
     """The rows read in `[start, end]` of available time, per dataset, each in its order of
-    partitions then of rows (bronze is sorted by available time)."""
+    partitions then of rows (bronze is sorted by available time). `start` is where what was
+    read starts: never before the first partition read, for no reader to count the minutes of
+    a day outside the dataset as quiet ones."""
 
     start: datetime
     end: datetime
@@ -98,6 +100,7 @@ def read_telemetry(s3: S3Client, start: datetime, end: datetime) -> Telemetry:
     if end < start:
         raise ValueError(f"Interval [{start}, {end}]: expected an end at or after the start")
     days = telemetry_days(start, end)
+    covered = max(start, partition_bounds(days[0])[0]) if days else end
     keys = {dataset: s3.partition_keys(dataset, days) for dataset in READ}
     frames = {}
     for dataset, (keep, columns) in READ.items():
@@ -111,4 +114,4 @@ def read_telemetry(s3: S3Client, start: datetime, end: datetime) -> Telemetry:
         ]
         empty = build_frame(dataset, []).select(columns)
         frames[dataset] = pl.concat([empty, *parts]) if parts else empty
-    return Telemetry(start, end, frames[CONTAINER], frames[SPANS], frames[LOGS])
+    return Telemetry(covered, end, frames[CONTAINER], frames[SPANS], frames[LOGS])

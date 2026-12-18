@@ -4,12 +4,14 @@ hand, read and checked here, left out by the fit of the rule levels
 user-CPU rule with one level per type, and the fit leaves out listed abnormal windows").
 
 A window is an unlabelled fault seen in a component's telemetry on a train day: a level fitted
-on a normal period that holds it is a level on the fault. The fit step
-(`steps.fit_rule_levels`) removes each window from ITS component's normal period, and from no
-other's. Nothing else reads it: not the scoring (a detection in a window stays a false
-positive), not the publishing code, not the Rust services (`tests/unit/test_replayer_labels_
-guard.py`, `tests/unit/test_ml_abnormal_windows.py`). It is not the exclusion list
-(`scoring.exclusions`), which the scoring reads.
+on a normal period that holds it is a level on the fault. Two fit steps read it, both on train
+days only. The fit of the rule levels (`steps.fit_rule_levels`) removes each window from ITS
+component's normal period, and from no other's. The fit of the explainer's family calibration
+(`steps.fit_family_calibration`) takes no control time whose control window meets any of
+them, widened by its margin, whatever the component. Nothing else reads it: not the scoring
+(a detection in a window stays a false positive), not the publishing code, not the Rust
+services (`tests/unit/test_replayer_labels_guard.py`, `tests/unit/test_ml_abnormal_windows.py`).
+It is not the exclusion list (`scoring.exclusions`), which the scoring reads.
 
 Each `[[window]]` holds exactly `id`, `component`, `start`, `end` (aware times, both included)
 and `reason`. `read_abnormal_windows` raises `AbnormalWindowFileError` naming the offending

@@ -91,7 +91,7 @@ repos:
         entry: scripts/cargo-each.sh "test" service-anomaly-detector/Cargo.toml
         language: system
         pass_filenames: false
-        files: ^pipelines/src/replayer/(contract\.py|isolation\.py|replay_message\.avsc)$|^service-anomaly-detector/tests/fixtures/|^infra-local/\.env\.example$|^experiments/.*\.toml$|^infra-local/migrations/
+        files: ^pipelines/src/replayer/(contract\.py|isolation\.py|replay_message\.avsc)$|^pipelines/src/(ml/rule_features|scoring/visibility|steps/fit_series_spread)\.py$|^service-anomaly-detector/tests/fixtures/|^infra-local/\.env\.example$|^experiments/.*\.toml$|^infra-local/migrations/
 
   - repo: local
     hooks:

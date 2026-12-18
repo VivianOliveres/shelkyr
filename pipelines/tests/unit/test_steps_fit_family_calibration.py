@@ -374,3 +374,19 @@ def test_main_fits_and_writes_the_version_under_its_mlflow_run(writing):
     assert version == NormalStateVersion("cal-v9", "family_calibration", (D04,), "abc.dirty")
     assert {row[0] for row in rows} == {"cal-v9"}
     assert ("Tomcat01", "cpu@300s") in {(row[1], row[2]) for row in rows}
+
+
+def test_fit_with_a_lookback_reaching_a_day_not_of_train_raises_before_reading(
+    tmp_path, monkeypatch
+):
+    # Were 03-03 a tuning day, the first control of 03-04 (at midnight, a day before it in
+    # the dataset) would read two hours of it: refused, before any bronze is read.
+    from scoring.day_roles import DAY_ROLES, DayRole, TrainDaysOnlyError
+
+    monkeypatch.setitem(DAY_ROLES, date(2021, 3, 3), DayRole.TUNING)
+    s3 = S3Client.for_directory(tmp_path / "store")  # no bronze: a read would miss it
+    write_labels(s3, D04, [])
+    files(tmp_path, monkeypatch)
+
+    with pytest.raises(TrainDaysOnlyError, match="2021-03-03"):
+        fit_family_calibration.fit(s3, [D04])

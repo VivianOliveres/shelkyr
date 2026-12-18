@@ -78,6 +78,7 @@ from scoring.day_roles import (
     DayRole,
     EvalDaysNotGrantedError,
     TrainDaysOnlyError,
+    day_role,
     require_eval_days_granted,
     require_train_days,
     roles_in_order,
@@ -172,6 +173,16 @@ class ExplainerResult:
     def in_sample_days(self) -> tuple[date, ...]:
         """The days scored that the explainer was fitted on."""
         return tuple(day for day in self.scored_days if day in self.explainer.fitted_on)
+
+    @property
+    def rules_in_view_days(self) -> tuple[date, ...]:
+        """The tuning days scored when the explainer reads the detector's rules: those rules
+        were designed with these days in view (`.claude/decisions/architecture.md`,
+        2026-12-18), so the score on them flatters the variant."""
+        explainer = self.explainer
+        if not isinstance(explainer, RulesExplainer) or explainer.source is not Source.RULES:
+            return ()
+        return tuple(day for day in self.scored_days if day_role(day) is DayRole.TUNING)
 
 
 def wait_choices() -> list[int]:
@@ -349,6 +360,7 @@ def _tags(result: ExplainerResult) -> dict[str, str]:
         "stage": STAGE,
         "explainer_name": result.explainer.name,
         "in_sample": str(bool(result.in_sample_days)).lower(),
+        "detector_rules_in_view": str(bool(result.rules_in_view_days)).lower(),
         "time_given_by_trigger": "true",
         "time_element_note": TIME_ELEMENT_NOTE,
     }
@@ -395,6 +407,12 @@ def render_table(result: ExplainerResult) -> str:
         lines.append(
             f"IN-SAMPLE: scored on days the explainer was fitted on ({days}): not a measure of "
             "what it does on other days"
+        )
+    if result.rules_in_view_days:
+        days = ", ".join(str(day) for day in result.rules_in_view_days)
+        lines.append(
+            f"RULES IN VIEW: the detector's rules were designed with these days in view ({days}): "
+            "a rules-source score on them flatters the variant, not a clean measure"
         )
     lines += [
         f"{len(result.listed)} scenario(s): {', '.join(s.name for s in result.listed)}; "

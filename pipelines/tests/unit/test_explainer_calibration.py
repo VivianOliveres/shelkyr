@@ -298,3 +298,22 @@ def test_calibration_of_a_version_without_counters_holds_an_empty_counter_frame(
 
     assert loaded.counters.is_empty()
     assert loaded.counters.schema == pl.Schema(COUNTERS_SCHEMA)
+
+
+def test_window_score_keeps_every_point_exactly_at_either_bound_of_the_read():
+    # Three reference points at exactly T - 60 min and three window points at exactly the
+    # read limit: all are read. Without the three first ones the reference is under
+    # MIN_REFERENCE_POINTS; without the last window point the largest value is not read.
+    start = -REFERENCE_SPAN.total_seconds()
+    assert MIN_REFERENCE_POINTS == 5
+    rows = [
+        *[("Tomcat01", "cpu", "a", "both", start, 10.0) for _ in range(3)],
+        ("Tomcat01", "cpu", "a", "both", start + 60, 10.0),
+        ("Tomcat01", "cpu", "a", "both", start + 120, 10.0),
+        *[("Tomcat01", "cpu", "a", "both", 300, v) for v in (10.0, 10.05, 10.2)],
+    ]
+
+    found = window_scores(points(rows), T, R)
+
+    # Median 10, MAD and mean deviation 0: the floor 0.01 * 10 = 0.1; the last point 2 of it.
+    assert score_of(found) == pytest.approx(2.0)

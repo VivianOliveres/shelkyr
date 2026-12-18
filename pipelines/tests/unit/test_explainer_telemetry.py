@@ -132,3 +132,24 @@ def test_in_interval_includes_both_bounds_only(tmp_path):
     kept = frame.filter(in_interval(at(4, 12), at(4, 13)))
 
     assert kept["available_time"].to_list() == times[1:3]
+
+
+def test_read_telemetry_starts_at_the_first_partition_read_when_the_start_is_before_it(tmp_path):
+    # 03-03 is not a day of the dataset: nothing before 03-04 00:00 UTC+8 was read, and the
+    # telemetry says so, for no reader to count its minutes as quiet ones.
+    s3 = S3Client.for_directory(tmp_path)
+    write_days(s3, {"metric_container": [], "trace_span": [], "log_service": []})
+    first_bound = at(4, 0, 0)
+
+    before = read_telemetry(s3, first_bound - timedelta(hours=2), at(4, 0, 30))
+    inside = read_telemetry(s3, at(4, 0, 10), at(4, 0, 30))
+
+    assert before.window == (first_bound, at(4, 0, 30))
+    assert inside.window == (at(4, 0, 10), at(4, 0, 30))
+
+
+def test_read_telemetry_of_no_day_of_the_dataset_covers_nothing(tmp_path):
+    s3 = S3Client.for_directory(tmp_path)
+    start, end = at(4, 0, 0) - timedelta(hours=3), at(4, 0, 0) - timedelta(hours=1)
+
+    assert read_telemetry(s3, start, end).window == (end, end)

@@ -1,11 +1,12 @@
 """The evidence families of the rules explainer (`explainer.families`), on frames of the bronze
 schema with invented values and log lines of the dataset's formats (`docs/bank-dataset.md`)."""
 
+import tomllib
 from datetime import timedelta
 
 import polars as pl
 import pytest
-from replayer_bronze import at, container, log, span
+from replayer_bronze import D04, REPO, at, container, log, span
 
 from explainer.families import (
     CAUSE_FAMILIES,
@@ -75,8 +76,21 @@ def at_minutes(frame: pl.DataFrame) -> list[float]:
         ("JVM-Runtime_7779_JVM_JVM_Uptime", "jvm_restart"),
         ("JVM-Operating System_7779_JVM_JVM_CPULoad", "jvm_cpu"),
         ("OSLinux-CPU_CPU_CPUCpuUtil", "cpu"),
-        ("OSLinux-CPU_CPU_CPUWio", "disk_io"),
+        # Disk I/O is the one series the detector's rise watches; the others are not read.
         ("OSLinux-OSLinux_LOCALDISK_LOCALDISK-sdb_DSKReadWrite", "disk_io"),
+        ("OSLinux-OSLinux_LOCALDISK_LOCALDISK-sda_DSKReadWrite", None),
+        ("OSLinux-OSLinux_LOCALDISK_LOCALDISK-sdb_DSKPercentBusy", None),
+        ("OSLinux-OSLinux_LOCALDISK_LOCALDISK-sdc_DSKReadWrite", None),
+        ("OSLinux-CPU_CPU_CPUWio", None),  # not a CPU either
+        # A Tomcat's requests: latency, errors and traffic, a symptom.
+        ('Tomcat-Requests_7441-"http-nio-8003"_ErrorCountRequestInfo', "app_requests"),
+        ('Tomcat-Requests_7441-"http-nio-8003"_MaxTimeRequestInfo', "app_requests"),
+        ('Tomcat-Requests_7441-"http-nio-8003"_ProcessingTimeRequestInfo', "app_requests"),
+        ('Tomcat-Requests_7441-"http-nio-8003"_RequestCountRequestInfo', "app_requests"),
+        ("Tomcat-Sessions_7441--_SESSIONActiveCounter", "app_kpi"),
+        ('Tomcat-Threads_7441-"http-nio-8003"_CurrentThreadsBusyThreadInfo', "app_kpi"),
+        ('Tomcat-Threads_7441-"http-nio-8003"_MaxThreadsThreadInfo', None),
+        ("Tomcat-MEMORY_7441-MEMORY_JVMUsedMemory", "heap"),
         ("OSLinux-OSLinux_FILESYSTEM_-tomcat_FSCapacity", "disk_space"),
         ("JVM-Memory_7778_JVM_Memory_HeapMemoryUsed", "heap"),
         ("JVM-Memory_7778_JVM_Memory_HeapMemoryMax", None),
@@ -95,11 +109,22 @@ def test_kpi_family_is_the_first_needle_of_the_name_and_none_for_a_kpi_not_read(
     assert found.item() == family
 
 
-def test_families_split_the_apache_errors_as_the_one_symptom_and_every_kpi_family_is_a_cause():
-    assert SYMPTOM_FAMILIES == {Family.LOG_ERRORS}
+def test_families_split_the_errors_and_the_tomcat_requests_as_symptoms_from_the_causes():
+    assert SYMPTOM_FAMILIES == {Family.LOG_ERRORS, Family.APP_REQUESTS}
     assert CAUSE_FAMILIES | SYMPTOM_FAMILIES == set(Family)
     assert not CAUSE_FAMILIES & SYMPTOM_FAMILIES
-    assert {family for _needle, family in KPI_FAMILIES} <= CAUSE_FAMILIES
+    read = {family for _needle, family in KPI_FAMILIES if family is not None}
+    assert read - CAUSE_FAMILIES == {Family.APP_REQUESTS}
+
+
+def test_the_disk_io_family_reads_the_series_of_the_detector_disk_io_rise():
+    from explainer.families import DISK_IO_SUFFIX
+
+    detector = tomllib.loads((REPO / "experiments/rule-levels-v4.toml").read_text())["detector"]
+    suffixes = [rise["suffix"] for rise in detector["rise"] if rise["family"] == "disk_io"]
+
+    assert suffixes == [DISK_IO_SUFFIX]
+    assert (DISK_IO_SUFFIX, Family.DISK_IO) in KPI_FAMILIES
 
 
 def test_container_points_read_a_counter_as_its_rate_and_other_series_as_they_are():
@@ -361,6 +386,7 @@ def test_trace_points_give_the_tier_share_as_its_spans_over_the_tier_spans():
         ("Tomcat03", 0.0),
         ("Tomcat04", 0.0),
     ]
+    assert set(share.select("series", "direction").rows()) == {("tier_share", "down")}
     assert none.is_empty()
     at_min = of_family(
         trace_points(build_frame("bronze_bank_trace_span", exact)), Family.TRACE_SHARE
@@ -390,3 +416,41 @@ def test_counter_steps_and_rates_keep_two_series_of_one_component_apart():
         (select, 1, 0, 1),
     ]
     assert rates.select("series", "value").rows() == [(insert, 1.0), (select, 1.0)]
+
+
+def test_family_points_count_no_log_minute_before_the_first_partition_read(tmp_path):
+    # A trigger 20 minutes into the first day of the dataset: its hour of reference holds the
+    # 20 minutes read, not 40 made-up quiet minutes of the day before.
+    from replayer_bronze import write_bronze
+
+    from explainer.telemetry import read_telemetry
+    from storage.s3_client import S3Client
+
+    s3 = S3Client.for_directory(tmp_path)
+    first_bound = at(4, 0, 0)
+    for signal in ("metric_container", "trace_span", "log_service"):
+        write_bronze(s3, signal, D04, [])
+    trigger = first_bound + timedelta(minutes=20)
+
+    points = family_points(read_telemetry(s3, trigger - timedelta(hours=2), trigger), NO_COUNTERS)
+
+    from explainer.families import MINUTE
+
+    gc = points.filter((pl.col("component") == "Tomcat01") & (pl.col("series") == "gc_lines"))
+    assert gc["at"].min() == first_bound + MINUTE
+    assert gc.height == 20
+
+
+def test_log_points_count_the_minute_of_a_start_that_is_not_on_a_whole_minute():
+    from explainer.families import log_points
+
+    logs = lines([("Tomcat01", "gc", 40, GC_LINE)])
+
+    points = log_points(logs, T + timedelta(seconds=30), T + timedelta(minutes=3))
+
+    gc = points.filter((pl.col("component") == "Tomcat01") & (pl.col("series") == "gc_lines"))
+    assert [(at_minutes(gc)[i], v) for i, v in enumerate(gc["value"])] == [
+        (1.0, 1.0),
+        (2.0, 0.0),
+        (3.0, 0.0),
+    ]

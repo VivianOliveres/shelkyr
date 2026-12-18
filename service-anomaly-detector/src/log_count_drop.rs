@@ -1739,4 +1739,70 @@ pub(crate) mod tests {
         let fired = cpu_fault_evidence_with(RobustZ::new(&params));
         assert_eq!(fired.evidence.to_string(), CPU_FAULT_EVIDENCE);
     }
+
+    // The parity fixture, written by `tests/fixtures/generate_log_count_drop.py` from the
+    // Python form the explainer uses (`ml.rule_features.log_count_decisions`).
+
+    /// The message of `run` numbered `n`, available at `available_ms`.
+    fn fixture_message(run: &Json, n: usize, available_ms: i64) -> ReplayMessage {
+        use crate::edge_gap::tests::{client_id, numbered, span_message};
+        let component = run[1].as_str().unwrap();
+        match run[0].as_str().unwrap() {
+            "line" => line(component, run[2].as_str().unwrap(), n, available_ms),
+            "server_span" => {
+                span_message(component, (&numbered(n), &client_id(n)), available_ms, 12)
+            }
+            _ => span_message(
+                component,
+                (&numbered(n), &numbered(n + 5_000_000)),
+                available_ms,
+                12,
+            ),
+        }
+    }
+
+    /// The fixture's runs as messages, in the order of their times, runs in order on a tie.
+    fn fixture_messages(fixture: &Json) -> Vec<ReplayMessage> {
+        let start = fixture["start_ms"].as_i64().unwrap();
+        let mut timed: Vec<(i64, usize, &Json)> = fixture["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .flat_map(|(index, run)| {
+                let field = |at: usize| run[at].as_i64().unwrap();
+                (0..field(5)).map(move |i| (field(3) + i * field(4), index, run))
+            })
+            .collect();
+        timed.sort_by_key(|(at, index, _)| (*at, *index));
+        timed
+            .into_iter()
+            .enumerate()
+            .map(|(n, (at, _, run))| fixture_message(run, n, start + at))
+            .collect()
+    }
+
+    #[test]
+    fn the_log_count_drop_decides_the_minutes_of_the_parity_fixture() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/log_count_drop.json"
+        );
+        let fixture: Json = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let raw: RawLogCountDrop =
+            serde_json::from_value(fixture["log_count_drop"].clone()).unwrap();
+        let mut rule = LogCountDrop::new(&LogCountDropParams::try_from(raw).unwrap());
+        let found = decided(&drive(&mut rule, &fixture_messages(&fixture)));
+        let expected: Vec<(String, String)> = fixture["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let text = |key: &str| row[key].as_str().unwrap().to_owned();
+                (text("minute"), text("component"))
+            })
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(found, expected);
+    }
 }

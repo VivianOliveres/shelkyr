@@ -50,11 +50,14 @@ from explainer.calibration import (
 from explainer.families import CAUSE_FAMILIES, Family, family_points
 from explainer.telemetry import Telemetry, instant, read_telemetry
 from ml.rule_features import (
+    LOG_COUNT_DROP,
     LOG_SHARE_DROP,
+    RULE_BY_NAME,
     DetectorRules,
     decisions,
     kpi_filter,
     kpi_readings,
+    log_count_decisions,
     log_share_decisions,
     log_share_readings,
     restarts,
@@ -84,7 +87,7 @@ if {CPU, MEMORY, DISK_IO, DISK_SPACE, JVM_CPU, OOM, LATENCY, LOSS} != set(REASON
     raise ImportError("The reasons of the rule table are not the closed list of root_cause")
 
 JVM_TYPES = ("IG", "MG", "Tomcat")
-JVM_CPU_TYPES = ("IG", "MG")  # the types with a JVM CPU load series
+JVM_CPU_TYPES = RULE_BY_NAME["jvm_cpu_high"].types  # the types with a JVM CPU load series
 HEAP_FAMILIES = (Family.HEAP, Family.GC_LOG, Family.OOM_LOG)
 
 Reasons = tuple[str, str]  # the likeliest, then the second
@@ -175,7 +178,10 @@ RULE_REASONS: tuple[tuple[frozenset[str], ReasonRule], ...] = (
     (frozenset({"nonheap_rise"}), _fixed((OOM, MEMORY))),
     (frozenset({"memory_rise"}), _memory_rise),
     (frozenset({"cpu_high", "user_cpu_high"}), _cpu),
-    (frozenset({"inbound_gap_high", "tier_share_low", LOG_SHARE_DROP}), _network),
+    (
+        frozenset({"inbound_gap_high", "tier_share_low", LOG_SHARE_DROP, LOG_COUNT_DROP}),
+        _network,
+    ),
 )
 # Without a rule: the line of the component's rarest cause family.
 FAMILY_REASONS: dict[Family, ReasonRule] = {
@@ -248,14 +254,19 @@ def component_evidence(
 
 def history_needed(detector: DetectorRules) -> timedelta:
     """How far before the trigger the evidence reaches: the reference span of the families,
-    the restart silence, the log share drop's prior with its readings, a rise's window; each
-    before the trigger's lead. A value rule's readings come every minute or so."""
+    the restart silence, the log share drop's prior with its readings, a rise's window, the
+    log count drop's window of minutes; each before the trigger's lead. A value rule's
+    readings come every minute or so."""
     spans = [REFERENCE_SPAN]
     if detector.settings.restart_silence_minutes is not None:
         spans.append(timedelta(minutes=detector.settings.restart_silence_minutes))
     drop = detector.log_share_drop
     if drop is not None:
         spans.append(timedelta(minutes=drop.prior_minutes + drop.hold_readings))
+    count = detector.log_count_drop
+    if count is not None:
+        # The window of judged minutes before a minute, and the minute itself.
+        spans.append(timedelta(minutes=count.window_minutes + 1))
     spans += [timedelta(minutes=rise.within_minutes) for rise in detector.rises]
     return TRIGGER_LEAD + max(spans)
 
@@ -279,6 +290,9 @@ def detector_decisions(
     drop = detector.log_share_drop
     if drop is not None:
         frames.append(log_share_decisions(log_share_readings(telemetry.logs, drop), drop))
+    count = detector.log_count_drop
+    if count is not None:
+        frames.append(log_count_decisions(telemetry.logs, telemetry.spans, count, telemetry.window))
     return pl.concat([frame.select("rule", "component", "at") for frame in frames])
 
 

@@ -84,7 +84,7 @@ one whose readings, rules or tiers are not the ones this module computes.
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
@@ -665,6 +665,215 @@ def log_share_decisions(readings: pl.DataFrame, drop: LogShareDrop) -> pl.DataFr
     )
 
 
+LOG_COUNT_DROP = "log_count_drop"
+LOG_COUNT_KEYS = (
+    "family",
+    "log_name",
+    "components",
+    "ratio",
+    "min_reference",
+    "window_minutes",
+    "min_points",
+)
+LOG_COUNT_GATE_KEYS = ("log_name", "components", "ratio")
+
+
+def _exact_keys(
+    table: object, keys: tuple[str, ...], optional: tuple[str, ...], name: str
+) -> Mapping[str, Any]:
+    """`table` as a mapping of `keys` and maybe `optional`, nothing else (`ValueError`)."""
+    if not isinstance(table, Mapping):
+        raise ValueError(f"{name} = {table!r}: expected a table")
+    unknown = sorted(set(table) - set(keys) - set(optional))
+    missing = sorted(set(keys) - set(table))
+    if unknown or missing:
+        raise ValueError(
+            f"{name}: unknown {[f'{name}.{key}' for key in unknown]}, missing {missing}. "
+            f"Expected the keys {list(keys)}, and optionally {list(optional)}"
+        )
+    return table
+
+
+def _names_problems(log_name: object, components: tuple[object, ...]) -> list[str]:
+    problems = []
+    if type(log_name) is not str or not log_name:
+        problems.append(f"log_name {log_name!r}, expected a non-empty string")
+    names = all(type(name) is str and name for name in components)
+    if not components or not names or len(set(components)) != len(components):
+        problems.append(f"components {components!r}, expected names, each once, at least one")
+    return problems
+
+
+def _ratio_problems(ratio: object) -> list[str]:
+    if type(ratio) not in (int, float) or not 0 < ratio < 1:  # type: ignore[operator]
+        return [f"ratio {ratio!r}, expected a number above 0 and under 1"]
+    return []
+
+
+@dataclass(frozen=True)
+class LogCountGate:
+    """The gate of the log count drop, `[detector.log_count_drop.gate]` (the module
+    docstring). Checked when built (`ValueError`), as `log_count_drop.rs` checks it."""
+
+    log_name: str
+    components: tuple[str, ...]
+    ratio: float
+
+    def __post_init__(self) -> None:
+        problems = _names_problems(self.log_name, self.components) + _ratio_problems(self.ratio)
+        if problems:
+            raise ValueError(f"log_count_drop.gate: {'; '.join(problems)}")
+
+
+@dataclass(frozen=True)
+class LogCountDrop:
+    """The log count drop of an experiment, `[detector.log_count_drop]` (the module
+    docstring). Checked when built (`ValueError`), as `log_count_drop.rs` checks it."""
+
+    family: str
+    log_name: str
+    components: tuple[str, ...]
+    ratio: float
+    min_reference: float
+    window_minutes: int
+    min_points: int
+    gate: LogCountGate | None = None
+
+    def __post_init__(self) -> None:
+        problems = _names_problems(self.log_name, self.components) + _ratio_problems(self.ratio)
+        if type(self.family) is not str or not self.family:
+            problems.append(f"family {self.family!r}, expected a non-empty string")
+        reference = self.min_reference
+        if type(reference) not in (int, float) or not math.isfinite(reference) or reference <= 0:
+            problems.append(f"min_reference {reference!r}, expected a number above 0")
+        counts = (("window_minutes", self.window_minutes), ("min_points", self.min_points))
+        for key, value in counts:
+            if type(value) is not int or value < 1:
+                problems.append(f"{key} {value!r}, expected an integer of at least 1")
+        if not problems and self.min_points > self.window_minutes:
+            problems.append(f"min_points {self.min_points}, expected at most window_minutes")
+        if problems:
+            raise ValueError(f"log_count_drop: {'; '.join(problems)}")
+
+    @classmethod
+    def of_table(cls, table: object) -> "LogCountDrop":
+        """From `[detector.log_count_drop]`; `ValueError` naming a key or a value refused."""
+        rule = _exact_keys(table, LOG_COUNT_KEYS, ("gate",), "log_count_drop")
+        gate = None
+        if "gate" in rule:
+            raw = _exact_keys(rule["gate"], LOG_COUNT_GATE_KEYS, (), "log_count_drop.gate")
+            gate = LogCountGate(raw["log_name"], tuple(raw["components"]), raw["ratio"])
+        return cls(
+            family=rule["family"],
+            log_name=rule["log_name"],
+            components=tuple(rule["components"]),
+            ratio=rule["ratio"],
+            min_reference=rule["min_reference"],
+            window_minutes=rule["window_minutes"],
+            min_points=rule["min_points"],
+            gate=gate,
+        )
+
+
+def judged_minutes(read: tuple[datetime, datetime]) -> pl.Series:
+    """The minutes (their starts) the log count drop judges on what was read in `read`
+    (start, end): from the minute of the start, each whose end is at or before the end."""
+    start, end = (moment.astimezone(UTC) for moment in read)
+    first = start.replace(second=0, microsecond=0)
+    last = (end - MINUTE).replace(second=0, microsecond=0)
+    if last < first:
+        return pl.Series("minute", [], dtype=TIME)
+    minutes = pl.datetime_range(first, last, "1m", time_unit="ms", time_zone="UTC", eager=True)
+    return minutes.alias("minute")
+
+
+def _per_minute(rows: pl.DataFrame, keys: pl.DataFrame, name: str) -> pl.DataFrame:
+    """`name`: the rows of each (key columns, minute) of `keys`, 0 where none."""
+    on = keys.columns
+    counts = rows.group_by(*on).agg(pl.len().cast(pl.Float64).alias(name))
+    return (
+        keys.join(counts, on=on, how="left", validate="1:1")
+        .with_columns(pl.col(name).fill_null(0.0))
+        .sort(on)
+    )
+
+
+def _reference(column: str, over: str | None, drop: LogCountDrop) -> pl.Expr:
+    """The median of `column` in the window of judged minutes before each minute, null short
+    of `min_points` of them; the frame sorted by `over` then minute."""
+    median = (
+        pl.col(column)
+        .shift(1)
+        .rolling_median(window_size=drop.window_minutes, min_samples=drop.min_points)
+    )
+    return median.over(over) if over else median
+
+
+def _minute_of() -> pl.Expr:
+    return pl.col("available_time").cast(TIME).dt.truncate("1m").alias("minute")
+
+
+def _gate_stopped(
+    logs: pl.DataFrame, spans: pl.DataFrame, drop: LogCountDrop, minutes: pl.Series
+) -> pl.DataFrame:
+    """`minute`, `stopped`: whether the gate finds the log collection stopped in the minute."""
+    gate = drop.gate
+    keys = pl.DataFrame({"minute": minutes})
+    if gate is None:
+        return keys.with_columns(pl.lit(False).alias("stopped"))
+    lines = logs.filter(
+        (pl.col("log_name") == gate.log_name) & pl.col("cmdb_id").is_in(gate.components)
+    ).select(_minute_of())
+    server = (pl.col("parent_id") == pl.col("span_id")) | ~_is_number("parent_id")
+    served = spans.filter(server & pl.col("cmdb_id").is_in(gate.components)).select(_minute_of())
+    quotients = []
+    for name, rows in (("lines", lines), ("spans", served)):
+        counted = _per_minute(rows, keys, name).with_columns(
+            _reference(name, None, drop).alias("median")
+        )
+        quotient = pl.when(pl.col("median") > 0).then(pl.col(name) / pl.col("median"))
+        quotients.append(counted.select("minute", quotient.alias(f"{name}_quotient")))
+    both = quotients[0].join(quotients[1], on="minute", how="inner", validate="1:1")
+    stopped = pl.col("lines_quotient") < gate.ratio * pl.col("spans_quotient")
+    return both.select("minute", stopped.fill_null(False).alias("stopped"))
+
+
+def log_count_decisions(
+    logs: pl.DataFrame, spans: pl.DataFrame, drop: LogCountDrop, read: tuple[datetime, datetime]
+) -> pl.DataFrame:
+    """The decisions of the log count drop on what was read in `read` (start, end): `rule`,
+    `family`, `component`, `series`, `at` (the end of the minute judged). `logs`: rows of
+    `bronze_bank_log_service` (`cmdb_id`, `log_name`, `available_time`); `spans`: of
+    `bronze_bank_trace_span` (`cmdb_id`, `span_id`, `parent_id`, `available_time`)."""
+    minutes = judged_minutes(read)
+    keys = pl.DataFrame({"component": list(drop.components)}).join(
+        pl.DataFrame({"minute": minutes}), how="cross"
+    )
+    lines = logs.filter(
+        (pl.col("log_name") == drop.log_name) & pl.col("cmdb_id").is_in(drop.components)
+    ).select(pl.col("cmdb_id").alias("component"), _minute_of())
+    counted = _per_minute(lines, keys, "count").with_columns(
+        _reference("count", "component", drop).alias("median")
+    )
+    low = (pl.col("median") >= drop.min_reference) & (
+        pl.col("count") <= drop.ratio * pl.col("median")
+    )
+    judged = counted.join(
+        _gate_stopped(logs, spans, drop, minutes), on="minute", how="left", validate="m:1"
+    )
+    return (
+        judged.filter(low.fill_null(False) & ~pl.col("stopped"))
+        .select(
+            pl.lit(LOG_COUNT_DROP).alias("rule"),
+            pl.lit(drop.family).alias("family"),
+            "component",
+            pl.lit(f"log_count:{drop.log_name}").alias("series"),
+            (pl.col("minute") + MINUTE).alias("at"),
+        )
+        .sort("at", "component")
+    )
+
+
 RISE_KEYS = ("family", "suffix", "rise_min", "within_minutes")
 
 
@@ -783,23 +992,74 @@ def _drop_args(drop: Mapping[str, Any]) -> dict[str, Any]:
     return {**drop, "components": tuple(drop["components"])}
 
 
+# The `[detector]` keys of a `robust_z` experiment that set no rule this module computes: the
+# grouping of decisions into episodes, and the z families' settings (refused unless empty).
+EPISODE_KEYS = frozenset(
+    {
+        "algorithm",
+        "z_min",
+        "agreeing_series",
+        "agreement_minutes",
+        "window_minutes",
+        "min_history_minutes",
+        "min_points",
+        "quiet_minutes",
+        "episode_key",
+        "families",
+    }
+)
+RULE_KEYS = frozenset({"rule_levels", "rise", "log_share_drop", "log_count_drop"})
+
+
+def _check_section(detector: Mapping[str, Any]) -> None:
+    """`ValueError` naming a key of `[detector]` whose rules have no form here."""
+    unknown = sorted(set(detector) - EPISODE_KEYS - RULE_KEYS)
+    if unknown:
+        raise ValueError(
+            f"detector.{unknown[0]}: a section without a form in ml.rule_features "
+            f"(unknown: {unknown}). Expected only {sorted(EPISODE_KEYS | RULE_KEYS)}"
+        )
+    if detector.get("algorithm") != "robust_z":
+        raise ValueError(f"detector.algorithm = {detector.get('algorithm')!r}. Expected 'robust_z'")
+    if detector.get("families"):
+        raise ValueError(
+            f"detector.families = {detector['families']!r}: z families have no form in "
+            "ml.rule_features. Expected an empty table"
+        )
+
+
+def _check_gate_spans(drop: "LogCountDrop | None") -> None:
+    """The server spans of the gate's components are spans `span_filter` keeps."""
+    if drop is None or drop.gate is None:
+        return
+    members = {member for names in TIERS.values() for member in names}
+    outside = sorted(set(drop.gate.components) - members)
+    if outside:
+        raise ValueError(
+            f"log_count_drop.gate.components holds {outside}. Expected members of a tier "
+            f"({sorted(members)}), whose server spans the evidence reader keeps"
+        )
+
+
 @dataclass(frozen=True)
 class DetectorRules:
     """What an experiment's `[detector]` section sets for the rules this module computes:
-    the normal state of the levels, the settings, the rise rules and the log share drop (None
-    without one)."""
+    the normal state of the levels, the settings, the rise rules, the log share drop and the
+    log count drop (None without one)."""
 
     normal_state: str
     settings: RuleSettings
     rises: tuple[Rise, ...]
     log_share_drop: LogShareDrop | None
+    log_count_drop: "LogCountDrop | None" = None
 
     @classmethod
     def of_section(cls, detector: Mapping[str, Any]) -> "DetectorRules":
-        """Read from `[detector]`; `ValueError` naming the key when the section enables
-        another set of rules or sets readings, a rise window, call or tier parameters or
+        """Read from `[detector]`; `ValueError` naming the key when the section holds rules
+        without a form here, or sets readings, a rise window, call or tier parameters or
         tiers other than this module's: they are constants here, the values the levels were
         fitted with."""
+        _check_section(detector)
         table = detector["rule_levels"]
         expected = {
             "rules": [rule.name for rule in RULES],
@@ -817,6 +1077,9 @@ class DetectorRules:
                     "ml.rule_features"
                 )
         drop = detector.get("log_share_drop")
+        count_drop = detector.get("log_count_drop")
+        count = None if count_drop is None else LogCountDrop.of_table(count_drop)
+        _check_gate_spans(count)
         return cls(
             normal_state=table["normal_state"],
             settings=RuleSettings(
@@ -826,4 +1089,5 @@ class DetectorRules:
             ),
             rises=rises_of(detector["rise"]) if "rise" in detector else (),
             log_share_drop=(None if drop is None else LogShareDrop(**_drop_args(drop))),
+            log_count_drop=count,
         )

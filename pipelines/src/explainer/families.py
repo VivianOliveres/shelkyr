@@ -36,7 +36,7 @@ and the fit of the controls, which reads whole days, compute the same points.
 This module reads nothing: frames in, frames out. It never reads a label.
 """
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from enum import StrEnum
 
 import polars as pl
@@ -52,10 +52,9 @@ from explainer.telemetry import (
     Telemetry,
     instant,
 )
-from ml.rule_features import MIN_CALLS, MIN_TIER_SPANS, TIERS, inbound_calls, tier_spans
+from ml.rule_features import MIN_TIER_SPANS, MINUTE, TIERS, trace_readings
 from scoring.root_cause import COMPONENTS
 
-MINUTE = timedelta(minutes=1)
 # A share of access-log lines needs as many lines in the minute as a tier share needs spans.
 MIN_SHARE_LINES = MIN_TIER_SPANS
 
@@ -75,12 +74,15 @@ class Family(StrEnum):
     TRACE_SHARE = "trace_share"
     LOG_SHARE = "log_share"
     APP_KPI = "app_kpi"
+    APP_REQUESTS = "app_requests"
     MYSQL_LOG = "mysql_log"
     CATALINA_LOG = "catalina_log"
     LOG_ERRORS = "log_errors"
 
 
-SYMPTOM_FAMILIES = frozenset({Family.LOG_ERRORS})
+# A latency, error or traffic family never nominates its own component
+# (`.claude/decisions/architecture.md`, 2026-12-18).
+SYMPTOM_FAMILIES = frozenset({Family.LOG_ERRORS, Family.APP_REQUESTS})
 CAUSE_FAMILIES = frozenset(Family) - SYMPTOM_FAMILIES
 
 
@@ -90,14 +92,19 @@ class Direction(StrEnum):
     BOTH = "both"
 
 
+# The one disk I/O series the family reads: the series of the detector's disk I/O rise
+# (`experiments/rule-levels-v4.toml`; a test ties the two). The family as the worst of every
+# disk series is rejected (`.claude/decisions/architecture.md`, 2026-12-18).
+DISK_IO_SUFFIX = "LOCALDISK-sdb_DSKReadWrite"
 # The family of a container KPI: the first needle its name contains, in this order (a JVM
-# CPU load is not a CPU, a heap is not a memory). A name holding a needle of `NOT_READ` has
-# none: monitoring agents, constants (limits, sizes, flags) and clocks.
-KPI_FAMILIES: tuple[tuple[str, Family], ...] = (
+# CPU load is not a CPU, a heap is not a memory); None, a KPI not read at that point. A name
+# holding a needle of `NOT_READ` has none: monitoring agents, constants (limits, sizes,
+# flags) and clocks.
+KPI_FAMILIES: tuple[tuple[str, Family | None], ...] = (
     ("JVM_Uptime", Family.JVM_RESTART),
     ("JVM_JVM_CPULoad", Family.JVM_CPU),
-    ("CPUWio", Family.DISK_IO),
-    ("LOCALDISK", Family.DISK_IO),
+    (DISK_IO_SUFFIX, Family.DISK_IO),
+    ("CPUWio", None),  # an I/O wait, not a CPU; the other disk series match no needle
     ("FILESYSTEM", Family.DISK_SPACE),
     ("OSLinux_FILE_", Family.DISK_SPACE),
     ("HeapMemory", Family.HEAP),
@@ -116,6 +123,7 @@ KPI_FAMILIES: tuple[tuple[str, Family], ...] = (
     ("NETWORK", Family.NET_KPI),
     ("NetworkRxBytes", Family.NET_KPI),
     ("NetworkTxBytes", Family.NET_KPI),
+    ("Tomcat-Requests_", Family.APP_REQUESTS),  # error count, request times and count
     ("Tomcat-", Family.APP_KPI),
     ("MySQL_3306", Family.APP_KPI),
     ("Redis_6379", Family.APP_KPI),
@@ -170,7 +178,8 @@ def kpi_family() -> pl.Expr:
     skipped = pl.any_horizontal(name.str.contains(needle, literal=True) for needle in NOT_READ)
     family = pl.when(skipped).then(pl.lit(None, pl.String))
     for needle, of in KPI_FAMILIES:
-        family = family.when(name.str.contains(needle, literal=True)).then(pl.lit(of.value))
+        value = None if of is None else of.value
+        family = family.when(name.str.contains(needle, literal=True)).then(pl.lit(value, pl.String))
     return family.otherwise(pl.lit(None, pl.String))
 
 
@@ -257,23 +266,35 @@ def _minute_points(
     )
 
 
+# The trace rules' readings (`ml.rule_features.trace_readings`, its filters included) as
+# points: rule -> (family, series, direction).
+TRACE_POINTS = {
+    "inbound_gap_high": (Family.TRACE_GAP, "inbound_gap", Direction.UP),
+    "tier_share_low": (Family.TRACE_SHARE, "tier_share", Direction.DOWN),
+}
+
+
 def trace_points(spans: pl.DataFrame) -> pl.DataFrame:
     """The inbound gap and the tier share of each minute (`ml.rule_features`), as points."""
-    gaps = inbound_calls(spans).filter(pl.col("calls") >= MIN_CALLS)
-    shares = tier_spans(spans).filter(pl.col("tier_spans") >= MIN_TIER_SPANS)
+    readings = trace_readings(spans)
     return pl.concat(
         [
-            _minute_points(gaps, (Family.TRACE_GAP, "inbound_gap", Direction.UP), pl.col("gap")),
-            _minute_points(
-                shares,
-                (Family.TRACE_SHARE, "tier_share", Direction.DOWN),
-                pl.col("spans") / pl.col("tier_spans"),
-            ),
+            readings.filter(pl.col("rule") == rule).select(
+                "component",
+                pl.lit(family.value).alias("family"),
+                pl.lit(series).alias("series"),
+                pl.lit(direction.value).alias("direction"),
+                pl.col("at").cast(TIME),
+                pl.col("value").cast(pl.Float64),
+            )
+            for rule, (family, series, direction) in TRACE_POINTS.items()
         ]
     )
 
 
-def _grid(counts: pl.DataFrame, components: tuple[str, ...], start: datetime, end: datetime):
+def _grid(
+    counts: pl.DataFrame, components: tuple[str, ...], start: datetime, end: datetime
+) -> pl.DataFrame:
     """`counts` (`component`, `minute`, counts) on every minute that ends at or before `end`
     from the minute of `start`, for each of `components`, 0 where absent."""
     first = start.astimezone(UTC).replace(second=0, microsecond=0)

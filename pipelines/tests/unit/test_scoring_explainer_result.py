@@ -2,6 +2,7 @@
 eval guard, the constant fitted on the train days only, the incidents scored per scenario,
 the table and what is logged."""
 
+import dataclasses
 import logging
 from datetime import date, timedelta
 from types import SimpleNamespace
@@ -251,6 +252,7 @@ def test_log_result_logs_one_run_with_the_roles_the_stage_the_explainer_and_the_
         "stage": "trigger supplied at t0",
         "explainer_name": NAME,
         "in_sample": "false",
+        "detector_rules_in_view": "false",
         "time_given_by_trigger": "true",
         "time_element_note": TIME_ELEMENT_NOTE,
         # The margin days around 03-09, outside the dataset: read as no incident.
@@ -565,6 +567,7 @@ def test_load_rules_explainer_reads_its_experiment_levels_and_calibration(s3):
     assert (loaded.source, loaded.design) == (Source.RULES, Design.D2)
     assert loaded.fitted_on == (D04, D05, D06)
     assert loaded.s3 is s3
+    assert loaded.params()["explainer.calibration_version"] == "cal-v1"
 
 
 @pytest.mark.parametrize("fitted", ["rule-levels-train-v4", "cal-v1"])
@@ -665,3 +668,49 @@ def test_the_refusals_of_the_rules_explainer_are_expected_errors():
     assert {UnknownVersionError, CalibrationMismatchError, TrainDaysOnlyError} <= set(
         EXPECTED_ERRORS
     )
+
+
+RULES_IN_VIEW_LINE = (
+    "RULES IN VIEW: the detector's rules were designed with these days in view (2021-03-09): "
+    "a rules-source score on them flatters the variant, not a clean measure"
+)
+
+
+def rules_result(s3, scenario: Scenario, source: Source) -> cli.ExplainerResult:
+    """A result over `scenario`, its explainer the rules explainer of `source`."""
+    db = Versions(
+        {
+            "rule-levels-train-v4": ("rule_level", [D04], [LEVEL_ROW]),
+            "cal-v1": ("family_calibration", [D04], [controls_row()]),
+        }
+    )
+    loaded = cli.load_rules_explainer(db, s3, rules_request(source=source))
+    return dataclasses.replace(compute_result(s3, request(scenario)), explainer=loaded)
+
+
+@pytest.mark.parametrize(
+    ("variant", "in_view"),
+    [
+        ((TUNING, Source.RULES), True),
+        ((TUNING, Source.FAMILIES), False),  # the families do not read the detector's rules
+        ((TRAIN, Source.RULES), False),  # in sample, said by its own line
+    ],
+)
+def test_a_rules_source_result_on_tuning_days_says_the_rules_were_designed_on_them(
+    s3, mlflow, variant, in_view
+):
+    result = rules_result(s3, *variant)
+
+    log_result(result)
+
+    assert (RULES_IN_VIEW_LINE in render_table(result).split("\n")) is in_view
+    assert mlflow.tags["detector_rules_in_view"] == str(in_view).lower()
+
+
+def test_a_constant_result_on_tuning_days_has_no_rules_in_view(s3, mlflow):
+    result = compute_result(s3, request(TUNING))
+
+    log_result(result)
+
+    assert mlflow.tags["detector_rules_in_view"] == "false"
+    assert not any(line.startswith("RULES IN VIEW") for line in render_table(result).split("\n"))

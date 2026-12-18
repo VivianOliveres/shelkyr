@@ -701,3 +701,88 @@ def test_explain_read_splits_a_network_rule_by_the_apache_errors_of_the_window(
     found = explainer.explain_read(telemetry_, T)
 
     assert [(c.component, c.reason) for c in found][:2] == [("Tomcat04", r) for r in expected]
+
+
+# --- The log count drop of the frozen detector ----------------------------------------------
+
+
+def apache_lines(minutes: range, lines: int, components=("apache01", "apache02")) -> list[dict]:
+    """Access-log lines of `components`, `lines` a minute from T - 30 min on."""
+    return [
+        {
+            **log(T - timedelta(minutes=30 - m, seconds=-1, milliseconds=-100 * i), f"{c}-{m}-{i}"),
+            "cmdb_id": c,
+            "log_name": APACHE_ACCESS,
+        }
+        for m in minutes
+        for c in components
+        for i in range(lines)
+    ]
+
+
+def test_detector_decisions_hold_the_log_count_drop_of_the_frozen_detector():
+    # 30 minutes of 120 lines a minute, then apache01 silent from T on: decided at the end of
+    # its first silent minute.
+    logs = apache_lines(range(30), 120) + apache_lines(range(30, 36), 120, ("apache02",))
+    telemetry_ = Telemetry(
+        T - timedelta(minutes=30),
+        T + WAIT,
+        build_frame("bronze_bank_metric_container", []),
+        build_frame("bronze_bank_trace_span", []),
+        build_frame("bronze_bank_log_service", logs),
+    )
+
+    found = detector_decisions(telemetry_, detector().levels, v4_rules())
+
+    drops = found.filter(pl.col("rule") == "log_count_drop")
+    assert drops.select("component", "at").rows()[0] == ("apache01", T + timedelta(minutes=1))
+    assert set(drops["component"]) == {"apache01"}
+
+
+def test_history_needed_counts_the_log_count_drop_window_and_its_minute():
+    rules = v4_rules()
+    count = rules.log_count_drop
+    assert count is not None
+    longer = DetectorRules(
+        rules.normal_state,
+        rules.settings,
+        rules.rises,
+        rules.log_share_drop,
+        count.__class__(**{**count.__dict__, "window_minutes": 100, "min_points": 10}),
+    )
+
+    assert history_needed(longer) == timedelta(minutes=1 + 100 + 1)
+
+
+def test_reason_of_a_log_count_drop_is_the_network_line():
+    found = evidence("apache01", {"log_count_drop"})
+
+    assert reason_of(found, False) == (LATENCY, LOSS)
+    assert reason_of(found, True) == (LOSS, LATENCY)
+
+
+def test_rule_reasons_name_each_rule_the_frozen_detector_decides_once():
+    from ml.rule_features import LOG_COUNT_DROP, LOG_SHARE_DROP, RULES
+
+    rules = v4_rules()
+    decided = {rule.name for rule in RULES} | {rise.name for rise in rules.rises}
+    decided |= {LOG_SHARE_DROP, LOG_COUNT_DROP}
+    named = [name for names, _rule in rules_module.RULE_REASONS for name in names]
+
+    assert sorted(named) == sorted(decided)
+
+
+def test_jvm_cpu_types_are_those_of_the_jvm_cpu_rule():
+    from ml.rule_features import RULE_BY_NAME
+
+    assert rules_module.JVM_CPU_TYPES == RULE_BY_NAME["jvm_cpu_high"].types
+
+
+def test_the_reader_keeps_every_log_the_frozen_rules_read():
+    from explainer.telemetry import LOG_NAMES
+
+    rules = v4_rules()
+    count, share = rules.log_count_drop, rules.log_share_drop
+    assert count is not None and count.gate is not None and share is not None
+
+    assert {count.log_name, count.gate.log_name, share.log_name} <= set(LOG_NAMES)
