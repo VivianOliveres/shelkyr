@@ -1,6 +1,7 @@
 # The score of an experiment
 
-Written on 2026-12-02; the matching updated on 2026-12-15. It says how Shelkyr turns the
+Written on 2026-12-02; the matching updated on 2026-12-15; the explainer's score added on
+2026-12-18. It says how Shelkyr turns the
 detections of an experiment into one number, where the formula comes from, and what the
 number does not say. The code is the
 definition (`pipelines/src/scoring/detection.py`); when it disagrees with this page, the
@@ -189,6 +190,63 @@ normal period) at 31.
 - **`w` is frozen.** It was chosen on 2026-12-02 from the positions of the incidents of all
   ten days and from the fixed-rate experiments, which read no telemetry. It is not changed
   once a method that reads telemetry has been scored.
+
+## The explainer's score at the supplied-trigger stage
+
+Written on 2026-12-18 (`.claude/decisions/evaluation.md`, "The explainer is scored on
+triggers at t0"). The code is the definition: `pipelines/src/scoring/root_cause.py` for the
+metric, `pipelines/src/scoring/supplied_trigger.py` for the stage, and the command
+`just score-explainer <train | tuning | scenarios> --wait <s>`.
+
+**What is scored.** Rule 9 of the `rca-evaluation` skill. For each labelled incident, a
+trigger is supplied at its t0, carrying the time and nothing else. The explainer reads
+telemetry up to the trigger time plus a wait and gives at most three ranked candidates
+(component, reason, time). A candidate is right on the component and on the reason when it
+equals the label, and on the time when it lies within one minute of t0. The table gives each
+element alone and all three on one candidate, at top-1 and top-3, as counts out of the
+incidents, with a 95% bootstrap interval resampled by incident (the seed and resamples of the
+detection rate). A component or reason off the closed lists of the module is invalid: it is
+counted and is right on nothing, never mapped to the nearest value. The triggers are
+explained in order of time across every scenario of the list. The first line of the table
+names the day roles pooled, the stage and the wait.
+
+**The waits.** Three are measured, 3, 5 and 10 minutes (`WAITS`); 3 minutes is the
+detector's median delay on `rule-levels-v4`. Which one the end-to-end stage keeps is the
+owner's call, after the tuning days.
+
+**The number to beat.** Until the explainer has a score of its own (rule 11), it is the
+constant of `explainer.constant`. That constant reads no telemetry: it names the most
+frequent component and the most frequent reason of the train days' labels (Tomcat01, high
+CPU usage, from 43 incidents) at the trigger time, as one candidate. Measured on 2026-12-18,
+wait 180 s; top-3 equals top-1, since there is one candidate:
+
+| days | component | reason | all three | MLflow run (experiment `explainer-result`) |
+|---|---|---|---|---|
+| tuning (50 incidents) | 8/50, 16% [6%, 28%] | 12/50, 24% [12%, 36%] | 1/50, 2% [0%, 6%] | `6ed7eb5972904d2f9753f91e644cd972` |
+| train (43 incidents, in-sample) | 6/43, 14% [5%, 26%] | 11/43, 26% [12%, 40%] | 1/43, 2% [0%, 7%] | `0612e793296846d98b81f85fc9bc2735` |
+
+Both runs sit on commit `b4db8c5`, which holds the code that made them; they are tagged
+`git_dirty=true` because this page was not committed yet. The train row is in-sample (the constant was counted on
+those labels) and says so; the tuning row is the bar.
+
+**The time is given at this stage.** The trigger is t0, so an explainer that names the
+trigger time is always right on the time: the constant scores 50/50. The time element is not a
+measure of the explainer here, and "all three" is component and reason together. The metric
+is not changed for it; the table and the MLflow run (tag `time_given_by_trigger`) say so.
+The time measures something only end to end, where the trigger is a detection.
+
+**What the number does not say.**
+
+- **What the platform does.** The trigger is supplied: an incident the detector misses, or
+  finds late, is still explained here. The end-to-end stage, on the detector's real
+  detections, is scored afterwards, and the two are reported apart (rule 10).
+- **Whether a candidate is useful when it is wrong.** The right component with the wrong
+  reason counts for the component alone; a neighbour on the call path counts for nothing.
+- **Whether the mix of incidents will hold.** The constant is as good as the train days'
+  mix is like the other days'. It is not: network packet loss is 4 of 43 incidents on train
+  and 15 of 50 on tuning.
+- **Small segments.** Some reasons have two or three incidents on a role's days: their
+  breakdown rows are counts, not rates.
 
 ## Sources
 

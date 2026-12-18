@@ -12,8 +12,8 @@ what is specific to detecting and explaining incidents on a replayed timeline.
 The detection metrics (rules 6 to 8) have ONE definition, the scoring module
 `pipelines/src/scoring/detection.py`: the backtest and every report import it, nothing
 restates its constants, and where the text below and the module disagree, say so and stop.
-The root-cause metrics (rule 9) have no module yet: the text below is their reference
-until one exists.
+The root-cause metrics (rule 9) have ONE definition too, the scoring module
+`pipelines/src/scoring/root_cause.py`, under the same rule.
 
 ## Replay integrity
 
@@ -167,9 +167,10 @@ detector problem, not an explainer problem.
   `docs/scoring.md` gives the score of a clock that fires every 15 minutes and reads no
   telemetry, on the ten day scenarios. The fixed-rate experiments exist to check the scoring
   path, not to sit in a results table;
-- root cause: the explainer has no score yet. Until it has one, its number to beat is the
-  most frequent component and the most frequent reason of the train days, with no telemetry
-  read at all.
+- root cause: the number to beat is the most frequent component and the most frequent
+  reason of the train days, with no telemetry read at all: the constant explainer
+  (`pipelines/src/explainer/constant.py`), scored by `just score-explainer`; its result is
+  in `docs/scoring.md`.
 
 **12. Few incidents, wide margins.** The dataset has 136 incidents and some reasons have
 fewer than ten. Report counts beside every share, a bootstrap interval resampled by

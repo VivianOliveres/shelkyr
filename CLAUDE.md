@@ -75,8 +75,9 @@ Python trains and benchmarks; Rust serves. Why, and the build order:
 | the role of each dataset day (train, tuning, eval) and the eval guard | `DAY_ROLES` in `pipelines/src/scoring/day_roles.py` |
 | exclusions (unlabelled failures left out of the score) | `scenarios/bank-exclusions.toml`, written by hand from `just episode-evidence`; read by `pipelines/src/scoring/exclusions.py` only |
 | incidents and their labels | the dataset `bronze_labels_bank_incident` of the registry (from `record.csv`) |
-| metric definitions (window, delay, false positive, excluded detection, the score and its weights) | `pipelines/src/scoring/detection.py`, the ONE scoring module; the rules around it in the `rca-evaluation` skill |
-| the score of an experiment: formula, sources, calibration, limits | `docs/scoring.md` (a dated page; the code wins) |
+| detection metric definitions (window, delay, false positive, excluded detection, the score and its weights) | `pipelines/src/scoring/detection.py`, the ONE detection scoring module; the rules around it in the `rca-evaluation` skill |
+| root-cause metric definitions (a right candidate, the number of candidates, the time tolerance, the closed lists of components and reasons) | `pipelines/src/scoring/root_cause.py`, the ONE root-cause scoring module; the supplied triggers and their waits in `pipelines/src/scoring/supplied_trigger.py` |
+| the score of an experiment and of the explainer: formula, sources, calibration, limits | `docs/scoring.md` (a dated page; the code wins) |
 | experiments (the configurations under test) | `experiments/*.toml`; a file that has replay runs is not edited |
 | live models, thresholds, prompt versions | not created yet: the ONE config module the services and the backtest both import |
 | replay runs, their status and their detections | the Postgres tables `replay_run` and `detection` |
