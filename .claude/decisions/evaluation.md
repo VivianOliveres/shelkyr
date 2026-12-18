@@ -459,3 +459,39 @@ one data.
 **Open**: the owner will decide from this score whether to keep tuning. If tuning goes on
 after it, the eval days have served a decision: any later number on them is a tuning
 number, to be tagged as such (`ml-experiments`, rule 2), and no untouched day remains.
+
+## 2026-12-18: The explainer is scored on triggers at t0 read after three waits, on three candidates, on the detector's day roles; a dismissed alert is removed before the detection scoring
+
+**Problem**: the explainer's approach was approved on 2026-12-18
+(`.claude/decisions/architecture.md`) with five points left open: how a dismissed alert is
+scored, what a supplied trigger carries and how far the explainer reads after it, the role
+of the days, the language of the first version, and how many candidates it outputs.
+**Decided** (proposed by Claude, approved by the owner on 2026-12-18; the three waits are
+the owner's):
+- A dismissed alert: the platform is scored twice by the one detection scoring module,
+  once on every detection (the detector alone) and once with the dismissed detections
+  removed first (the detector and the explainer). A dismissed false positive is one false
+  positive fewer; a dismissed true alert is an incident no longer found. Both rows are
+  reported side by side.
+- A supplied trigger carries a time only, the t0 of a labelled incident, and no component.
+  The explainer reads telemetry up to the trigger time plus a wait and nothing after it.
+  Three waits are measured, 3, 5 and 10 minutes; 3 minutes is the detector's median delay
+  on `rule-levels-v4`.
+- The role of each day stays the one of `DAY_ROLES`, as used for the detector: rules are
+  written on the train days, chosen on the tuning days, and the eval days are scored on
+  the owner's grant. That the eval days were scored three times for the detector is
+  accepted: none of those scorings chose anything of the explainer.
+- The first version is Python, run offline: the supplied-trigger stage needs no service.
+  The language of `service-explainer` is chosen when it runs behind the detector.
+- The explainer outputs three ranked candidates, reported at top-1 and top-3 (rule 9 of
+  the `rca-evaluation` skill).
+**Rejected**:
+- A trigger that carries the incident's component: a third of the answer would be given.
+- Reading only up to t0: the fault has just started and most series do not show it yet.
+- A penalty or a credit of its own for a dismissal: a second definition beside the
+  detection scoring, with a weight to choose.
+- A new split of the days for the explainer: every earlier detector result would sit on
+  other roles than the explainer's.
+**Open**: which of the three waits the end-to-end stage keeps (the owner's call, after the
+tuning days). With a 10-minute wait the evidence of an incident can hold the start of the
+next one: incidents can be 11 minutes apart.
