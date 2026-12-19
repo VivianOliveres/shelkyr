@@ -514,3 +514,34 @@ The count of invalid candidates is reported. It is what `scoring.root_cause` alr
   document links it to a labelled component; a mapping would be a guess that turns a wrong
   answer into a right one. Following the call graph from a docker host to the component
   at fault is the explainer's work and is scored as such.
+
+## 2026-12-19: The end-to-end stage explains each detection of the frozen detector, read 300 s after it, and is scored by incident through the detection matching
+
+**Problem**: the owner asked on 2026-12-19 for the end-to-end stage on the train and tuning
+days (rule 10 of the `rca-evaluation` skill). The earlier entries fix the two detection
+rows and the 300 s wait but not what a trigger is once it comes from the detector, nor how
+a candidate reaches an incident.
+**Decided** (by Claude, as the reading of the earlier entries closest to the
+supplied-trigger stage; put to the owner with the first results, cheap to redo):
+- A trigger is one `detection` row of the latest `done` run of `rule-levels-v4` on a day
+  scenario. It carries its time only, as at the supplied-trigger stage: the explainer
+  under test is the same `rules-v2`, unchanged, and it reads up to the detection time plus
+  300 s.
+- An incident's candidates are those of the detection matched to it by the detection
+  scoring module (rule 8). An incident without a matched detection has no candidate and is
+  wrong on every element. Results are reported over all incidents (the platform) and over
+  the detected ones (the explainer behind the detector).
+- The time element is scored as rule 9 says (within one minute of t0) and reported beside
+  component and reason together: the trigger is no longer t0, so it now measures something.
+- `rules-v2` has no dismissal rule, so the two detection rows are equal in this first
+  run. What it says on false positives and duplicates is reported as counts and read, and
+  a dismissal rule is proposed from the train days only, not applied.
+- No eval day is read.
+**Rejected**:
+- Giving the explainer the detection's component: the supplied-trigger numbers would no
+  longer compare, and `rules-v2` recomputes the detector's rule decisions anyway.
+- Scoring candidates by detection instead of by incident: duplicates would count an
+  incident several times.
+**Open** (the owner's calls, after the results): the dismissal rule and its level; whether
+the candidate's time becomes an estimate of the onset; whether the wait after a detection
+should be shorter than after t0, the detection coming a few minutes after t0 already.
