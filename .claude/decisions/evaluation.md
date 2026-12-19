@@ -545,3 +545,17 @@ supplied-trigger stage; put to the owner with the first results, cheap to redo):
 **Open** (the owner's calls, after the results): the dismissal rule and its level; whether
 the candidate's time becomes an estimate of the onset; whether the wait after a detection
 should be shorter than after t0, the detection coming a few minutes after t0 already.
+
+## 2026-12-19: Component and reason together is a root-cause element of its own; the day without incident has its own false positive row
+
+**Problem**: end to end, "all three" (rule 9) is dominated by the time element, which
+measured the detection's delay: 7 of 43 and 6 of 50, while component and reason together
+were right on 36 and 38, counted by a study script only. And `just aggregate` does not
+print the false positives of the day without incident on their own, which rule 6 asks.
+**Decided** (by the owner, 2026-12-19, on Claude's proposal):
+- `scoring/root_cause.py` scores a fourth element, component and reason together, at
+  top-1 and top-k, logged and printed at both stages beside component, reason, time and
+  all three. No existing element changes.
+- `just aggregate` prints the false positives of the scenarios without incident as their
+  own row, with the helper the end-to-end table already uses.
+**Rejected**: replacing "all three" by the new element: rule 9 and OpenRCA score the time.

@@ -1085,3 +1085,32 @@ incident (`docs/scoring.md`).
   and cheap to try, and the eval days are scored once.
 - More than one pass on the tuning days: each pass makes the tuning number less clean.
 **Open**: the two smaller misses (two rules at once, a near tie) are not part of this pass.
+
+## 2026-12-19: `rules-v3` estimates the onset of the incident, states it as the candidate's time and reads from it
+
+**Problem**: behind the real detector a detection comes a median 180 s after t0, and
+`rules-v2` takes the detection time for the onset. Its candidate time is then right on 8 of
+43 train and 6 of 50 tuning incidents, and 7 of the 9 incidents right at the
+supplied-trigger stage and wrong end to end are lost to the position of its intervals: the
+first minutes of the incident fall out of the judged window and into the reference, and
+the later window holds the recovery (`docs/scoring.md`, the end-to-end stage).
+**Decided** (by the owner, 2026-12-19, on Claude's proposal):
+- `rules-v3` is `rules-v2` plus an estimate of the onset, made from the telemetry known at
+  the read limit. The onset is the candidate's time, and the judged window, the reference
+  and the standing-rule test are placed from it instead of from the trigger. The read
+  limit stays the trigger time plus the wait: nothing later is read.
+- The estimate is chosen on the train days only, among simple forms (the study of
+  2026-12-19 had the first reading of the deciding rule's run and a fixed shift at 23 of 41
+  within a minute, against 8 for the detection time), and fixed before the tuning days are
+  read. It is then measured once on the tuning days, at both stages. `rules-v1` and
+  `rules-v2` stay runnable and unchanged.
+- The explainer dismisses no detection: on train its evidence does not separate false
+  positives from matches (a lone disk I/O rise, the best rule found, loses 5 matches for 2
+  false positives on tuning).
+**Rejected**:
+- A dismissal rule now: above.
+- Shortening the wait after a detection without moving the reference: the incident's
+  first minutes stay in the reference.
+- Choosing the estimate with the tuning days in view: one read of them per version.
+**Open**: the tuning number of `rules-v3` is again a number of a version designed after
+reading tuning misses (the end-to-end ones); the eval days stay the clean measure.
