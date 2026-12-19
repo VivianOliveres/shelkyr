@@ -445,6 +445,9 @@ detector's rules were designed and `rules-v2` was chosen with them in view; the 
 are tuning numbers, not a measure on unseen days. No eval day was read. Counts with their 95%
 bootstrap interval resampled by incident. The runs were logged from the working tree on top
 of `483ec24`, before its commit (`git_dirty=true`).
+Both `rules-v2` results were scored again on the committed code (`93629b2`): train
+`6c9ba4944b5f4ee2b0b4513356dff719`, tuning `76dbb50e2db94c85903b083bd0fdc535`. Their
+detection rows and their root-cause counts at top-1 and top-3 equal the ones below.
 
 | detection row | days | NAB score [interval] | detected [interval] | own component | delay median / p90 | false positives, per hour of normal period | duplicates | excluded | detections |
 |---|---|---|---|---|---|---|---|---|---|
