@@ -6,8 +6,8 @@ A trigger carries a time only, the incident's t0, and an id the scoring joins ba
 explainer receives the trigger time and the instant it may read up to, the trigger time plus
 one of `WAITS` (`Trigger.read_until`), and nothing else: neither the id nor the incident. The
 triggers of a result are explained in order of time, across all its scenarios, whatever order
-the scenarios were listed in, as a stream would give them. The end-to-end stage, on the
-detector's real detections, comes later.
+the scenarios were listed in, as a stream would give them (`explain_triggers`, which the
+end-to-end stage, on the detector's real detections, shares: `scoring.end_to_end`).
 
 Pure: the incidents arrive as `Incident` values, read by the scoring command.
 """
@@ -18,7 +18,13 @@ from datetime import datetime, timedelta
 from typing import Protocol
 
 from scoring.detection import Incident
-from scoring.root_cause import Candidate, IncidentResult, score_incident
+from scoring.root_cause import (
+    CANDIDATES,
+    Candidate,
+    IncidentResult,
+    TooManyCandidatesError,
+    score_incident,
+)
 
 STAGE = "trigger supplied at t0"
 # Said beside every result of this stage: the metric is unchanged (rule 9), its reading is not.
@@ -33,8 +39,10 @@ WAITS = (timedelta(seconds=180), timedelta(seconds=300), timedelta(seconds=600))
 
 @dataclass(frozen=True)
 class Trigger:
-    trigger_id: str  # `<scenario>/<rank of the incident in time, from 01>`
-    time: datetime  # the incident's t0
+    # Here `<scenario>/<rank of the incident in time, from 01>`, end to end
+    # `<scenario>/<detection sequence>`: the scoring joins back on it, the explainer never sees it.
+    trigger_id: str
+    time: datetime  # here the incident's t0, end to end the detection time
 
     def read_until(self, wait: timedelta) -> datetime:
         """The last instant the explainer may read for this trigger."""
@@ -66,23 +74,40 @@ def supplied_triggers(
     ]
 
 
-def explain_supplied(
-    explainer: Explainer, triggered: Sequence[tuple[Trigger, Incident]], wait: timedelta
-) -> list[tuple[Trigger, IncidentResult]]:
-    """Each trigger explained with its read limit (`Trigger.read_until`), then scored against
-    its incident, in order of trigger time (then of id) whatever the order of `triggered`:
-    one explainer never sees a later t0 before an earlier trigger. Raises `ValueError` for a
-    wait that is not one of `WAITS`."""
+def explain_triggers(
+    explainer: Explainer, triggers: Sequence[Trigger], wait: timedelta
+) -> list[tuple[Trigger, tuple[Candidate, ...]]]:
+    """Each trigger explained with its read limit (`Trigger.read_until`), in order of trigger
+    time (then of id) whatever the order of `triggers`: one explainer never sees a later
+    trigger before an earlier one. The explainer receives the two instants and nothing else.
+    Raises `ValueError` for a wait that is not one of `WAITS`, `TooManyCandidatesError` for an
+    answer of more than `CANDIDATES` candidates."""
     if wait not in WAITS:
         raise ValueError(
             f"Wait {wait.total_seconds()} s. Expected one of "
             f"{[known.total_seconds() for known in WAITS]}"
         )
-    ordered = sorted(triggered, key=lambda pair: (pair[0].time, pair[0].trigger_id))
+    explained = []
+    for trigger in sorted(triggers, key=lambda trigger: (trigger.time, trigger.trigger_id)):
+        candidates = tuple(explainer.explain(trigger.time, trigger.read_until(wait)))
+        if len(candidates) > CANDIDATES:
+            raise TooManyCandidatesError(
+                f"{len(candidates)} candidate(s) for the trigger {trigger.trigger_id}. Expected "
+                f"at most {CANDIDATES}, ranked"
+            )
+        explained.append((trigger, candidates))
+    return explained
+
+
+def explain_supplied(
+    explainer: Explainer, triggered: Sequence[tuple[Trigger, Incident]], wait: timedelta
+) -> list[tuple[Trigger, IncidentResult]]:
+    """Each trigger explained (`explain_triggers`), then scored against its incident, in order
+    of trigger time (then of id) whatever the order of `triggered`. Raises as
+    `explain_triggers`."""
+    incident_of = {trigger.trigger_id: incident for trigger, incident in triggered}
+    explained = explain_triggers(explainer, [trigger for trigger, _ in triggered], wait)
     return [
-        (
-            trigger,
-            score_incident(incident, explainer.explain(trigger.time, trigger.read_until(wait))),
-        )
-        for trigger, incident in ordered
+        (trigger, score_incident(incident_of[trigger.trigger_id], candidates))
+        for trigger, candidates in explained
     ]

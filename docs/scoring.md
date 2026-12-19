@@ -401,6 +401,222 @@ that widen the spread.
 Five of the seven are packet losses on components without inbound spans (the Apaches, an IG),
 where neither the slow calls nor the Apache errors give a reading on these days.
 
+## The explainer's score at the end-to-end stage
+
+Written on 2026-12-19 (`.claude/decisions/evaluation.md`, "The end-to-end stage explains each
+detection of the frozen detector"; `rca-evaluation` rule 10, "what the platform does"). The
+code is the definition: `pipelines/src/scoring/end_to_end.py` for the stage,
+`pipelines/src/scoring/end_to_end_result.py` for the command
+`just score-end-to-end <train | tuning | scenarios> --wait <s> [--explainer ... --calibration ...]`,
+which takes the arguments and the explainers of `just score-explainer`.
+
+**What a trigger is.** One `detection` row of the frozen detector `rule-levels-v4`, from the
+latest `done` run on each day scenario, the runs `just aggregate` pools (the same function:
+nothing is replayed, and a scenario without such a run refuses the result). The trigger carries
+the detection time and nothing else: the explainer reads telemetry up to that time plus the
+wait (300 s here) and never receives the component the detection names, its verdict or the
+incident it matched. The detections are explained in time order across all the runs, and the
+explainer keeps nothing from one call to the next. A detection explained with no candidate is
+dismissed ("no root cause found").
+
+**Two detection rows.** The detection scoring module scores the detections twice: every one
+(the detector alone, the row of `just aggregate`), and with the dismissed ones removed first
+(the detector and the explainer). `rules-v2` dismisses nothing, so the two rows are equal in
+the runs below; the code path is tested with an explainer that dismisses.
+
+**How a candidate reaches an incident.** Through the matching of rule 8, on the row with the
+dismissals removed: an incident's candidates are those of the detection matched to it. An
+incident without a matched detection has no candidate and is wrong on every element. A
+duplicate's candidates reach no incident. Root cause is reported over every incident (the
+platform) and over the detected ones (the explainer behind the detector).
+
+**The time now measures something.** A candidate's time is the detection time, right when
+within one minute of t0 (`TIME_TOLERANCE`). The detector reads once a minute and its delays
+are whole minutes, so a candidate is on time only when the detection comes in the minute of
+t0: 8 of 43 incidents on train, 6 of 50 on tuning. "All three" is now component, reason and
+time together.
+
+### `rules-v2` end to end, measured on 2026-12-19
+
+`rules-v2`, source `rules`, design D1, calibration `family-calibration-train-v2`, wait 300 s,
+on the runs of `rule-levels-v4` (build `0.1.0+8b773bf4215d`). Train days: in-sample (the
+rules, the levels and the calibration were written or fitted on them). Tuning days: the
+detector's rules were designed and `rules-v2` was chosen with them in view; the numbers there
+are tuning numbers, not a measure on unseen days. No eval day was read. Counts with their 95%
+bootstrap interval resampled by incident. The runs were logged from the working tree on top
+of `483ec24`, before its commit (`git_dirty=true`).
+
+| detection row | days | NAB score [interval] | detected [interval] | own component | delay median / p90 | false positives, per hour of normal period | duplicates | excluded | detections |
+|---|---|---|---|---|---|---|---|---|---|
+| every detection | train | 70.17 [63.19, 75.04] | 41/43 [0.88, 1.00] | 41/43 | 180 s / 300 s | 20, 0.245/h over 81.60 h | 1 | 12 | 74 |
+| dismissed removed | train | 70.17 [63.19, 75.04] | 41/43 [0.88, 1.00] | 41/43 | 180 s / 300 s | 20, 0.245/h over 81.60 h | 1 | 12 | 74 |
+| every detection | tuning | 83.81 [75.91, 89.85] | 46/50 [0.84, 0.98] | 45/50 | 180 s / 270 s | 7, 0.146/h over 47.93 h | 10 | 17 | 80 |
+| dismissed removed | tuning | 83.81 [75.91, 89.85] | 46/50 [0.84, 0.98] | 45/50 | 180 s / 270 s | 7, 0.146/h over 47.93 h | 10 | 17 | 80 |
+
+The delay is over the detected incidents. The day without incident, 2021-03-05 (train), on
+both rows: 10 false positives over 22.92 h of normal period, 0.436 per hour (its verdicts in the
+run's `result/matching.json`, its normal period from the scoring of replay run `bc3385dc`,
+MLflow `bc3385dce41b49768017e77114e35078`, the same exclusion list); the other 10 fall on the
+three train days with incidents, 0.170 per hour over 58.68 h. That day has almost no traffic
+for nine hours, so its rate says little about a busy day. The tuning days have no day without
+incident. The table logged by these runs (`result/table.txt`) predates the per-hour rate, the
+delay and this split in the table; the metrics above are the ones the runs logged.
+
+The every-detection rows equal those of `just aggregate rule-levels-v4 train | tuning`
+(MLflow `ee201c0047214405a20b4c4468c89ffa`, `f6d2e3ff19c04f8786f034e5de99030e`).
+
+Root cause, train (43 incidents, 41 detected), MLflow `724eb32d2d7c47029576f7855f9d9602`:
+
+| element | top-1, every incident | top-3, every incident | top-1, detected | top-3, detected |
+|---|---|---|---|---|
+| component | 41/43 [0.88, 1.00] | 41/43 [0.88, 1.00] | 41/41 [1.00, 1.00] | 41/41 [1.00, 1.00] |
+| reason | 36/43 [0.72, 0.95] | 41/43 [0.88, 1.00] | 36/41 [0.78, 0.95] | 41/41 [1.00, 1.00] |
+| time | 8/43 [0.07, 0.30] | 8/43 [0.07, 0.30] | 8/41 [0.10, 0.32] | 8/41 [0.10, 0.32] |
+| all three | 7/43 [0.05, 0.26] | 8/43 [0.07, 0.30] | 7/41 [0.07, 0.29] | 8/41 [0.10, 0.32] |
+
+Root cause, tuning (50 incidents, 46 detected), MLflow `381ca52428d94aca8663e8ea33521a65`:
+
+| element | top-1, every incident | top-3, every incident | top-1, detected | top-3, detected |
+|---|---|---|---|---|
+| component | 46/50 [0.84, 0.98] | 46/50 [0.84, 0.98] | 46/46 [1.00, 1.00] | 46/46 [1.00, 1.00] |
+| reason | 38/50 [0.62, 0.88] | 46/50 [0.84, 0.98] | 38/46 [0.72, 0.93] | 46/46 [1.00, 1.00] |
+| time | 6/50 [0.04, 0.22] | 6/50 [0.04, 0.22] | 6/46 [0.04, 0.24] | 6/46 [0.04, 0.24] |
+| all three | 6/50 [0.04, 0.22] | 6/50 [0.04, 0.22] | 6/46 [0.04, 0.24] | 6/46 [0.04, 0.24] |
+
+Per reason, every incident, counts at top-1 (component, reason, time, all three):
+
+| reason | train: incidents | train: c / r / t / all | tuning: incidents | tuning: c / r / t / all |
+|---|---|---|---|---|
+| JVM Out of Memory (OOM) Heap | 5 | 5 / 3 / 3 / 3 | 2 | 2 / 0 / 0 / 0 |
+| high CPU usage | 11 | 11 / 11 / 0 / 0 | 12 | 12 / 12 / 0 / 0 |
+| high JVM CPU load | 3 | 3 / 3 / 0 / 0 | 0 | |
+| high disk I/O read usage | 4 | 3 / 3 / 1 / 1 | 8 | 8 / 8 / 2 / 2 |
+| high disk space usage | 1 | 1 / 1 / 1 / 1 | 3 | 3 / 3 / 3 / 3 |
+| high memory usage | 7 | 6 / 6 / 1 / 1 | 2 | 1 / 1 / 0 / 0 |
+| network latency | 8 | 8 / 7 / 1 / 1 | 8 | 8 / 6 / 1 / 1 |
+| network packet loss | 4 | 4 / 2 / 1 / 0 | 15 | 12 / 8 / 0 / 0 |
+
+The per-component tables are in each run's `result/table.txt`. The constant explainer end to
+end, the number to beat (rule 11), scores 0/43 and 0/50 on all three (component 6/43 and 8/50,
+reason 11/43 and 12/50; MLflow `7a34d34452e8411e95fb683799c13cf7`,
+`ce21020d015e4678a02ae10f584f8103`).
+
+**The first component is the detection's own.** A new detector episode always starts a fresh
+rule run on the component it names, and `rules-v2` ranks a component with a rule first: on
+41 of 41 train matches and 45 of 46 tuning matches, its first component is the one the
+detection names. The component element end to end is almost "found on own component", and
+says little about the explainer apart from the detector.
+
+**Against the supplied-trigger stage**, incident by incident (rules-v2 at 300 s, train
+`09074d45d2114bfd92eea9823c9ec373`, tuning `02fb42e522d1498dbdc5fce315aeac47`), on component and reason together at top-1, the "all three" of
+that stage, where the time is given (scratch `end-to-end/compare.py`; times in UTC):
+
+| days | right at both stages | supplied only | end to end only | neither |
+|---|---|---|---|---|
+| train (43) | 34 | 3 | 2 | 4 |
+| tuning (50) | 37 | 6 | 1 | 6 |
+
+At top-3: train 39, 0, 2, 2; tuning 46, 2, 0, 2. Why the 9 incidents right at the supplied
+stage are wrong end to end:
+
+- **Not detected: 2**, both on tuning (apache02 packet loss 03-09 00:13, Mysql01 memory 03-12
+  02:12).
+- **Detected late, so the windows sit later: 7.** At a trigger time T and a wait of 300 s,
+  `rules-v2` uses four intervals (`explainer/rules.py`, `explainer/calibration.py`): it reads
+  telemetry over [T − 2 h, T + 300 s] (`LOOKBACK`); it judges the rules and the families'
+  points in (T − 60 s, T + 300 s] (`TRIGGER_LEAD`); it scores those points against a
+  reference, the same series' points in [T − 60 min, T − 60 s] (`REFERENCE_SPAN`); and a rule
+  whose run started more than 15 min before T counts for nothing (`standing_after`). These 7
+  were detected 3 to 4 minutes after t0, so T is the detection, not t0, in all four. The
+  judged window opens 2 to 3 minutes after t0 and runs 3 to 4 minutes further into the
+  incident; the incident's first 2 to 3 minutes are out of it and inside the reference,
+  where they raise the normal the window is scored against. Checked on these 7, train and
+  tuning days only (scratch `end-to-end/window_check.py`, times in UTC):
+  - 3 OOMs of Tomcat02 read as high memory (03-06 19:59, 03-09 08:23, 03-10 09:51). A memory
+    rise names an OOM only with the GC or OOM log family abnormal (p below 0.01). No OOM log
+    line is there from t0 − 10 min to the end of the window; the GC log lines burst from
+    about 1 to 60 a minute from t0 + 1 min to t0 + 5 min, then fall back. With T = t0, the
+    burst is judged against a quiet reference: GC p 0.004 to 0.006, the OOM is named. With T
+    at the detection, 2 or 3 of the burst minutes are in the reference and the rest in the
+    judged window: GC p 0.043 to 0.067, not abnormal, and the rise reads as high memory.
+  - 3 latency incidents read as packet loss (Tomcat03 03-06 06:46, Tomcat01 03-09 03:20 and
+    03-10 08:42). The split counts only the calls slower than 1 s (`LossSplit.slow_gap_ms`)
+    known in the judged window, with no reference. 1 to 7 such calls (gaps of 16 to 30 s) are known in t0's minute; 58
+    to 84 (gaps of 1 to 15 s) become known about 5 minutes after t0, after T + 300 s for
+    T = t0 and inside the window for T at the detection. Their spread, 7.0 to 14.4, names
+    packet loss, as at the 600 s wait. Here the later end of the window is the cause; the
+    first-minute calls are in the reference but the split does not use one.
+  - 1 packet loss reads as latency (MG02 03-06 16:32). The split needs 5 slow calls
+    (`LossSplit.min_slow_calls`); 2 are
+    known in t0's minute and 4 after t0 + 3 min. With T = t0 the window holds 5 (spread
+    4.1, packet loss); at the detection the first 2 are before the window opens and 4 remain.
+- **Matched to a detection on another component: 0. Other: 0.**
+- **Candidate time off**: it takes every incident whose detection came more than a minute
+  after t0 off "all three": 36 of 43 and 38 of 50 right on component and reason together at
+  top-1, 7 and 6 on all three.
+
+The 3 right end to end only: a later window helps where the signal comes late (Mysql02 memory
+03-04 06:57 and Tomcat02 latency 03-04 11:22, both detected 8 minutes after t0), and IG02's
+rule, which outranked Tomcat04 at t0 (03-09 01:57), is out of the window at the detection.
+
+**What the misses share** (rule 13). The detector's 6 misses are the hard cases of the
+supplied stage: MySQL memory (Mysql02 train, Mysql01 tuning), a disk I/O on Tomcat03 (train),
+packet loss on components without inbound spans (apache02 twice and IG02, tuning). The wrong
+reasons of the 13 detected incidents with a wrong first reason are the two splitters: packet
+loss against latency (9), and an OOM named high memory (3) or high JVM CPU load (1). Both
+read signs near t0 that a window opened after the detection leaves out, puts in the
+reference, or mixes with later calls.
+
+**The non-incident detections.** On each false positive (20 train, 7 tuning), `rules-v2` names
+the detection's own component with the reason of the rule that fired: on train, disk I/O 9,
+disk space 2, JVM CPU 2, memory 2, network 3, CPU 1, OOM 1; on tuning, disk I/O 3, JVM CPU 3,
+latency 1. No standing rule was dropped and no symptom family (latency, errors) was abnormal
+at any of them. On 9 of the 10 tuning duplicates it names another component, mostly the one
+of the incident under way (MG02's `tier_share_low` on 03-09). The excluded detections are where
+symptoms show: a symptom family is abnormal at 11 of 12 on train and 11 of 17 on tuning, and
+`rules-v2` names packet loss or latency at the Apaches' log count drop (8 on tuning) or a
+memory rise with an OOM.
+
+**Proposal, not applied: a dismissal rule.** Studied on the train days only (scratch
+`end-to-end/evidence.py`, `dismissal.py`), scored by the detection module with the dismissed
+detections removed. Nothing in `rules-v2`'s evidence separates the 20 false positives from the
+41 matches. At every detection, a rule has just decided on the detection's component; no
+rule is standing; the rarest family is as rare (p 0.002 to 0.07 against 0.002 to 0.11). A
+symptom family is abnormal at 3 of the 41 matches (the Apaches' `log_errors`, 2021-03-07-day
+detections 5, 15 and 19) and at 0 of the 20 false positives: dismissing a detection with no
+abnormal symptom family would also dismiss 38 of the 41 matches. The best simple rule found: **dismiss a detection whose
+only rule is a disk I/O rise on the only component with a rule**. On train it dismisses 9
+detections: 7 false positives and 2 matches (Tomcat01's two disk I/O incidents, 03-06 19:21 and
+03-07 07:41). Incidents found go from 41 to 39, false positives from 20 to 13, the score from
+70.17 to 73.69, inside the interval. Frozen from train, then counted on tuning: it dismisses 2
+false positives and 5 matches (tuning has 8 disk I/O incidents), found 46 to 41, score 83.81
+to 75.93. It trades found incidents for false positives against the target (every incident
+found), and it does not carry over: the recommendation is not to adopt it. The false
+positives look like real resource events (disk reads, memory rises) on the named component
+that no label covers.
+
+**Proposal, not applied: an onset estimate for the candidate's time.** Train days only, the 41
+detected incidents (scratch `end-to-end/onset.py`), error = estimate − t0:
+
+| estimate | within 1 min | median error | 10th to 90th percentile | all three at top-1 |
+|---|---|---|---|---|
+| detection time (today) | 8/41 | 180 s | 1 to 396 s | 7 |
+| first decision of the rule that nominated the first component | 10/41 | 180 s | 0 to 396 s | 9 |
+| first reading of that rule's held run (a rise: the lowest point it rose from) | 23/41 | 0 s | −240 to 216 s | 19 |
+| detection time − 180 s, the median train delay | 23/41 | 0 s | −179 to 216 s | 21 |
+| a rise at its decision, any other rule at its held run's first reading | 30/41 | 60 s | 0 to 240 s | 27 |
+
+The median shift gives the same 23/41 with the median of the other three train days (leave
+one day out). The last row was chosen after reading the train errors, so it is in-sample
+twice over. A rise is measured from the lowest point of its 5-minute window, which is often the
+window's first minute, too early. Any of them leaves `rules-v2` unchanged in what it names: only
+the time element moves.
+
+**Open for the owner** (the entry's "Open"): adopting a dismissal rule (none recommended);
+the candidate's time as an onset estimate; and where the read window sits after a
+detection. A window anchored at the estimated onset rather than at the detection would read
+what the supplied stage read near t0, and 7 of the 9 lost incidents come from the window.
+
 ## Sources
 
 1. A. Lavin, S. Ahmad, "Evaluating Real-time Anomaly Detection Algorithms – the Numenta

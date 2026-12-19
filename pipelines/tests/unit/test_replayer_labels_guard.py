@@ -18,7 +18,7 @@ The exclusions of the unlabelled failures (`scenarios/bank-exclusions.toml`) are
 truth like the labels, held the same way: only through their reader `scoring.exclusions`.
 
 An explainer (the `explainer` package) is held the same way: its graph reaches neither the
-labels nor the exclusions, nor the stage that joins the triggers back to their incidents, nor
+labels nor the exclusions, nor the stages that join the triggers back to their incidents, nor
 the fit-only abnormal windows. The step that fits the rules explainer's calibration
 (`steps.fit_family_calibration`) picks its control times out of the normal period, so it reads
 the labels, the exclusions and the abnormal windows, through their readers only.
@@ -252,7 +252,8 @@ def test_explainer_import_graph_never_reaches_the_labels():
     assert {"explainer.constant", "scoring.root_cause", *explainer} <= closure.keys()
     assert {"explainer.calibration", "ml.rule_features", "storage.s3_client"} <= closure.keys()
     assert not READERS & closure.keys()
-    assert "scoring.supplied_trigger" not in closure
+    # Neither stage that joins a trigger back to its incident: the t0 one nor the detections'.
+    assert {"scoring.supplied_trigger", "scoring.end_to_end"}.isdisjoint(closure)
     assert label_references(closure) == []
     assert fit_only_references(closure) == []
 

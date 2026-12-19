@@ -509,6 +509,8 @@ def test_parse_request_of_rules_v2_reads_it_with_the_variant_of_rules_v1():
         (["--explainer", "rules-v2"], "--explainer rules-v2 needs --calibration VERSION"),
         (["--explainer", "rules-v1", "--calibration", "Bad Id"], "invalid check_version_id value"),
         (["--explainer", "other"], "invalid choice"),
+        (["--explainer", "rules-v1", "--calibration", "c", "--source", "x"], "invalid choice"),
+        (["--explainer", "rules-v1", "--calibration", "c", "--design", "D3"], "invalid choice"),
     ],
 )
 def test_parse_request_refuses_a_variant_of_the_constant_or_rules_without_calibration(

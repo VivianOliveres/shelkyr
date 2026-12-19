@@ -41,6 +41,7 @@ raises on purpose (`EXPECTED_ERRORS`), logged in one line without a traceback.
 """
 
 import argparse
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -64,7 +65,7 @@ from explainer.rules import (
 from ml.normal_state import UnknownVersionError, check_version_id, read_version
 from ml.reproducibility import log_run_provenance
 from ml.rule_features import LEVEL_KIND, DetectorRules
-from replayer.experiment import load_experiment
+from replayer.experiment import Experiment, load_experiment
 from replayer.isolation import ForeignEndpointError, require_shelkyr_endpoints
 from replayer.replay import DATASET_VERSION
 from scoring.catalogue import (
@@ -175,32 +176,94 @@ class ExplainerResult:
 
     @property
     def in_sample_days(self) -> tuple[date, ...]:
-        """The days scored that the explainer was fitted on."""
-        return tuple(day for day in self.scored_days if day in self.explainer.fitted_on)
+        return in_sample_days(self.explainer, self.scored_days)
 
     @property
     def rules_in_view_days(self) -> tuple[date, ...]:
-        """The tuning days scored when the explainer reads the detector's rules: those rules
-        were designed with these days in view (`.claude/decisions/architecture.md`,
-        2026-12-18), so the score on them flatters the variant."""
-        explainer = self.explainer
-        if not isinstance(explainer, RulesExplainer) or explainer.source is not Source.RULES:
-            return ()
-        return tuple(day for day in self.scored_days if day_role(day) is DayRole.TUNING)
+        return rules_in_view_days(self.explainer, self.scored_days)
 
     @property
     def version_tuning_in_view(self) -> bool:
-        """The explainer is a rules version chosen with the tuning days in view."""
-        explainer = self.explainer
-        return isinstance(explainer, RulesExplainer) and explainer.version.tuning_in_view
+        return version_tuning_in_view(self.explainer)
 
     @property
     def chosen_tuning_days(self) -> tuple[date, ...]:
-        """The tuning days scored by a version chosen with them in view: its number on them is
-        a chosen one (`.claude/decisions/architecture.md`, 2026-12-18, rules-v2)."""
-        if not self.version_tuning_in_view:
-            return ()
-        return tuple(day for day in self.scored_days if day_role(day) is DayRole.TUNING)
+        return chosen_tuning_days(self.explainer, self.scored_days)
+
+
+Scored = ConstantExplainer | RulesExplainer
+
+
+def in_sample_days(explainer: Scored, days: Sequence[date]) -> tuple[date, ...]:
+    """The days of `days` that `explainer` was fitted on."""
+    return tuple(day for day in days if day in explainer.fitted_on)
+
+
+def rules_in_view_days(explainer: Scored, days: Sequence[date]) -> tuple[date, ...]:
+    """The tuning days of `days` when the explainer reads the detector's rules: those rules
+    were designed with these days in view (`.claude/decisions/architecture.md`, 2026-12-18), so
+    the score on them flatters the variant."""
+    if not isinstance(explainer, RulesExplainer) or explainer.source is not Source.RULES:
+        return ()
+    return tuple(day for day in days if day_role(day) is DayRole.TUNING)
+
+
+def version_tuning_in_view(explainer: Scored) -> bool:
+    """The explainer is a rules version chosen with the tuning days in view."""
+    return isinstance(explainer, RulesExplainer) and explainer.version.tuning_in_view
+
+
+def chosen_tuning_days(explainer: Scored, days: Sequence[date]) -> tuple[date, ...]:
+    """The tuning days of `days` scored by a version chosen with them in view: its number on
+    them is a chosen one (`.claude/decisions/architecture.md`, 2026-12-18, rules-v2)."""
+    if not version_tuning_in_view(explainer):
+        return ()
+    return tuple(day for day in days if day_role(day) is DayRole.TUNING)
+
+
+def caveat_tags(explainer: Scored, days: Sequence[date]) -> dict[str, str]:
+    """What the explainer's number on `days` is not, as MLflow tags: in-sample, flattered by
+    the detector's rules, chosen on the tuning days (the last two only for a version chosen
+    there: the tags of the others are unchanged)."""
+    chosen = (
+        {
+            "version_chosen_with_tuning_in_view": "true",
+            "tuning_number_chosen": str(bool(chosen_tuning_days(explainer, days))).lower(),
+        }
+        if version_tuning_in_view(explainer)
+        else {}
+    )
+    return {
+        **chosen,
+        "in_sample": str(bool(in_sample_days(explainer, days))).lower(),
+        "detector_rules_in_view": str(bool(rules_in_view_days(explainer, days))).lower(),
+    }
+
+
+def caveat_lines(explainer: Scored, days: Sequence[date]) -> list[str]:
+    """The same, as lines of a result table; none when the number is none of them."""
+    lines = []
+    if found := in_sample_days(explainer, days):
+        lines.append(
+            f"IN-SAMPLE: scored on days the explainer was fitted on ({_days_text(found)}): not "
+            "a measure of what it does on other days"
+        )
+    if found := rules_in_view_days(explainer, days):
+        lines.append(
+            "RULES IN VIEW: the detector's rules were designed with these days in view "
+            f"({_days_text(found)}): a rules-source score on them flatters the variant, not a "
+            "clean measure"
+        )
+    if found := chosen_tuning_days(explainer, days):
+        lines.append(
+            f"CHOSEN ON THE TUNING DAYS: {explainer.name} was chosen with these days in view "
+            f"({_days_text(found)}): its number on them is a chosen one, not a clean measure"
+        )
+    return lines
+
+
+def _days_text(days: Sequence[date]) -> str:
+    return ", ".join(str(day) for day in days)
 
 
 def wait_choices() -> list[int]:
@@ -208,10 +271,14 @@ def wait_choices() -> list[int]:
     return [int(wait.total_seconds()) for wait in WAITS]
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(
+    prog: str = "scoring.explainer_result", description: str | None = __doc__
+) -> argparse.ArgumentParser:
+    """The arguments of an explainer's result, shared by the end-to-end stage
+    (`scoring.end_to_end_result`) under its own name and description."""
     parser = argparse.ArgumentParser(
-        prog="scoring.explainer_result",
-        description=__doc__,
+        prog=prog,
+        description=description,
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument(
@@ -276,8 +343,11 @@ def _variant(parser: argparse.ArgumentParser, args: argparse.Namespace) -> dict[
     }
 
 
-def parse_request(argv: list[str] | None = None) -> ExplainerRequest:
-    parser = build_parser()
+def parse_request(
+    argv: list[str] | None = None, parser: argparse.ArgumentParser | None = None
+) -> ExplainerRequest:
+    """The request of `argv`, parsed by `parser` (`build_parser()` when None)."""
+    parser = parser or build_parser()
     args = parser.parse_args(argv)
     try:
         scenarios = select_scenarios(args.scenarios, read_catalogue(catalogue_path()))
@@ -292,12 +362,17 @@ def parse_request(argv: list[str] | None = None) -> ExplainerRequest:
     )
 
 
+def detector_experiment() -> Experiment:
+    """The frozen detector whose rule decisions the rules explainer reads, from its file."""
+    return load_experiment(repository_root() / "experiments" / f"{DETECTOR_EXPERIMENT}.toml")
+
+
 def load_rules_explainer(db: Any, s3: S3Client, request: ExplainerRequest) -> RulesExplainer:
     """The rules explainer of `request`, of the version it names: its detector experiment's
     rules and quiet period (the experiment file of `DETECTOR_EXPERIMENT`), the normal state of
     levels it names and the calibration of the request, both read from `db` and fitted on
     train days only (`TrainDaysOnlyError`)."""
-    experiment = load_experiment(repository_root() / "experiments" / f"{DETECTOR_EXPERIMENT}.toml")
+    experiment = detector_experiment()
     section = experiment.config["detector"]
     rules = DetectorRules.of_section(section)
     levels_days, level_rows = read_version(db, rules.normal_state, LEVEL_KIND)
@@ -320,6 +395,15 @@ def load_rules_explainer(db: Any, s3: S3Client, request: ExplainerRequest) -> Ru
     )
 
 
+def explainer_or_constant(s3: S3Client, explainer: RulesExplainer | None) -> Scored:
+    """`explainer`, or when None the constant fitted on the labels of the train days and
+    nothing else, the number to beat (`rca-evaluation` rule 11)."""
+    if explainer is not None:
+        return explainer
+    train = read_dataset_incidents(s3, list(TRAIN_DAYS))
+    return fit_constant_explainer(train, TRAIN_DAYS)
+
+
 def compute_result(
     s3: S3Client, request: ExplainerRequest, explainer: RulesExplainer | None = None
 ) -> ExplainerResult:
@@ -327,12 +411,7 @@ def compute_result(
     by `explainer`, or by the constant fitted on the train days' labels when None. An eval
     scenario without the grant is refused before anything is read."""
     require_eval_days_granted(request.scenarios, request.eval_days_granted)
-    scored: ConstantExplainer | RulesExplainer
-    if explainer is None:
-        train = read_dataset_incidents(s3, list(TRAIN_DAYS))
-        scored = fit_constant_explainer(train, TRAIN_DAYS)
-    else:
-        scored = explainer
+    scored = explainer_or_constant(s3, explainer)
     triggered, scenario_of, missing_days = [], {}, set()
     for scenario in request.scenarios:
         incidents, missing = read_incidents(s3, scenario.window)
@@ -377,23 +456,12 @@ def log_result(result: ExplainerResult) -> str:
 
 
 def _tags(result: ExplainerResult) -> dict[str, str]:
-    # Only for a version chosen on the tuning days: the tags of the others are unchanged.
-    chosen = (
-        {
-            "version_chosen_with_tuning_in_view": "true",
-            "tuning_number_chosen": str(bool(result.chosen_tuning_days)).lower(),
-        }
-        if result.version_tuning_in_view
-        else {}
-    )
     return {
-        **chosen,
+        **caveat_tags(result.explainer, result.scored_days),
         "day_roles": ",".join(roles_in_order(result.listed)),
         "eval_days_scored": str(DayRole.EVAL in roles_in_order(result.listed)).lower(),
         "stage": STAGE,
         "explainer_name": result.explainer.name,
-        "in_sample": str(bool(result.in_sample_days)).lower(),
-        "detector_rules_in_view": str(bool(result.rules_in_view_days)).lower(),
         "time_given_by_trigger": "true",
         "time_element_note": TIME_ELEMENT_NOTE,
     }
@@ -434,35 +502,32 @@ def render_table(result: ExplainerResult) -> str:
         f"{roles_line(result.listed)}. Stage: {STAGE}, wait {result.wait.total_seconds():.0f} s",
         result.explainer.describe(),
         f"TIME GIVEN BY THE TRIGGER: {TIME_ELEMENT_NOTE}",
-    ]
-    if result.in_sample_days:
-        days = ", ".join(str(day) for day in result.in_sample_days)
-        lines.append(
-            f"IN-SAMPLE: scored on days the explainer was fitted on ({days}): not a measure of "
-            "what it does on other days"
-        )
-    if result.rules_in_view_days:
-        days = ", ".join(str(day) for day in result.rules_in_view_days)
-        lines.append(
-            f"RULES IN VIEW: the detector's rules were designed with these days in view ({days}): "
-            "a rules-source score on them flatters the variant, not a clean measure"
-        )
-    if result.chosen_tuning_days:
-        days = ", ".join(str(day) for day in result.chosen_tuning_days)
-        lines.append(
-            f"CHOSEN ON THE TUNING DAYS: {result.explainer.name} was chosen with these days in "
-            f"view ({days}): its number on them is a chosen one, not a clean measure"
-        )
-    lines += [
+        *caveat_lines(result.explainer, result.scored_days),
         f"{len(result.listed)} scenario(s): {', '.join(s.name for s in result.listed)}; "
         f"{incidents} incident(s)",
         "",
-        f"{'element':<12}" + "".join(f"{f'top-{k}':<30}" for k in TOP_K),
-        *(_element_line(result.score, element) for element in Element),
-        "",
-        _candidates_line(result.score),
+        *element_lines(result.score),
+        *breakdown_lines(result.score.results),
     ]
-    tables = breakdown(result.score.results)
+    return "\n".join(lines)
+
+
+def element_lines(score: RootCauseScore) -> list[str]:
+    """Each element at top-1 and top-3, as counts, shares and intervals, then the candidates
+    given: the block of a root-cause score in a result table."""
+    return [
+        f"{'element':<12}" + "".join(f"{f'top-{k}':<30}" for k in TOP_K),
+        *(_element_line(score, element) for element in Element),
+        "",
+        _candidates_line(score),
+    ]
+
+
+def breakdown_lines(results: Sequence[IncidentResult]) -> list[str]:
+    """Per reason and per component of the labels, the counts of `breakdown`, each table after
+    an empty line."""
+    lines: list[str] = []
+    tables = breakdown(results)
     for key in ("reason", "component"):
         lines += ["", f"{key:<30} {'incidents':>9}" + "".join(f"{h:>9}" for h in _HEADS)]
         lines += [
@@ -470,7 +535,7 @@ def render_table(result: ExplainerResult) -> str:
             + "".join(f"{counts[column]:>9}" for column in _COLUMNS)
             for value, counts in tables[key].items()
         ]
-    return "\n".join(lines)
+    return lines
 
 
 _COLUMNS = [metric_name(e, k).removeprefix("root_cause.") for e in Element for k in TOP_K]

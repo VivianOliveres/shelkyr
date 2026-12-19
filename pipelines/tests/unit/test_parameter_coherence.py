@@ -70,6 +70,14 @@ REGISTRY: tuple[ParameterBinding, ...] = (
     ParameterBinding(
         "explainer waits", "scoring.supplied_trigger", "WAITS", ("scoring.explainer_result",)
     ),
+    # An explanation is checked against the candidates one incident may have, before scoring.
+    ParameterBinding(
+        "root-cause candidates", "scoring.root_cause", "CANDIDATES", ("scoring.supplied_trigger",)
+    ),
+    # The end-to-end stage scores the detections of the detector the rules explainer reads.
+    ParameterBinding(
+        "frozen detector", "explainer.rules", "DETECTOR_EXPERIMENT", ("scoring.explainer_result",)
+    ),
     # The scenario parameters: the catalogue states them in its header.
     *(
         ParameterBinding(

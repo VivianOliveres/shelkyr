@@ -388,7 +388,7 @@ def render_table(result: ExperimentResult) -> str:
         f"Experiment {experiment.name} ({experiment.experiment_id}), "
         f"{len(result.runs)} scenario(s): {', '.join(r.scenario.name for r in result.runs)}",
         "",
-        *_metric_lines(result.pooled),
+        *metric_lines(result.pooled),
     ]
     breakdown = breakdown_record(result.pooled)
     for key in ("reason", "component"):
@@ -459,7 +459,8 @@ def _own_component_row(pooled: PooledScore) -> tuple[str, str, str]:
     return ("found on own component", found, "no detection names a component")
 
 
-def _metric_lines(pooled: PooledScore) -> list[str]:
+def metric_lines(pooled: PooledScore) -> list[str]:
+    """The metrics of a detection row with their counts, the score first (rule 6)."""
     m, undefined = pooled.metrics, pooled.undefined
 
     def value(name: str, digits: int) -> str:
@@ -486,13 +487,7 @@ def _metric_lines(pooled: PooledScore) -> list[str]:
             f"duplicate(s), {m['detection.false_positives']:.0f} false positive(s), "
             f"{m['detection.excluded']:.0f} excluded",
         ),
-        (
-            "false positives / hour",
-            value("detection.false_positives_per_hour", 3),
-            f"{m['detection.false_positives']:.0f} over {m['detection.normal_period_hours']:.2f} "
-            f"h of normal period, {m['detection.replayed_hours']:.2f} h replayed, "
-            f"{m['detection.excluded_hours']:.2f} h excluded",
-        ),
+        false_positive_row(pooled, "false positives / hour"),
         (
             "excluded detections",
             f"{m['detection.excluded']:.0f}",
@@ -509,6 +504,24 @@ def _metric_lines(pooled: PooledScore) -> list[str]:
             for category in ExclusionCategory
         ),
     ]
-    return [f"{'metric':<24} {'value':>9}  counts"] + [
+    return table_lines("metric", rows)
+
+
+def false_positive_row(pooled: PooledScore, name: str) -> tuple[str, str, str]:
+    """The false positives per hour of normal period, with the hours they are counted over."""
+    m = pooled.metrics
+    rate = "detection.false_positives_per_hour"
+    return (
+        name,
+        "undefined" if rate in pooled.undefined else f"{m[rate]:.3f}",
+        f"{m['detection.false_positives']:.0f} over {m['detection.normal_period_hours']:.2f} "
+        f"h of normal period, {m['detection.replayed_hours']:.2f} h replayed, "
+        f"{m['detection.excluded_hours']:.2f} h excluded",
+    )
+
+
+def table_lines(head: str, rows: Sequence[tuple[str, str, str]]) -> list[str]:
+    """Rows of (name, value, counts) under a header naming the first column `head`."""
+    return [f"{head:<24} {'value':>9}  counts"] + [
         f"{name:<24} {shown:>9}  {note}" for name, shown, note in rows
     ]

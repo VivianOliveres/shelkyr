@@ -57,6 +57,10 @@ aggregate experiment +args:
 score-explainer +args:
     cd pipelines/src && uv run python -m scoring.explainer_result {{args}}
 
+# Score the root-cause explainer end to end, on each detection of the frozen detector rule-levels-v4 (its latest done run on each day scenario, as `just aggregate` takes them; nothing is replayed): `just score-end-to-end tuning --wait 300 --explainer rules-v2 --calibration family-calibration-train-v2`. The arguments and explainers of `score-explainer` (a scenario of an eval day is refused without `--eval-days-granted-by-owner`). Each detection is a trigger carrying its time, read up to it plus the wait; the detections are scored twice (every one, the dismissed ones removed), each incident on the candidates of its matched detection. Reads Postgres (read only), bronze and the labels; logs one MLflow run (needs `just up`)
+score-end-to-end +args:
+    cd pipelines/src && uv run python -m scoring.end_to_end_result {{args}}
+
 # Report the weight at which a random detector scores 0 on the day scenarios, and its score at the stored NAB_A_FP (needs `just up`; reads the labels and the catalogue, writes nothing; checks nothing)
 calibrate-nab:
     cd pipelines/src && uv run python -m scoring.calibrate_nab
