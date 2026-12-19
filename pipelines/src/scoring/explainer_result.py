@@ -17,9 +17,10 @@ computed once over the pooled incidents.
 
 The explainer (`--explainer`) is, by default, the constant of `explainer.constant`, the number
 to beat (`rca-evaluation` rule 11), fitted here on the labels of the train days and nothing
-else. `rules-v1` and `rules-v2` are the versions of the rules explainer of `explainer.rules`
-(`VERSIONS`): it reads the telemetry up to each trigger's read limit, the normal state of
-levels its detector experiment names and the calibration `--calibration` names, both read
+else. `rules-v1`, `rules-v2` and `rules-v3` are the versions of the rules explainer of
+`explainer.rules` (`VERSIONS`): it reads the telemetry up to each trigger's read limit, the
+normal state of levels its detector experiment names and the calibration `--calibration` names,
+both read
 from Postgres and fitted on train days only, and that experiment's quiet period; `--source`
 (`rules`, the default, or `families`) and `--design` (`D1`, the default, or `D2`) choose its
 variant and are refused with the constant. Scored on a day an explainer was fitted
@@ -137,8 +138,18 @@ EXPECTED_ERRORS: tuple[type[Exception], ...] = (
     CalibrationMismatchError,  # its calibration was scored with other hand values
 )
 EXPLAINERS = (NAME, *VERSIONS)
-_RULES_NAMES = " and ".join(VERSIONS)
-_ELEMENT_NAMES = {Element.ALL: "all three"}
+_RULES_NAMES = f"{', '.join([*VERSIONS][:-1])} and {[*VERSIONS][-1]}"
+# Said beside a result of a version that estimates the onset (`RulesExplainer.estimates_onset`),
+# at both stages, in place of the note on the trigger's time.
+ONSET_NOTE = (
+    "a candidate's time is the explainer's estimate of the onset, at or before the trigger time "
+    "(t0 at the supplied stage, the detection time end to end): the time element measures that "
+    "estimate"
+)
+_ELEMENT_NAMES = {Element.ALL: "all three", Element.COMPONENT_REASON: "comp+reason"}
+# The head of an element's columns in the breakdowns: its name's first six letters, but for
+# component and reason together, whose six would be component's.
+_ELEMENT_HEADS = {Element.COMPONENT_REASON: "c+r"}
 
 
 @dataclass(frozen=True)
@@ -219,6 +230,25 @@ def chosen_tuning_days(explainer: Scored, days: Sequence[date]) -> tuple[date, .
     if not version_tuning_in_view(explainer):
         return ()
     return tuple(day for day in days if day_role(day) is DayRole.TUNING)
+
+
+def estimates_onset(explainer: Scored) -> bool:
+    """The explainer states its estimate of the onset as its candidates' time."""
+    return isinstance(explainer, RulesExplainer) and explainer.estimates_onset
+
+
+def time_line(explainer: Scored, trigger_line: str) -> str:
+    """The table's line on the candidates' time: `trigger_line`, the stage's, when it is the
+    trigger time, else the onset note."""
+    if estimates_onset(explainer):
+        return f"TIME FROM THE ONSET ESTIMATE: {ONSET_NOTE}"
+    return trigger_line
+
+
+def time_tags(explainer: Scored) -> dict[str, str]:
+    """The tags on the candidates' time of a version that estimates the onset; none for the
+    others, whose tags are unchanged."""
+    return {"candidate_time": "onset estimate"} if estimates_onset(explainer) else {}
 
 
 def caveat_tags(explainer: Scored, days: Sequence[date]) -> dict[str, str]:
@@ -463,7 +493,8 @@ def _tags(result: ExplainerResult) -> dict[str, str]:
         "stage": STAGE,
         "explainer_name": result.explainer.name,
         "time_given_by_trigger": "true",
-        "time_element_note": TIME_ELEMENT_NOTE,
+        "time_element_note": ONSET_NOTE if estimates_onset(result.explainer) else TIME_ELEMENT_NOTE,
+        **time_tags(result.explainer),
     }
 
 
@@ -501,7 +532,7 @@ def render_table(result: ExplainerResult) -> str:
     lines = [
         f"{roles_line(result.listed)}. Stage: {STAGE}, wait {result.wait.total_seconds():.0f} s",
         result.explainer.describe(),
-        f"TIME GIVEN BY THE TRIGGER: {TIME_ELEMENT_NOTE}",
+        time_line(result.explainer, f"TIME GIVEN BY THE TRIGGER: {TIME_ELEMENT_NOTE}"),
         *caveat_lines(result.explainer, result.scored_days),
         f"{len(result.listed)} scenario(s): {', '.join(s.name for s in result.listed)}; "
         f"{incidents} incident(s)",
@@ -513,8 +544,9 @@ def render_table(result: ExplainerResult) -> str:
 
 
 def element_lines(score: RootCauseScore) -> list[str]:
-    """Each element at top-1 and top-3, as counts, shares and intervals, then the candidates
-    given: the block of a root-cause score in a result table."""
+    """Each element at top-1 and top-3, as counts, shares and intervals, component and reason
+    together last, then the candidates given: the block of a root-cause score in a result
+    table."""
     return [
         f"{'element':<12}" + "".join(f"{f'top-{k}':<30}" for k in TOP_K),
         *(_element_line(score, element) for element in Element),
@@ -539,7 +571,7 @@ def breakdown_lines(results: Sequence[IncidentResult]) -> list[str]:
 
 
 _COLUMNS = [metric_name(e, k).removeprefix("root_cause.") for e in Element for k in TOP_K]
-_HEADS = [f"{e.value[:6]}@{k}" for e in Element for k in TOP_K]
+_HEADS = [f"{_ELEMENT_HEADS.get(e, e.value[:6])}@{k}" for e in Element for k in TOP_K]
 
 
 def _element_line(score: RootCauseScore, element: Element) -> str:

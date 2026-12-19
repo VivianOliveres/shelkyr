@@ -12,9 +12,11 @@ reader (`test_replayer_labels_guard.py`).
 - **One incident.** An explainer gives at most `CANDIDATES` candidates, ranked; more raises
   (`TooManyCandidatesError`), none is wrong on everything. A candidate is right on the
   component and on the reason when it equals the label, on the time when it lies within
-  `TIME_TOLERANCE` of t0, both bounds included (OpenRCA's tolerance), and on all three when
-  ONE candidate is right on each. An element is right at top-k when a candidate of rank k or
-  better is right on it.
+  `TIME_TOLERANCE` of t0, both bounds included (OpenRCA's tolerance), on all three when ONE
+  candidate is right on each, and on component and reason together when ONE candidate is right
+  on both, whatever its time (`.claude/decisions/evaluation.md`, 2026-12-19, "Component and
+  reason together is a root-cause element of its own"). An element is right at top-k when a
+  candidate of rank k or better is right on it.
 - **The pool.** Each element at each k of `TOP_K`: a count out of the incidents, a share, and
   its interval, the percentile bootstrap of the detection rate resampled by incident
   (`scoring.detection.rate_interval`, with its seed, resamples and confidence). A share over no
@@ -70,12 +72,22 @@ _NO_INCIDENT = "no incident is scored"
 
 
 class Element(StrEnum):
-    """What a candidate is scored on; `ALL`: the three on one candidate."""
+    """What a candidate is scored on; `ALL`: the three on one candidate; `COMPONENT_REASON`:
+    component and reason on one candidate, whatever its time. Last, so that every output of
+    the first four keeps its place."""
 
     COMPONENT = "component"
     REASON = "reason"
     TIME = "time"
     ALL = "all"
+    COMPONENT_REASON = "component_reason"
+
+
+# The elements a candidate is right on together when it is right on each of these.
+TOGETHER: dict[Element, frozenset[Element]] = {
+    Element.ALL: frozenset({Element.COMPONENT, Element.REASON, Element.TIME}),
+    Element.COMPONENT_REASON: frozenset({Element.COMPONENT, Element.REASON}),
+}
 
 
 class TooManyCandidatesError(ValueError):
@@ -172,9 +184,7 @@ def _right_on(candidate: Candidate, incident: Incident) -> set[Element]:
         on.add(Element.REASON)
     if abs(candidate.time - incident.t0) <= TIME_TOLERANCE:
         on.add(Element.TIME)
-    if len(on) == len(Element) - 1:
-        on.add(Element.ALL)
-    return on
+    return on | {together for together, parts in TOGETHER.items() if parts <= on}
 
 
 def metric_name(element: Element, k: int) -> str:

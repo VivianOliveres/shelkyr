@@ -17,6 +17,7 @@ from explainer.calibration import P_ABNORMAL, Calibration, calibration_of, scori
 from explainer.families import COUNTERS_SCHEMA
 from explainer.rules import (
     CPU,
+    DECIDED,
     DEFAULT_REASONS,
     DISK_IO,
     DISK_SPACE,
@@ -28,27 +29,32 @@ from explainer.rules import (
     OOM,
     V1,
     V2,
+    V3,
     VERSIONS,
     ComponentEvidence,
     Design,
     DetectorEvidence,
+    Holding,
     LossSplit,
     RulesExplainer,
     Source,
     Version,
     candidate_pairs,
     component_evidence,
+    decision_readings,
     detector_decisions,
     history_needed,
+    holding,
     loss_signs,
     ranked,
     reason_of,
     rule_levels,
+    rule_onset,
     slow_call_spreads,
     standing_rules,
 )
 from explainer.telemetry import APACHE_ACCESS, TIME, Telemetry
-from ml.rule_features import DetectorRules
+from ml.rule_features import READINGS_SCHEMA, DetectorRules
 from scoring.root_cause import CANDIDATES, COMPONENTS, REASONS
 from storage.datasets import build_frame
 from storage.s3_client import S3Client
@@ -619,8 +625,13 @@ def test_detector_decisions_hold_the_log_share_drop_decisions(monkeypatch):
     rules = v4_rules()
     seen = []
     decided = pl.DataFrame(
-        {"rule": ["log_share_drop"], "component": ["apache01"], "at": [T]},
-        schema={"rule": pl.String, "component": pl.String, "at": TIME},
+        {
+            "rule": ["log_share_drop"],
+            "component": ["apache01"],
+            "series": ["log_share:apache_access_log"],
+            "at": [T],
+        },
+        schema={"rule": pl.String, "component": pl.String, "series": pl.String, "at": TIME},
     )
 
     def drop_decisions(readings, drop):
@@ -806,7 +817,10 @@ def test_the_reader_keeps_every_log_the_frozen_rules_read():
 
 def test_versions_are_v1_unchanged_and_v2_with_its_two_rules():
     # Every value of a version, written out: a later version cannot change rules-v2 silently.
-    assert VERSIONS == {"rules-v1": V1, "rules-v2": V2}
+    assert {name: VERSIONS[name] for name in ("rules-v1", "rules-v2")} == {
+        "rules-v1": V1,
+        "rules-v2": V2,
+    }
     assert V1 == Version("rules-v1", None, None, tuning_in_view=False)
     assert V2 == Version(
         "rules-v2",
@@ -1140,4 +1154,519 @@ def test_rules_explainer_v2_names_and_describes_its_two_rules():
         "; a rule run that started over 15 min before the trigger ranks nothing; packet loss "
         "against latency by the q90/q10 of the inbound calls slower than 1000 ms (5 or more; "
         "a loss at 3.0 or over), else by the Apache errors"
+    )
+
+
+# --- rules-v3: the onset estimate and the windows placed from it ---------------------------
+
+
+def test_versions_are_v1_v2_unchanged_and_v3_is_v2_with_the_onset_estimate():
+    # Every value of rules-v3, written out: a later version cannot change it silently.
+    assert VERSIONS == {"rules-v1": V1, "rules-v2": V2, "rules-v3": V3}
+    assert V3 == Version(
+        "rules-v3",
+        timedelta(minutes=15),
+        LossSplit(slow_gap_ms=1000.0, min_slow_calls=5, spread=3.0),
+        tuning_in_view=True,
+        onset_within=timedelta(minutes=15),
+    )
+    assert V1.onset_within is None and V2.onset_within is None
+
+
+MINUTE = timedelta(minutes=1)
+
+
+def minutes(*offsets: float) -> list:
+    return [T + m * MINUTE for m in offsets]
+
+
+def flat(times: list) -> list[tuple]:
+    """Readings of a held rule at `times`: their value is not read."""
+    return [(time, 0.0) for time in times]
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        # A KPI rule decides at the third reading held: the first of the three is the onset.
+        (Holding(3, None, minute_end=False), T),
+        # A trace reading stands at the end of the minute it counts: that minute's start.
+        (Holding(3, None, minute_end=True), T - MINUTE),
+    ],
+)
+def test_rule_onset_of_a_held_rule_is_the_first_held_reading(kind, expected):
+    times = minutes(-2, -1, 0, 1, 2, 3)
+    decided = set(minutes(2, 3))
+
+    assert rule_onset(kind, flat(times), decided, T + 2 * MINUTE) == expected
+
+
+def test_rule_onset_walks_back_a_streak_that_started_before_the_window():
+    # The first decision in the window at +3; +1 and +2 decided too, in a row: from +1.
+    times = minutes(-2, -1, 0, 1, 2, 3)
+    decided = set(minutes(1, 2, 3))
+
+    assert rule_onset(Holding(3, None, False), flat(times), decided, T + 3 * MINUTE) == (T - MINUTE)
+
+
+def test_rule_onset_stops_the_streak_at_a_reading_that_did_not_decide():
+    times = minutes(-3, -2, -1, 0, 1, 2)
+    decided = set(minutes(-3, 1, 2))  # -2 to 0 decided nothing
+
+    assert rule_onset(Holding(3, None, False), flat(times), decided, T + MINUTE) == T - MINUTE
+
+
+def test_rule_onset_of_a_held_rule_holds_its_number_of_readings():
+    times = minutes(-4, -3, -2, -1, 0)
+    decided = {T}
+
+    assert rule_onset(Holding(5, None, False), flat(times), decided, T) == T - 4 * MINUTE
+
+
+def test_rule_onset_of_a_rise_is_the_reading_after_the_latest_lowest_point():
+    # Decides at 0 (52 - 39) and at -1 (45 - 39): the streak from -1, whose window
+    # [-6, -1) holds 39 twice: the latest, -2, then -1 rose from it.
+    times = minutes(-6, -5, -4, -3, -2, -1, 0)
+    values = [41.0, 41.0, 39.0, 40.0, 39.0, 45.0, 52.0]
+    decided = set(minutes(-1, 0))
+
+    assert (
+        rule_onset(Holding(1, 5 * MINUTE, False), list(zip(times, values, strict=True)), decided, T)
+        == T - MINUTE
+    )
+
+
+def test_rule_onset_of_a_rise_reads_its_lowest_point_within_its_window_only():
+    # 30 at -6 is out of the window [-5, 0) of the decision at 0: 40 at -2 is the lowest.
+    times = minutes(-6, -5, -2, -1, 0)
+    values = [30.0, 42.0, 40.0, 41.0, 50.0]
+
+    assert (
+        rule_onset(Holding(1, 5 * MINUTE, False), list(zip(times, values, strict=True)), {T}, T)
+        == T - MINUTE
+    )
+
+
+def test_rule_onset_of_a_rise_whose_streak_starts_the_readings_is_its_first_reading():
+    # Decided from the first reading on (and at the last): no point before the streak, so
+    # the run starts at its first reading; the last reading's decision is another streak.
+    times = minutes(-3, -2, -1, 0)
+    values = [40.0, 45.0, 50.0, 55.0]
+    decided = set(minutes(-3, -2, -1, 0))
+
+    assert (
+        rule_onset(
+            Holding(1, 5 * MINUTE, False),
+            list(zip(times, values, strict=True)),
+            decided,
+            T - MINUTE,
+        )
+        == T - 3 * MINUTE
+    )
+
+
+def test_rule_onset_of_a_rise_reads_the_first_instant_of_its_window():
+    # The window of the decision at 0 is [-5, 0): its lowest point, 30, is at -5 itself.
+    times = minutes(-5, -3, -1, 0)
+    values = [30.0, 40.0, 41.0, 50.0]
+
+    assert (
+        rule_onset(Holding(1, 5 * MINUTE, False), list(zip(times, values, strict=True)), {T}, T)
+        == T - 3 * MINUTE
+    )
+
+
+def test_holding_of_each_rule_of_the_frozen_detector():
+    rules = v4_rules()
+    drop = rules.log_share_drop
+    assert drop is not None
+
+    assert holding("cpu_high", rules) == Holding(3, None, False)
+    assert holding("inbound_gap_high", rules) == Holding(3, None, True)
+    assert holding("tier_share_low", rules) == Holding(3, None, True)
+    assert holding("memory_rise", rules) == Holding(1, 5 * MINUTE, False)
+    assert holding("disk_io_rise", rules) == Holding(1, 5 * MINUTE, False)
+    assert holding("log_share_drop", rules) == Holding(drop.hold_readings, None, True)
+    assert holding("log_count_drop", rules) == Holding(1, None, True)
+    with pytest.raises(ValueError, match="Rule 'cpu_rise'"):
+        holding("cpu_rise", rules)
+
+
+def test_holding_of_a_rise_reads_its_own_window():
+    rules = v4_rules()
+    longer = [rise.__class__(rise.family, rise.suffix, rise.rise_min, 9) for rise in rules.rises]
+    of = DetectorRules(rules.normal_state, rules.settings, tuple(longer), rules.log_share_drop)
+
+    assert holding("disk_space_rise", of) == Holding(1, 9 * MINUTE, False)
+
+
+def test_decision_readings_give_every_reading_a_rule_decides_at():
+    rows = fs_rows("Tomcat03", [(0, 40.0), (60, 47.0)]) + [
+        {**container(T + timedelta(minutes=m), "OSLinux-CPU_CPU_CPUCpuUtil"), "value": 95.0}
+        for m in range(3)
+    ]
+    found = decision_readings(telemetry(rows, T + WAIT), v4_rules())
+
+    assert found.columns == ["rule", "component", "series", "at", "value"]
+    space = found.filter(pl.col("rule") == "disk_space_rise")
+    assert space.select("component", "series", "value").rows() == [
+        ("Tomcat03", FS, 40.0),
+        ("Tomcat03", FS, 47.0),
+    ]
+    assert found.filter(pl.col("rule") == "cpu_high").height == 3
+
+
+def test_decision_readings_give_each_judged_minute_end_of_the_log_count_drop():
+    telemetry_ = telemetry([], T + WAIT)
+    count = v4_rules().log_count_drop
+    assert count is not None
+
+    found = decision_readings(telemetry_, v4_rules()).filter(pl.col("rule") == "log_count_drop")
+    decided = detector_decisions(telemetry_, detector().levels, v4_rules())
+
+    assert set(found["component"]) == set(count.components)
+    ends = found.filter(pl.col("component") == count.components[0])["at"].to_list()
+    assert ends[-1] == T + WAIT and ends[1] - ends[0] == MINUTE
+    assert decided.columns == ["rule", "component", "series", "at"]
+
+
+def test_decision_readings_give_the_log_share_readings_and_the_log_count_series(monkeypatch):
+    rules = v4_rules()
+    drop, count = rules.log_share_drop, rules.log_count_drop
+    assert drop is not None and count is not None
+    share = pl.DataFrame(
+        [("log_share_drop", "apache01", drop.series, T, 0.4)],
+        schema=READINGS_SCHEMA,
+        orient="row",
+    )
+    monkeypatch.setattr(rules_module, "log_share_readings", lambda logs, of: share)
+
+    found = decision_readings(telemetry([], T + WAIT), rules)
+
+    assert found.filter(pl.col("rule") == "log_share_drop").rows() == share.rows()
+    counted = found.filter(pl.col("rule") == "log_count_drop")
+    assert set(counted["series"]) == {count.series}
+    assert set(counted["value"]) == {0.0}
+
+
+def test_detector_decisions_name_the_series_of_each_decision():
+    rows = fs_rows("Tomcat03", [(0, 40.0), (60, 47.0)])
+
+    found = detector_decisions(telemetry(rows, T + WAIT), detector().levels, v4_rules())
+
+    assert found.filter(pl.col("rule") == "disk_space_rise").select("series").rows() == [(FS,)]
+
+
+def test_every_detector_decision_is_at_a_decision_reading_of_its_rule_component_and_series():
+    # Read the production way: Tomcat01's CPU over its level from T (cpu_high, at the third
+    # reading); Tomcat03's disk space rising at T + 1 (disk_space_rise); apache01 falling from
+    # 120 to 10 lines a minute at T while apache02 keeps 120 (log_share_drop, log_count_drop).
+    cpu = [
+        {**container(T + timedelta(minutes=m), "OSLinux-CPU_CPU_CPUCpuUtil"), "value": 95.0}
+        for m in range(4)
+    ]
+    logs = apache_lines(range(30), 120) + apache_lines(range(30, 36), 120, ("apache02",))
+    logs += apache_lines(range(30, 36), 10, ("apache01",))
+    telemetry_ = Telemetry(
+        T - timedelta(minutes=30),
+        T + WAIT,
+        build_frame(
+            "bronze_bank_metric_container", cpu + fs_rows("Tomcat03", [(0, 40.0), (60, 47.0)])
+        ),
+        build_frame("bronze_bank_trace_span", []),
+        build_frame("bronze_bank_log_service", logs),
+    )
+
+    decided = detector_decisions(telemetry_, detector().levels, v4_rules())
+    readings = set(decision_readings(telemetry_, v4_rules()).select(DECIDED).rows())
+
+    rules = {"cpu_high", "disk_space_rise", "log_share_drop", "log_count_drop"}
+    assert rules <= set(decided["rule"])
+    assert [row for row in decided.rows() if row not in readings] == []
+
+
+def decided_series(rows: list[tuple[str, str, str, float]]) -> pl.DataFrame:
+    """Rule decisions (rule, component, series, minutes after T)."""
+    return pl.DataFrame(
+        [(r, c, s, T + timedelta(minutes=m)) for r, c, s, m in rows],
+        schema={"rule": pl.String, "component": pl.String, "series": pl.String, "at": TIME},
+        orient="row",
+    )
+
+
+def readings_of(rows: list[tuple[str, str, str, float, float]]) -> pl.DataFrame:
+    """Readings (rule, component, series, minutes after T, value)."""
+    return pl.DataFrame(
+        [(r, c, s, T + timedelta(minutes=m), v) for r, c, s, m, v in rows],
+        schema={
+            "rule": pl.String,
+            "component": pl.String,
+            "series": pl.String,
+            "at": TIME,
+            "value": pl.Float64,
+        },
+        orient="row",
+    )
+
+
+GAP = "trace:inbound_gap"
+
+
+def onset_case(monkeypatch, decisions: list, readings: list) -> None:
+    monkeypatch.setattr(
+        rules_module, "detector_decisions", lambda t, levels, r: decided_series(decisions)
+    )
+    monkeypatch.setattr(rules_module, "decision_readings", lambda t, r: readings_of(readings))
+
+
+# Tomcat04's inbound gap held from the reading at T - 3 (its minute from T - 4), decided at
+# T - 1, at T and at T + 1: a detection at T. Its onset: T - 4 minutes.
+HELD_GAP = [("inbound_gap_high", "Tomcat04", GAP, m, 900.0) for m in range(-8, 6)]
+GAP_DECIDED = [("inbound_gap_high", "Tomcat04", GAP, m) for m in (-1, 0, 1)]
+ONSET = T - 4 * MINUTE
+
+
+def test_explain_read_of_v3_states_the_onset_of_the_first_component_as_the_time(monkeypatch):
+    onset_case(monkeypatch, GAP_DECIDED, HELD_GAP)
+    found = {
+        version.name: RulesExplainer(
+            None,
+            a_calibration(CONTROLS),
+            detector(),
+            version=version,  # type: ignore[arg-type]
+        ).explain_read(telemetry([], T + WAIT), T)
+        for version in (V2, V3)
+    }
+
+    assert [c.component for c in found["rules-v3"]] == [c.component for c in found["rules-v2"]]
+    assert found["rules-v3"][0].component == "Tomcat04"
+    assert {c.time for c in found["rules-v2"]} == {T}
+    assert {c.time for c in found["rules-v3"]} == {ONSET}
+
+
+def test_explain_read_of_v3_places_every_window_from_the_onset_up_to_onset_plus_wait(monkeypatch):
+    onset_case(monkeypatch, GAP_DECIDED, HELD_GAP)
+    calls: dict[str, list] = {"scores": [], "spreads": [], "standing": []}
+    scores, spreads, standing = (
+        rules_module.window_scores,
+        rules_module.slow_call_spreads,
+        rules_module.standing_rules,
+    )
+
+    def scores_at(points, anchor, end):
+        calls["scores"].append((anchor, end))
+        return scores(points, anchor, end)
+
+    def spreads_at(spans, anchor, end, split):
+        calls["spreads"].append((anchor, end))
+        return spreads(spans, anchor, end, split)
+
+    def standing_at(decided, read, quiet, after):
+        calls["standing"].append(read)
+        return standing(decided, read, quiet, after)
+
+    monkeypatch.setattr(rules_module, "window_scores", scores_at)
+    monkeypatch.setattr(rules_module, "slow_call_spreads", spreads_at)
+    monkeypatch.setattr(rules_module, "standing_rules", standing_at)
+    explainer = RulesExplainer(None, a_calibration(CONTROLS), detector(), version=V3)  # type: ignore[arg-type]
+
+    explainer.explain_read(telemetry([], T + WAIT), T)
+
+    # First at the trigger, as rules-v2 reads, for the first component; then from the onset.
+    first, then = (T, T + WAIT), (ONSET, ONSET + WAIT)
+    assert calls == {"scores": [first, then], "spreads": [first, then], "standing": [first, then]}
+
+
+def test_explain_read_of_v3_splits_the_network_line_on_the_calls_before_onset_plus_wait(
+    monkeypatch,
+):
+    # Tight slow calls from the onset (a delay), then widely spread ones after onset + wait
+    # and up to the read limit, as a recovery gives: read, they would name a packet loss.
+    delay = calls_to("Tomcat04", [13000, 13100, 13200, 13300, 13400], seconds=-200)
+    recovery = calls_to("Tomcat04", [1500, 3000, 9000, 30000, 60000], seconds=100, first=20)
+    onset_case(monkeypatch, GAP_DECIDED, HELD_GAP)
+    telemetry_ = Telemetry(
+        T - LOOKBACK,
+        T + WAIT,
+        build_frame("bronze_bank_metric_container", []),
+        spans_of(delay + recovery),
+        build_frame("bronze_bank_log_service", []),
+    )
+    found = {
+        version.name: RulesExplainer(
+            None,
+            a_calibration(CONTROLS),
+            detector(),
+            version=version,  # type: ignore[arg-type]
+        ).explain_read(telemetry_, T)[0]
+        for version in (V2, V3)
+    }
+
+    assert (found["rules-v2"].component, found["rules-v2"].reason) == ("Tomcat04", LOSS)
+    assert (found["rules-v3"].component, found["rules-v3"].reason) == ("Tomcat04", LATENCY)
+
+
+def test_explain_read_of_v3_never_places_the_onset_after_the_trigger(monkeypatch):
+    # At a trigger at t0, a rule held from T + 1 and deciding at T + 3: the onset stays T.
+    readings = [("cpu_high", "Tomcat01", "cpu", m, 95.0) for m in range(-5, 6)]
+    onset_case(monkeypatch, [("cpu_high", "Tomcat01", "cpu", 3)], readings)
+    explainer = RulesExplainer(None, a_calibration(CONTROLS), detector(), version=V3)  # type: ignore[arg-type]
+
+    found = explainer.explain_read(telemetry([], T + WAIT), T)
+
+    assert found[0].component == "Tomcat01"
+    assert {c.time for c in found} == {T}
+
+
+def test_explain_read_of_v3_places_the_onset_at_most_its_reach_before_the_trigger(monkeypatch):
+    # Readings 14 minutes apart: the third, at T, decides; its held run starts at T - 28.
+    readings = [("cpu_high", "Tomcat01", "cpu", m, 95.0) for m in (-28, -14, 0)]
+    onset_case(monkeypatch, [("cpu_high", "Tomcat01", "cpu", 0)], readings)
+    explainer = RulesExplainer(None, a_calibration(CONTROLS), detector(), version=V3)  # type: ignore[arg-type]
+
+    found = explainer.explain_read(telemetry([], T + WAIT), T)
+
+    assert {c.time for c in found} == {T - timedelta(minutes=15)}
+
+
+COUNT = "log_count:apache_access_log"
+
+
+def test_explain_read_of_v3_takes_the_earliest_onset_of_the_first_component_rules(monkeypatch):
+    # Tomcat04's gap from T - 4; its CPU, decided from T - 3 to T, held from T - 5: T - 5.
+    cpu = [("cpu_high", "Tomcat04", "cpu", m, 95.0) for m in range(-8, 6)]
+    decisions = [*GAP_DECIDED, *(("cpu_high", "Tomcat04", "cpu", m) for m in (-3, -2, -1, 0))]
+    # apache01's log count drop, from T - 11: a rule, but apache01 ranks after Tomcat04.
+    count = [("log_count_drop", "apache01", COUNT, m, 0.0) for m in range(-12, 6)]
+    decisions += [("log_count_drop", "apache01", COUNT, m) for m in range(-10, 1)]
+    onset_case(monkeypatch, decisions, HELD_GAP + cpu + count)
+    explainer = RulesExplainer(None, a_calibration(CONTROLS), detector(), version=V3)  # type: ignore[arg-type]
+
+    found = explainer.explain_read(telemetry([], T + WAIT), T)
+
+    assert [c.component for c in found] == ["Tomcat04", "Tomcat04", "apache01"]
+    assert {c.time for c in found} == {T - 5 * MINUTE}
+
+
+def test_explain_read_of_v3_reads_the_onset_on_the_first_component_readings_only(monkeypatch):
+    # Mysql01's CPU readings, on the same rule and series, come first in the readings (sorted
+    # by component) and one is at T too: read with them, the onset would be T - 10.
+    other = [("cpu_high", "Mysql01", "cpu", m, 95.0) for m in (-10, -9, 0)]
+    mine = [("cpu_high", "Tomcat01", "cpu", m, 95.0) for m in (-2, -1, 0)]
+    onset_case(monkeypatch, [("cpu_high", "Tomcat01", "cpu", 0)], other + mine)
+    explainer = RulesExplainer(None, a_calibration(CONTROLS), detector(), version=V3)  # type: ignore[arg-type]
+
+    found = explainer.explain_read(telemetry([], T + WAIT), T)
+
+    assert found[0].component == "Tomcat01"
+    assert {c.time for c in found} == {T - 2 * MINUTE}
+
+
+def test_explain_read_of_v3_reads_the_onset_of_the_first_candidate_component(monkeypatch):
+    # Under D2, one candidate per component: Tomcat01's CPU held from T - 2 ranks first,
+    # apache01's log count drop, from T - 11, second. The onset is Tomcat01's.
+    cpu = [("cpu_high", "Tomcat01", "cpu", m, 95.0) for m in (-2, -1, 0)]
+    count = [("log_count_drop", "apache01", COUNT, m, 0.0) for m in range(-12, 6)]
+    decisions = [("cpu_high", "Tomcat01", "cpu", 0)]
+    decisions += [("log_count_drop", "apache01", COUNT, m) for m in range(-10, 1)]
+    onset_case(monkeypatch, decisions, count + cpu)
+    explainer = RulesExplainer(
+        None,
+        a_calibration(CONTROLS),
+        detector(),  # type: ignore[arg-type]
+        Source.RULES,
+        Design.D2,
+        version=V3,
+    )
+
+    found = explainer.explain_read(telemetry([], T + WAIT), T)
+
+    assert found[0].component == "Tomcat01"
+    assert found[1].component != "Tomcat01"
+    assert {c.time for c in found} == {T - 2 * MINUTE}
+
+
+def test_explain_read_of_v3_without_a_rule_on_the_first_component_keeps_the_trigger(
+    monkeypatch,
+):
+    # A rise of 2 points on Tomcat02: no rule; its family rarer than every control.
+    rows = fs_rows("Tomcat02", [*flat_hour("Tomcat02"), (60, 42.0)])
+    onset_case(monkeypatch, [], [])
+    explainer = RulesExplainer(None, a_calibration(CONTROLS), detector(), version=V3)  # type: ignore[arg-type]
+
+    found = explainer.explain_read(telemetry(rows, T + WAIT), T)
+
+    assert (found[0].component, found[0].reason) == ("Tomcat02", DISK_SPACE)
+    assert {c.time for c in found} == {T}
+
+
+def test_explain_of_v3_reads_the_onset_of_a_rise_from_bronze_up_to_the_read_limit(tmp_path):
+    # A disk space rise on Tomcat03 decides at T + 1 from its low point at T - 3 (onset T - 2);
+    # a rise on Tomcat02 1 ms after the read limit would rank first if it were read.
+    s3 = S3Client.for_directory(tmp_path)
+    late = T + WAIT + timedelta(milliseconds=1)
+    rows = (
+        fs_rows("Tomcat03", [*flat_hour("Tomcat03")[:-3], (-180, 39.0), (-120, 41.0), (60, 47.0)])
+        + fs_rows("Tomcat02", flat_hour("Tomcat02"))
+        + [{**container(late, FS), "cmdb_id": "Tomcat02", "value": 90.0}]
+    )
+    write_bronze(s3, "metric_container", D04, rows)
+    write_bronze(s3, "trace_span", D04, [])
+    write_bronze(s3, "log_service", D04, [])
+    explainer = RulesExplainer(s3, a_calibration(CONTROLS), detector(), version=V3)
+
+    found = explainer.explain(T, T + WAIT)
+
+    assert (found[0].component, found[0].reason) == ("Tomcat03", DISK_SPACE)
+    assert {c.time for c in found} == {T - 2 * MINUTE}
+
+
+def test_explain_read_of_v3_with_the_families_source_keeps_the_trigger():
+    rows = fs_rows("Tomcat02", [*flat_hour("Tomcat02"), (60, 42.0)])
+    explainer = RulesExplainer(
+        None,
+        a_calibration(CONTROLS),
+        detector(),
+        Source.FAMILIES,
+        version=V3,  # type: ignore[arg-type]
+    )
+
+    found = explainer.explain_read(telemetry(rows, T + WAIT), T)
+
+    assert {c.time for c in found} == {T}
+
+
+def test_rules_explainer_v3_needs_the_onset_reach_inside_the_lookback():
+    rules = v4_rules()
+    # v2 needs 1 + 60 + 15 + 15 minutes; v3 15 more for the onset's reach, inside 120.
+    fits = rules.settings.__class__(restart_silence_minutes=74)
+    longer = rules.settings.__class__(restart_silence_minutes=75)
+    of = lambda settings: DetectorRules(  # noqa: E731
+        rules.normal_state, settings, rules.rises, rules.log_share_drop
+    )
+
+    RulesExplainer(None, a_calibration(CONTROLS), detector(of(fits)), version=V3)  # type: ignore[arg-type]
+    RulesExplainer(None, a_calibration(CONTROLS), detector(of(longer)), version=V2)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Lookback 2:00:00: expected at least 2:01:00"):
+        RulesExplainer(None, a_calibration(CONTROLS), detector(of(longer)), version=V3)  # type: ignore[arg-type]
+
+
+def test_rules_explainer_v3_params_are_v2_with_its_onset_reach():
+    v2 = RulesExplainer(None, a_calibration(CONTROLS), detector(), version=V2).params()  # type: ignore[arg-type]
+    v3 = RulesExplainer(None, a_calibration(CONTROLS), detector(), version=V3).params()  # type: ignore[arg-type]
+
+    assert v3 == {**v2, "explainer.name": "rules-v3", "explainer.onset_within_s": 900.0}
+
+
+def test_rules_explainer_v3_names_and_describes_its_onset():
+    explainer = RulesExplainer(None, a_calibration(CONTROLS), detector(), version=V3)  # type: ignore[arg-type]
+    v2 = RulesExplainer(None, a_calibration(CONTROLS), detector(), version=V2)  # type: ignore[arg-type]
+
+    assert explainer.title == "rules-v3 rules D1"
+    assert explainer.estimates_onset and not v2.estimates_onset
+    assert explainer.describe() == v2.describe().replace("rules-v2", "rules-v3") + (
+        "; the time is the onset, the first held reading of the first component's rules (a "
+        "rise: the first reading over its lowest point), at most the trigger and at most 15 min "
+        "before it; the windows are placed from the onset, the judged one up to the onset plus "
+        "the wait"
     )

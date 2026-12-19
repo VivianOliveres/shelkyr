@@ -1,7 +1,8 @@
 """Root-cause scoring (`scoring.root_cause`, `rca-evaluation` rule 9): one incident's ranked
-candidates scored on component, reason and time, each alone and all three together, at top-1
-and top-3; the pool over incidents with counts, shares and the interval by incident; the
-breakdowns per reason and per component; invalid candidates counted, never mapped."""
+candidates scored on component, reason and time, each alone, all three together, and
+component and reason together, at top-1 and top-3; the pool over incidents with counts, shares
+and the interval by incident; the breakdowns per reason and per component; invalid candidates
+counted, never mapped."""
 
 from datetime import timedelta
 
@@ -107,8 +108,38 @@ def test_score_incident_ranks_each_element_by_its_first_right_candidate():
         Element.REASON: 2,
         Element.TIME: 1,
         Element.ALL: None,
+        Element.COMPONENT_REASON: None,
     }
     assert result.correct(Element.REASON, 3) and not result.correct(Element.REASON, 1)
+
+
+def test_score_incident_component_and_reason_together_need_one_candidate_right_on_both():
+    # The second is right on both, its time off; the first is right on component and time.
+    candidates = [
+        right(reason="network latency"),
+        right(time=T0 + timedelta(minutes=3)),
+        right(),
+    ]
+
+    result = score_incident(INCIDENT, candidates)
+
+    assert result.ranks[Element.COMPONENT_REASON] == 2
+    assert result.ranks[Element.ALL] == 3
+    assert not result.correct(Element.COMPONENT_REASON, 1)
+    assert result.correct(Element.COMPONENT_REASON, CANDIDATES)
+
+
+def test_score_incident_component_and_reason_on_two_candidates_are_not_together():
+    result = score_incident(INCIDENT, [right(reason="network latency"), right(component="MG01")])
+
+    assert (result.ranks[Element.COMPONENT], result.ranks[Element.REASON]) == (1, 2)
+    assert result.ranks[Element.COMPONENT_REASON] is None
+
+
+def test_score_incident_all_three_is_right_on_component_and_reason_together_too():
+    result = score_incident(INCIDENT, [right(component="MG01"), right()])
+
+    assert result.ranks[Element.ALL] == result.ranks[Element.COMPONENT_REASON] == 2
 
 
 def test_score_incident_all_three_needs_one_candidate_right_on_each():
@@ -202,6 +233,39 @@ def test_pool_results_counts_each_element_at_each_k_out_of_the_incidents():
     assert m["root_cause.reason_top1_share"] == 0.5
 
 
+def test_pool_results_counts_component_and_reason_together_with_its_share_and_interval():
+    second = Incident(T0 + timedelta(hours=1), "Mysql01", "network latency")
+    late = T0 + timedelta(minutes=5)
+    pooled = pool_results(
+        [
+            score_incident(INCIDENT, [right(time=late)]),  # both at top-1, the time off
+            score_incident(second, [right(time=second.t0), right(time=late, **MYSQL_LATENCY)]),
+            score_incident(INCIDENT, [right(component="MG01")]),
+        ]
+    )
+
+    m = pooled.metrics
+    assert (m["root_cause.component_reason_top1"], m["root_cause.component_reason_top3"]) == (1, 2)
+    assert m["root_cause.component_reason_top3_share"] == 2 / 3
+    expected = bootstrap_ci(
+        lambda _y, s: float(np.mean(s)),
+        np.ones(3),
+        np.asarray([1.0, 1.0, 0.0]),
+        n_resamples=BOOTSTRAP_RESAMPLES,
+        seed=BOOTSTRAP_SEED,
+        confidence=BOOTSTRAP_CONFIDENCE,
+    )
+    interval = (
+        m["root_cause.component_reason_top3_ci_low"],
+        m["root_cause.component_reason_top3_ci_high"],
+    )
+    assert interval == expected
+    assert (m["root_cause.all_top1"], m["root_cause.all_top3"]) == (0, 0)
+
+
+MYSQL_LATENCY = {"component": "Mysql01", "reason": "network latency"}
+
+
 def test_pool_results_counts_candidates_invalid_ones_and_incidents_without_candidate():
     pooled = pool_results(
         [
@@ -239,6 +303,7 @@ def test_pool_results_of_no_incident_leaves_the_shares_undefined_never_zero():
     assert "root_cause.all_top1_ci_low" not in pooled.metrics
     assert pooled.undefined["root_cause.all_top1_share"] == "no incident is scored"
     assert pooled.metrics["root_cause.all_top1"] == 0
+    assert pooled.undefined["root_cause.component_reason_top3_ci_high"] == "no incident is scored"
 
 
 # The breakdowns and the records.
@@ -263,6 +328,8 @@ def test_breakdown_counts_per_reason_and_per_component_the_incidents_and_the_rig
         "time_top3": 2,
         "all_top1": 1,
         "all_top3": 1,
+        "component_reason_top1": 1,
+        "component_reason_top3": 1,
     }
     assert list(tables["component"]) == ["Mysql01", "Tomcat01"]
     assert tables["component"]["Mysql01"]["incidents"] == 1
@@ -282,7 +349,13 @@ def test_result_record_lists_the_label_the_candidates_their_validity_and_the_ran
         "valid": False,
     }
     assert record["candidates"][1]["valid"] is True
-    assert record["ranks"] == {"component": 2, "reason": 2, "time": 2, "all": 2}
+    assert record["ranks"] == {
+        "component": 2,
+        "reason": 2,
+        "time": 2,
+        "all": 2,
+        "component_reason": 2,
+    }
 
 
 def test_scoring_params_name_the_candidates_the_tolerance_and_the_bootstrap():

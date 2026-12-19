@@ -4,7 +4,7 @@ names the reason from a fixed rule table"), behind the `Explainer` contract of
 `scoring.supplied_trigger`: asked at a trigger time T with a read limit R, it reads the
 telemetry available in `[T - LOOKBACK, R]` (`explainer.telemetry`) and nothing else, keeps
 nothing from one call to the next, and gives `CANDIDATES` ranked candidates, each inside the
-closed lists of `scoring.root_cause`, at the time T.
+closed lists of `scoring.root_cause`, at the time T (`rules-v3`: at its onset estimate, below).
 
 Evidence of each component of the closed list, at (T, R):
 - its rules: the rules of the frozen detector (`DETECTOR_EXPERIMENT`, the rule table, the two
@@ -44,11 +44,30 @@ and nothing else, both from the train-day study of 2026-12-18 (scratch `rules-v2
   `LossSplit.spread` is a loss and under it a latency; without them, the Apache errors as in
   v1 (`loss_signs`).
 
-Every value of a version is written in its definition (`V2`), not in a constant a later
+`rules-v3` (`.claude/decisions/architecture.md`, 2026-12-19, "`rules-v3` estimates the onset of
+the incident, states it as the candidate's time and reads from it") is `rules-v2` plus an
+estimate of the onset, from the train-day study of 2026-12-19 (scratch `rules-v3/`), chosen
+with the tuning days in view (its design followed the tuning days' end-to-end misses):
+- The evidence of `rules-v2` at (T, R) names the first component. Its onset (`_onset`) is
+  the earliest start of the held runs of its rules counted in `(T - TRIGGER_LEAD, R]`
+  (`rule_onset`): a rule that decides after N readings beyond its level, from the first of
+  them; a rise, from the first reading over the latest lowest point of the window it is
+  measured from; a reading that stands at the end of the minute it counts, from that minute's
+  start (`Holding`). Never after T, never over `Version.onset_within` before it; T when the
+  first component has no rule.
+- The evidence is then read again with the onset O for the trigger: the rules, the families,
+  the slow calls and the standing test in `(O - TRIGGER_LEAD, O + wait]` and the families'
+  reference before it, as at a trigger at O; the read limit stays R = T + wait, and O + wait
+  is at most R. Every candidate's time is O.
+- A known limit: read again from O, the evidence can rank first another component than the
+  one whose onset O is; the candidates are then that ranking's, still at O. It happened on
+  none of the 84 train triggers (43 at t0, 41 detections matched; 2026-12-19).
+
+Every value of a version is written in its definition (`V2`, `V3`), not in a constant a later
 version could share: a test pins them.
 """
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from enum import StrEnum
@@ -66,14 +85,19 @@ from explainer.calibration import (
     window_scores,
 )
 from explainer.families import CAUSE_FAMILIES, Family, family_points
-from explainer.telemetry import Telemetry, instant, read_telemetry
+from explainer.telemetry import TIME, Telemetry, instant, read_telemetry
 from ml.rule_features import (
     LOG_COUNT_DROP,
     LOG_SHARE_DROP,
+    MINUTE,
+    READINGS,
+    RISE_WITHIN_MINUTES,
     RULE_BY_NAME,
     DetectorRules,
+    Statistic,
     decisions,
     inbound_call_gaps,
+    judged_minutes,
     kpi_filter,
     kpi_readings,
     log_count_decisions,
@@ -81,6 +105,7 @@ from ml.rule_features import (
     log_share_readings,
     restarts,
     rise_decisions,
+    rise_points,
     span_filter,
     trace_readings,
 )
@@ -253,6 +278,8 @@ class Version:
     standing_after: timedelta | None  # a rule whose run started longer before counts for nothing
     loss_split: LossSplit | None
     tuning_in_view: bool
+    # The onset is estimated and read from, at most this long before the trigger.
+    onset_within: timedelta | None = None
 
 
 V1 = Version("rules-v1", None, None, tuning_in_view=False)
@@ -274,7 +301,19 @@ V2 = Version(
     ),
     tuning_in_view=True,
 )
-VERSIONS = {version.name: version for version in (V1, V2)}
+# From the train days (scratch `rules-v3/`, 2026-12-19), then measured once on the tuning days.
+V3 = Version(
+    "rules-v3",
+    standing_after=timedelta(minutes=15),
+    loss_split=LossSplit(slow_gap_ms=1000.0, min_slow_calls=5, spread=3.0),
+    tuning_in_view=True,
+    # The standing test (`standing_after`) is placed at the trigger in the first reading and
+    # at the onset O in the second: there a run counts unless it started over 15 minutes
+    # before O, up to 30 before the trigger. The onset is at most 15 minutes before the
+    # trigger; on train none was over 3, so this bounds what is read and decided nothing there.
+    onset_within=timedelta(minutes=15),
+)
+VERSIONS = {version.name: version for version in (V1, V2, V3)}
 
 
 def loss_signs(evidence: ComponentEvidence, apache_errors: bool, version: Version) -> bool:
@@ -350,20 +389,27 @@ def history_needed(detector: DetectorRules) -> timedelta:
     return TRIGGER_LEAD + max(spans)
 
 
-def detector_decisions(
-    telemetry: Telemetry, levels: pl.DataFrame, detector: DetectorRules
-) -> pl.DataFrame:
-    """`rule`, `component`, `at`: every decision of the detector's rules on `telemetry`
-    (`ml.rule_features`), the levels `levels` (`component`, `series`, `level`)."""
-    container = telemetry.container
-    readings = pl.concat(
+def table_readings(telemetry: Telemetry) -> pl.DataFrame:
+    """The readings of the rule table on `telemetry` (`ml.rule_features.READINGS_SCHEMA`)."""
+    return pl.concat(
         [
-            kpi_readings(container.filter(kpi_filter())),
+            kpi_readings(telemetry.container.filter(kpi_filter())),
             trace_readings(telemetry.spans.filter(span_filter())),
         ]
     ).sort("rule", "component", "series", "at")
+
+
+DECIDED = ["rule", "component", "series", "at"]
+
+
+def detector_decisions(
+    telemetry: Telemetry, levels: pl.DataFrame, detector: DetectorRules
+) -> pl.DataFrame:
+    """`rule`, `component`, `series`, `at`: every decision of the detector's rules on
+    `telemetry` (`ml.rule_features`), the levels `levels` (`component`, `series`, `level`)."""
+    container = telemetry.container
     frames = [
-        decisions(readings, levels, detector.settings, restarts(container)),
+        decisions(table_readings(telemetry), levels, detector.settings, restarts(container)),
         rise_decisions(container, detector.rises),
     ]
     drop = detector.log_share_drop
@@ -372,7 +418,93 @@ def detector_decisions(
     count = detector.log_count_drop
     if count is not None:
         frames.append(log_count_decisions(telemetry.logs, telemetry.spans, count, telemetry.window))
-    return pl.concat([frame.select("rule", "component", "at") for frame in frames])
+    return pl.concat([frame.select(DECIDED) for frame in frames])
+
+
+READ = [*DECIDED, "value"]
+
+
+def decision_readings(telemetry: Telemetry, detector: DetectorRules) -> pl.DataFrame:
+    """`rule`, `component`, `series`, `at`, `value`: every reading a rule of `detector` can
+    decide at on `telemetry`, as `detector_decisions` reads them; for the log count drop, the end
+    of each minute it judges (value 0), on each of its components. Sorted by rule, component,
+    series and time."""
+    frames = [table_readings(telemetry).select(READ)]
+    frames += [
+        rise_points(telemetry.container, rise).select(pl.lit(rise.name).alias("rule"), *READ[1:])
+        for rise in detector.rises
+    ]
+    drop = detector.log_share_drop
+    if drop is not None:
+        frames.append(log_share_readings(telemetry.logs, drop).select(READ))
+    count = detector.log_count_drop
+    if count is not None:
+        ends = pl.DataFrame({"at": judged_minutes(telemetry.window) + MINUTE})
+        components = pl.DataFrame({"component": list(count.components)})
+        frames.append(
+            components.join(ends, how="cross").select(
+                pl.lit(LOG_COUNT_DROP).alias("rule"),
+                "component",
+                pl.lit(count.series).alias("series"),
+                pl.col("at").cast(TIME),
+                pl.lit(0.0).alias("value"),
+            )
+        )
+    return pl.concat(frames).sort("rule", "component", "series", "at")
+
+
+@dataclass(frozen=True)
+class Holding:
+    """How a rule comes to decide, read back to the start of its run (`rule_onset`)."""
+
+    readings: int  # it decides at the last of this many readings beyond its level; 1: at one
+    rise_within: timedelta | None  # a rise: the window its lowest point is taken from
+    minute_end: bool  # its readings stand at the end of the minute they count
+
+
+def holding(rule: str, detector: DetectorRules) -> Holding:
+    """How `rule`, a rule of `detector` (`ml.rule_features`), decides. Raises `ValueError`
+    for a rule it does not hold."""
+    spec = RULE_BY_NAME.get(rule)
+    if spec is not None and spec.statistic is Statistic.RISE:
+        return Holding(1, timedelta(minutes=RISE_WITHIN_MINUTES), minute_end=False)
+    if spec is not None:
+        return Holding(READINGS, None, minute_end=spec.reads_traces)
+    rise = next((rise for rise in detector.rises if rise.name == rule), None)
+    if rise is not None:
+        return Holding(1, timedelta(minutes=rise.within_minutes), minute_end=False)
+    drop = detector.log_share_drop
+    if rule == LOG_SHARE_DROP and drop is not None:
+        return Holding(drop.hold_readings, None, minute_end=True)
+    if rule == LOG_COUNT_DROP and detector.log_count_drop is not None:
+        return Holding(1, None, minute_end=True)
+    raise ValueError(f"Rule {rule!r}: expected a rule of {detector.normal_state}'s detector")
+
+
+def rule_onset(
+    kind: Holding,
+    readings: Sequence[tuple[datetime, float]],
+    decided: Collection[datetime],
+    first: datetime,
+) -> datetime:
+    """Where the run of one series' decision `first` started: `readings` are its (time,
+    value), in order, `decided` the times of its decisions. The streak of decided readings
+    `first` belongs to is walked back to its first; a rise then starts at the first reading over
+    the latest lowest point of its window before it, any other rule at the first of the
+    `kind.readings` readings it held, less a minute when they stand at its end."""
+    times = [time for time, _ in readings]
+    values = [value for _, value in readings]
+    i = times.index(first)
+    while i > 0 and times[i - 1] in decided:
+        i -= 1
+    if kind.rise_within is not None:
+        since = times[i] - kind.rise_within
+        window = [j for j in range(i) if times[j] >= since]
+        low = min((values[j] for j in window), default=None)
+        latest = max((j for j in window if values[j] == low), default=i - 1)
+        return times[latest + 1]
+    start = times[max(i - (kind.readings - 1), 0)]
+    return start - MINUTE if kind.minute_end else start
 
 
 def slow_call_spreads(
@@ -466,6 +598,9 @@ class RulesExplainer:
         if self.version.standing_after is not None:
             # A run's onset is seen when a quiet period before it is read too.
             needed += self.version.standing_after + self.detector.quiet
+        if self.version.onset_within is not None:
+            # Every window is read from the onset, up to this long before the trigger.
+            needed += self.version.onset_within
         if LOOKBACK < needed:
             raise ValueError(
                 f"Lookback {LOOKBACK}: expected at least {needed}, the history the "
@@ -481,6 +616,11 @@ class RulesExplainer:
         return f"{self.name} {self.source.value} {self.design.value}"
 
     @property
+    def estimates_onset(self) -> bool:
+        """Its candidates' time is its estimate of the onset, not the trigger time."""
+        return self.version.onset_within is not None
+
+    @property
     def fitted_on(self) -> tuple[date, ...]:
         """The days its normal states were fitted on, sorted."""
         return tuple(sorted({*self.calibration.fitted_on, *self.detector.levels_fitted_on}))
@@ -491,21 +631,42 @@ class RulesExplainer:
         return self.explain_read(telemetry, trigger_time)
 
     def explain_read(self, telemetry: Telemetry, trigger_time: datetime) -> tuple[Candidate, ...]:
-        """The candidates from `telemetry`, read up to its end, the read limit."""
-        read_until = telemetry.end
-        wait_s = wait_seconds(trigger_time, read_until)
+        """The candidates from `telemetry`, read up to its end, the read limit, at the trigger
+        time; for a version with an onset estimate, at the onset (the module docstring)."""
+        read = (trigger_time, telemetry.end)
         points = family_points(telemetry, self.calibration.counters)
-        judged = self.calibration.judge(window_scores(points, trigger_time, read_until), wait_s)
-        split = self.version.loss_split
-        spreads = (
-            {}
-            if split is None
-            else slow_call_spreads(telemetry.spans, trigger_time, read_until, split)
+        reach = self.version.onset_within
+        if reach is None:
+            fired = self._fired(telemetry, trigger_time)
+            return _at(self._pairs(telemetry, points, fired, read), trigger_time)
+        decided = self._decisions(telemetry)
+        judged = self._judged(decided, read)
+        first, _ = self._pairs(telemetry, points, _by_component(judged), read)[0]
+        mine = judged.filter(pl.col("component") == first)
+        earliest = self._onset(telemetry, mine, decided, trigger_time)
+        onset = min(max(earliest, trigger_time - reach), trigger_time)
+        again = (onset, onset + (telemetry.end - trigger_time))
+        fired = _by_component(self._judged(decided, again))
+        return _at(self._pairs(telemetry, points, fired, again), onset)
+
+    def _pairs(
+        self,
+        telemetry: Telemetry,
+        points: pl.DataFrame,
+        fired: Mapping[str, frozenset[str]],
+        read: tuple[datetime, datetime],
+    ) -> list[tuple[str, str]]:
+        """The ranked (component, reason) with the trigger and the end of the judged window
+        `read`, the rules `fired` per component and the families' `points`; judged against the
+        controls of the wait `read` spans, the same at the trigger and at the onset."""
+        anchor, end = read
+        judged = self.calibration.judge(
+            window_scores(points, anchor, end), wait_seconds(anchor, end)
         )
-        fired = self._fired(telemetry, trigger_time)
+        split = self.version.loss_split
+        spreads = {} if split is None else slow_call_spreads(telemetry.spans, anchor, end, split)
         evidence, apache_errors = component_evidence(judged, fired, spreads)
-        pairs = candidate_pairs(evidence, apache_errors, self.design, self.version)
-        return tuple(Candidate(component, reason, trigger_time) for component, reason in pairs)
+        return candidate_pairs(evidence, apache_errors, self.design, self.version)
 
     def _fired(self, telemetry: Telemetry, trigger_time: datetime) -> dict[str, frozenset[str]]:
         """Per component, the rules that decided in `(T - TRIGGER_LEAD, read limit]`, but for
@@ -513,18 +674,63 @@ class RulesExplainer:
         if self.source is Source.FAMILIES:
             return {}
         decided = detector_decisions(telemetry, self.detector.levels, self.detector.rules)
+        return _by_component(self._judged(decided, (trigger_time, telemetry.end)))
+
+    def _decisions(self, telemetry: Telemetry) -> pl.DataFrame:
+        """The detector's decisions on `telemetry` (`detector_decisions`); none for the
+        `FAMILIES` source."""
+        if self.source is Source.FAMILIES:
+            schema = {"rule": pl.String, "component": pl.String, "series": pl.String, "at": TIME}
+            return pl.DataFrame(schema=schema)
+        return detector_decisions(telemetry, self.detector.levels, self.detector.rules)
+
+    def _judged(self, decided: pl.DataFrame, read: tuple[datetime, datetime]) -> pl.DataFrame:
+        """The decisions of `decided` in `(T - TRIGGER_LEAD, R]`, `read` being (T, R), but for
+        the standing ones of the version (`standing_rules`)."""
+        trigger_time, read_until = read
         after = pl.col("at") > instant(trigger_time - TRIGGER_LEAD)
-        inside = decided.filter(after & (pl.col("at") <= instant(telemetry.end)))
+        inside = decided.filter(after & (pl.col("at") <= instant(read_until)))
         standing = self.version.standing_after
-        if standing is not None:
-            read = (trigger_time, telemetry.end)
-            dropped = standing_rules(decided, read, self.detector.quiet, standing)
-            is_standing = pl.struct("component", "rule").is_in(
-                [{"component": c, "rule": r} for c, r in dropped]
+        if standing is None:
+            return inside
+        dropped = standing_rules(decided, read, self.detector.quiet, standing)
+        is_standing = pl.struct("component", "rule").is_in(
+            [{"component": c, "rule": r} for c, r in dropped]
+        )
+        return inside.filter(~is_standing)
+
+    def _onset(
+        self,
+        telemetry: Telemetry,
+        mine: pl.DataFrame,
+        decided: pl.DataFrame,
+        trigger_time: datetime,
+    ) -> datetime:
+        """The earliest start of the runs of the first component's decisions `mine` (`_judged`),
+        each read back on its series' readings and its decisions in `decided`; the trigger time
+        when `mine` is empty. `explain_read` bounds it to `onset_within` before the trigger and
+        never after it (the module docstring)."""
+        if mine.is_empty():
+            return trigger_time
+        readings = decision_readings(telemetry, self.detector.rules)
+        firsts = mine.group_by("rule", "component", "series").agg(pl.col("at").min())
+        onsets = []
+        for rule, component, series, first in firsts.iter_rows():
+            key = (
+                (pl.col("rule") == rule)
+                & (pl.col("component") == component)
+                & (pl.col("series") == series)
             )
-            inside = inside.filter(~is_standing)
-        grouped = inside.group_by("component").agg(pl.col("rule").unique())
-        return {component: frozenset(rules) for component, rules in grouped.iter_rows()}
+            own = readings.filter(key)
+            onsets.append(
+                rule_onset(
+                    holding(rule, self.detector.rules),
+                    list(own.select("at", "value").iter_rows()),
+                    set(decided.filter(key)["at"].to_list()),
+                    first,
+                )
+            )
+        return min(onsets)
 
     def params(self) -> dict[str, Any]:
         """What it is, as MLflow params."""
@@ -556,6 +762,8 @@ class RulesExplainer:
             params["explainer.slow_gap_ms"] = split.slow_gap_ms
             params["explainer.min_slow_calls"] = split.min_slow_calls
             params["explainer.loss_spread"] = split.spread
+        if version.onset_within is not None:
+            params["explainer.onset_within_s"] = version.onset_within.total_seconds()
         return params
 
     def describe(self) -> str:
@@ -588,7 +796,25 @@ class RulesExplainer:
                 f"{split.slow_gap_ms:.0f} ms ({split.min_slow_calls} or more; a loss at "
                 f"{split.spread} or over), else by the Apache errors"
             )
+        if version.onset_within is not None:
+            reach = version.onset_within.total_seconds() / 60
+            text += (
+                "; the time is the onset, the first held reading of the first component's rules "
+                "(a rise: the first reading over its lowest point), at most the trigger and at "
+                f"most {reach:.0f} min before it; the windows are placed from the onset, the "
+                "judged one up to the onset plus the wait"
+            )
         return text
+
+
+def _by_component(judged: pl.DataFrame) -> dict[str, frozenset[str]]:
+    """Per component, the rules of `judged` decisions."""
+    grouped = judged.group_by("component").agg(pl.col("rule").unique())
+    return {component: frozenset(rules) for component, rules in grouped.iter_rows()}
+
+
+def _at(pairs: Sequence[tuple[str, str]], time: datetime) -> tuple[Candidate, ...]:
+    return tuple(Candidate(component, reason, time) for component, reason in pairs)
 
 
 def _days(days: Sequence[date]) -> str:

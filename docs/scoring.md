@@ -203,7 +203,9 @@ trigger is supplied at its t0, carrying the time and nothing else. The explainer
 telemetry up to the trigger time plus a wait and gives at most three ranked candidates
 (component, reason, time). A candidate is right on the component and on the reason when it
 equals the label, and on the time when it lies within one minute of t0. The table gives each
-element alone and all three on one candidate, at top-1 and top-3, as counts out of the
+element alone, all three on one candidate, and component and reason together on one candidate
+whatever its time (`comp+reason`, metric `root_cause.component_reason_top<k>`, added on
+2026-12-19: runs logged before it lack the metric), at top-1 and top-3, as counts out of the
 incidents, with a 95% bootstrap interval resampled by incident (the seed and resamples of the
 detection rate). A component or reason off the closed lists of the module is invalid: it is
 counted and is right on nothing, never mapped to the nearest value. The triggers are
@@ -613,12 +615,213 @@ The median shift gives the same 23/41 with the median of the other three train d
 one day out). The last row was chosen after reading the train errors, so it is in-sample
 twice over. A rise is measured from the lowest point of its 5-minute window, which is often the
 window's first minute, too early. Any of them leaves `rules-v2` unchanged in what it names: only
-the time element moves.
+the time element moves. The owner chose to apply one, with the windows moved to it: `rules-v3`,
+below.
 
 **Open for the owner** (the entry's "Open"): adopting a dismissal rule (none recommended);
 the candidate's time as an onset estimate; and where the read window sits after a
 detection. A window anchored at the estimated onset rather than at the detection would read
 what the supplied stage read near t0, and 7 of the 9 lost incidents come from the window.
+
+### `rules-v3`, measured on 2026-12-19
+
+The owner's decision of 2026-12-19 (`.claude/decisions/architecture.md`, "`rules-v3` estimates
+the onset of the incident, states it as the candidate's time and reads from it"). `rules-v3`
+is `rules-v2` plus an estimate of the onset (`pipelines/src/explainer/rules.py`, `V3`);
+`rules-v1` and `rules-v2` are unchanged and still run. The explainer dismisses nothing, so
+the two detection rows end to end are equal, and equal to those of `rules-v2` above.
+
+**The estimate.** At a trigger T read up to R = T + 300 s, the evidence of `rules-v2` names
+the first component. Its onset is the earliest start of the runs of its rules that decided in
+(T − 60 s, R], standing ones excepted. A run's start comes from how the rule decides
+(`Holding`, `rule_onset`):
+
+- a value rule decides at the third reading in a row beyond its level, so its run starts at
+  the first of the three;
+- a reading that stands at the end of the minute it counts (the trace rules, the log share
+  drop, the log count drop) starts at that minute's start;
+- a rise is measured from the lowest point of the 5 minutes before it, so its run starts at
+  the first reading over the latest such lowest point.
+
+The decision is first walked back along the readings that decided in a row. The onset is never
+after T and never over 15 minutes before it (`onset_within`: a run that started earlier is
+standing). When the first component has no rule, the onset is T. It uses the telemetry known
+at R and the trigger's time, nothing else: no label and nothing from the detection but its
+time.
+
+**Where it reads from.** The evidence is read again with the onset O in place of T: the rules,
+the families, the slow calls and the standing test in (O − 60 s, O + 300 s], and the families'
+reference in [O − 60 min, O − 60 s]. The read limit stays R, and O + 300 s is at most R. The
+judged window ends at O + 300 s, not at R: the controls of the calibration were scored on
+windows of exactly that length, and on train the read limit as the end puts the recovery
+back in the window (Tomcat03 on 03-06 06:46 UTC is named packet loss again, below). Every
+candidate's time is O.
+
+A known limit: read again from O, the evidence can rank first another component than the one
+whose onset O is, and the candidates are then that ranking's, still at O. It happened on none
+of the 84 train triggers (43 at t0, 41 matched detections); the code leaves it as it is
+(`explainer/rules.py`, module docstring).
+
+**The train study** (scratch `rules-v3/onset_raw.py`, `onset_forms.py`, `onset_pass2.py`; train
+days only, in-sample; times in UTC; error = estimate − t0, end to end on the 41 detected train
+incidents; at a trigger at t0 on the 43 train incidents, how often the estimate moves the
+onset off t0):
+
+| estimate | end to end: within 1 min | median error | 10th to 90th percentile | min, max | at t0: moved | at t0: within 1 min |
+|---|---|---|---|---|---|---|
+| detection time (`rules-v2`) | 8/41 | 180 s | 1 to 396 s | 0, 480 s | 0/43 | 43/43 |
+| first decision of the first component in the window | 10/41 | 180 s | 0 to 396 s | 0, 480 s | 0/43 | 43/43 |
+| run start, a rise at its earliest lowest point | 23/41 | 0 s | −240 to 216 s | −300, 360 s | 13/43 | 32/43 |
+| run start, a rise at its latest lowest point | 29/41 | 60 s | −120 to 216 s | −240, 360 s | 11/43 | 38/43 |
+| run start, a rise at the first reading over its latest lowest point | 29/41 | 60 s | 0 to 216 s | −120, 360 s | 2/43 | 42/43 |
+| the same, a minute-end reading from its minute's start (**kept**; from the `rules-v3` train runs below) | 29/41 | 0 s | 0 to 216 s | −120, 360 s | 2/43 | 42/43 |
+| detection time − 180 s, the median train delay | 23/41 | 0 s | −179 to 216 s | −180, 300 s | 43/43 | 0/43 |
+
+The fixed shift is the only fitted constant. Fitted on each three train days and applied to the
+fourth (leave one day out), it is 180 s every time and gives the same 23/41. It moves every
+trigger at t0 by 3 minutes, so it is not sensible at the supplied stage. The kept form has no
+fitted value. It and the row above it differ only on the minute-end readings (a median error
+of 0 s against 60 s, both within the tolerance), and the windows placed from them differ on
+one incident: with the onset taken at the minute's start, the judged window of Tomcat03 on
+03-06 06:46 ends a minute earlier and it is named latency, not packet loss. That is in-sample
+and rests on one incident; the reason for the form is how a trace reading is stamped. The rule
+of the first component that decided first, or the earliest of its rules, give the same onsets
+on train.
+
+**The two choices rest on the same incident.** The minute's start and the judged window's end
+(below) are not two pieces of evidence: Tomcat03 on 03-06 06:46 is right only with both. With
+both, 39 of 41 are right on component and reason end to end; with either one alone, 38; with
+neither, 38. Each choice has a reason of its own (how a trace reading is stamped; the length
+of the windows the calibration was scored on), but on train the data decided them together,
+on one incident.
+
+The kept form at t0 moves 2 of 43 train triggers: Redis02's CPU on 03-03 23:01 by 60 s (still
+within the tolerance), and IG02's disk space on 03-06 07:19 by 120 s, a rise from a low point
+3 minutes before t0.
+
+The window's end, on train, component and reason together right first (the windows placed from
+the kept onset, scratch `rules-v3/onset_pass2.py`, which reproduces `rules-v2`'s logged
+candidates on all 84 train triggers):
+
+| onset | judged window up to | end to end (41 detected) | at t0 (43) |
+|---|---|---|---|
+| the detection time (`rules-v2`) | the read limit | 36 | 37 |
+| kept form | onset + 300 s (**kept**) | 39 | 37 |
+| kept form | the read limit | 38 | 37 |
+| the row above it in the first table (minute-end readings not moved) | onset + 300 s | 38 | 37 |
+| the row above it in the first table (minute-end readings not moved) | the read limit | 38 | 37 |
+
+The design above was fixed on the train days, then each stage was scored once on the tuning
+days; nothing of `rules-v3` was changed after (the sha256 of the explainer's files, taken
+before the tuning runs, still matched after them).
+
+**Results.** Source `rules`, design D1, calibration `family-calibration-train-v2`, wait 300 s.
+Counts with their 95% bootstrap interval resampled by incident, at top-1 / top-3; MLflow
+experiment `explainer-result`. Train is in-sample (the rules and the estimate were written on
+it). The tuning numbers are chosen ones: `rules-v3` was designed after reading the tuning days'
+end-to-end misses, and the detector's rules were designed with those days in view; the eval
+days, not read, are the clean measure. The `rules-v2` train rows are runs of the current code,
+equal incident by incident (times included) to the runs cited above (`09074d45`, `6c9ba494`; 0
+of 43 differ at each stage). The `comp+reason` of the `rules-v2` tuning rows, logged before that
+element existed, is recomputed by `scoring.root_cause` from their logged candidates (scratch
+`rules-v3/pool_from_artifact.py`, which reproduces every logged metric of the eight runs).
+
+Supplied trigger at t0, every incident:
+
+| days | version | component | reason | time | all three | comp+reason | MLflow run |
+|---|---|---|---|---|---|---|---|
+| train (43) | rules-v2 | 41 [0.88, 1.00] / 41 | 37 [0.74, 0.95] / 40 | 43 [1.00, 1.00] / 43 | 37 [0.74, 0.95] / 39 | 37 [0.74, 0.95] / 39 [0.81, 0.98] | `b7eb8854c2c24ee1a5f937abcc7857f9` |
+| train (43) | rules-v3 | 41 [0.88, 1.00] / 41 | 37 [0.74, 0.95] / 40 | 42 [0.93, 1.00] / 42 | 36 [0.72, 0.93] / 38 | 37 [0.74, 0.95] / 39 [0.81, 0.98] | `6b6c3d000c7d4248bd91055c83865955` |
+| tuning (50) | rules-v2 | 47 [0.86, 1.00] / 49 | 45 [0.82, 0.98] / 49 | 50 [1.00, 1.00] / 50 | 43 [0.76, 0.94] / 48 | 43 [0.76, 0.94] / 48 [0.90, 1.00] | `02fb42e522d1498dbdc5fce315aeac47` |
+| tuning (50) | rules-v3 | 47 [0.86, 1.00] / 49 | 45 [0.82, 0.98] / 49 | 47 [0.86, 1.00] / 47 | 41 [0.72, 0.92] / 45 | 43 [0.76, 0.94] / 48 [0.90, 1.00] | `f4049829fd8a4f28acc42ac68fbf0f71` |
+
+End to end, on the detections of `rule-levels-v4`, every incident (an undetected one has no
+candidate):
+
+| days | version | component | reason | time | all three | comp+reason | MLflow run |
+|---|---|---|---|---|---|---|---|
+| train (43) | rules-v2 | 41 [0.88, 1.00] / 41 | 36 [0.72, 0.95] / 41 | 8 [0.07, 0.30] / 8 | 7 [0.05, 0.26] / 8 | 36 [0.72, 0.95] / 41 [0.88, 1.00] | `9f07e7ae7a9349c590fb93398442f439` |
+| train (43) | rules-v3 | 41 [0.88, 1.00] / 41 | 39 [0.81, 0.98] / 41 | 29 [0.53, 0.81] / 29 | 28 [0.51, 0.79] / 29 | 39 [0.81, 0.98] / 41 [0.88, 1.00] | `c63ffdf468d1431aa4a1bc5d8df0528a` |
+| tuning (50) | rules-v2 | 46 [0.84, 0.98] / 46 | 38 [0.62, 0.88] / 46 | 6 [0.04, 0.22] / 6 | 6 [0.04, 0.22] / 6 | 38 [0.62, 0.88] / 46 [0.84, 0.98] | `76dbb50e2db94c85903b083bd0fdc535` |
+| tuning (50) | rules-v3 | 46 [0.84, 0.98] / 46 | 42 [0.74, 0.94] / 46 | 35 [0.56, 0.82] / 35 | 31 [0.48, 0.76] / 35 | 42 [0.74, 0.94] / 46 [0.84, 0.98] | `e4bff0c56c994974b0a70a006103d5dc` |
+
+Over the detected incidents only (41 train, 46 tuning), `rules-v3` end to end: comp+reason
+39/41 [0.88, 1.00] and 42/46 [0.83, 0.98] at top-1; time 29/41 [0.56, 0.85] and 35/46 [0.63,
+0.89]; all three 28/41 [0.54, 0.83] and 31/46 [0.52, 0.80]. The onset error end to end
+(candidate time − t0, detected incidents): train median 0 s, 10th to 90th percentile 0 to 216 s,
+−120 to 360 s; tuning median 0 s, −18 to 120 s, −180 to 240 s. The detection rows of the
+`rules-v3` end-to-end runs equal those of `rules-v2` (NAB 70.17 train, 83.81 tuning; 20 and 7
+false positives; on 2021-03-05, 10 over 22.92 h).
+
+- **End to end, the gain on comp+reason is inside the intervals**: 36 to 39 of 43 on train and 38
+  to 42 of 50 on tuning, each count inside the other's interval. It is the 7 incidents read one
+  by one below, not a measured improvement. The time element moves far outside them (8 to 29,
+  6 to 35): that is what the estimate was built for.
+- **The target is every incident with the right component and reason, on time.** End to end on
+  tuning, `rules-v3` is 8 short of it on component and reason and 19 short on all three.
+
+**What changed, per incident** (scratch `rules-v3/changes.py`; times in UTC). No incident gets
+worse on component, reason or comp+reason, at either k, at either stage, on either role.
+
+- End to end, better on comp+reason, 3 of 43 on train and 4 of 50 on tuning. These are the 7
+  incidents lost to the position of the windows (above), all recovered:
+  - 3 latencies read as packet loss: Tomcat03 03-06 06:46 (train), Tomcat01 03-09 03:20 and
+    03-10 08:42 (tuning). The judged window now ends 5 minutes after an onset near t0,
+    before the 58 to 84 slow calls of the recovery become known (about 5 minutes after t0,
+    above).
+  - 3 OOMs of Tomcat02 read as high memory: 03-06 19:59 (train), 03-09 08:23 and 03-10 09:51
+    (tuning). Their onsets are at most 2 minutes after t0, so at most one minute of the GC
+    log burst (from about t0 + 1 min) falls in the reference instead of 2 or 3. The GC family
+    is abnormal again, and the memory rise names an OOM.
+  - 1 packet loss read as latency: MG02 03-06 16:32 (train). The slow calls of t0's minute are
+    back in the window, enough for the spread.
+- Time, better end to end on 22 of 43 train and 30 of 50 tuning incidents; worse on 1 at each
+  role: IG02 disk space 03-06 07:19 (train) and apache02 disk I/O 03-10 07:43 (tuning), both
+  detected at t0. The onset is 120 s before t0: IG02's disk space rise has its latest low
+  point 3 minutes before t0, and apache02's first-component run starts 2 minutes before it.
+- At the supplied stage, worse on time only: 1 of 43 on train (IG02, above) and 3 of 50 on
+  tuning. These are apache02 disk I/O 03-10 07:43 (120 s early), Tomcat04 memory 03-09 15:53
+  (180 s early) and Tomcat04 CPU 03-09 01:57 (180 s early; its first component is IG02, wrong
+  under `rules-v2` too, whose run starts 3 minutes before t0). All three loses 1 on train (at
+  top-1 and top-3), and 2 at top-1 and 3 at top-3 on tuning. The onset moves off t0 on 2 of 43
+  train triggers (60 and 120 s) and 5 of 50 tuning ones (60, 60, 120, 180, 180 s), always
+  earlier.
+- The third candidate changes on 18 train incidents end to end. The second component is ranked
+  again on the windows of the onset. No incident gains or loses an element through it.
+
+**The remaining misses** (rule 13), end to end, `rules-v3`, component and reason together at
+top-1:
+
+- train, 4 of 43. Not detected: Mysql02 memory 03-03 18:45, Tomcat03 disk I/O 03-04 11:49.
+  Wrong reason: MG01 OOM 03-04 14:00 named high JVM CPU load, and apache02 packet loss 03-06
+  10:52 named latency.
+- tuning, 8 of 50. Not detected: apache02 packet loss 03-09 00:13 and 03-12 15:33, IG02 packet
+  loss 03-09 01:18, Mysql01 memory 03-12 02:12. Wrong reason, packet loss named latency:
+  apache01 03-09 12:25, apache02 03-10 07:02 and 03-12 08:26, MG02 03-12 06:03 (tight slow calls,
+  q90 / q10 1.13).
+
+What they share: 8 of the 12 are packet losses, 7 of them on components without inbound
+spans (the Apaches, an IG), where neither the slow calls nor the Apache errors give a reading
+on these days. The rest are MySQL memory (2, undetected), a disk I/O on Tomcat03 (undetected)
+and an OOM named high JVM CPU load. The 6 undetected are the detector's misses. The 6 wrong
+reasons are wrong at the supplied stage too, under both versions. The estimate added no miss
+on component and reason, and removed the 7 that the position of the windows made.
+
+The time misses of detected incidents with the right component and reason: 11 of 39 on train
+and 11 of 42 on tuning. On tuning:
+
+- 6 disk I/O incidents, the onset 120 to 240 s after t0; on 4 of them the onset is the
+  detection time itself.
+- 3 CPU incidents, the onset 120 to 180 s after t0: the first of the 3 held readings comes
+  that late.
+- 2 early: Tomcat04 memory (180 s) and apache02 disk I/O (120 s).
+
+On train: 3 memory incidents (120 to 360 s late), 3 CPU (120 s), 2 disk I/O on Tomcat01 (120 s,
+at the detection time), Tomcat02's OOM (120 s), Tomcat02's latency of 03-04 11:22 (300 s,
+detected 8 minutes after t0), and IG02's disk space (120 s early). The estimate places the
+onset where the rule's own evidence starts. Where a series moves for minutes before it holds
+beyond its level, that is after t0. Where a rise is measured from a low point before t0, it is
+before t0.
 
 ## Sources
 

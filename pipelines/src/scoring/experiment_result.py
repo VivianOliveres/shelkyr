@@ -390,6 +390,12 @@ def render_table(result: ExperimentResult) -> str:
         "",
         *metric_lines(result.pooled),
     ]
+    quiet = [run for run in result.runs if not run.score.outcomes]
+    if quiet:
+        rows = [
+            false_positive_row(pool_scores([run.score for run in quiet]), "false positives / hour")
+        ]
+        lines += ["", no_incident_heading(quiet), *table_lines("metric", rows)]
     breakdown = breakdown_record(result.pooled)
     for key in ("reason", "component"):
         lines += ["", f"{key:<24} {'incidents':>9} {'detected':>9} {'missed':>9}"]
@@ -517,6 +523,16 @@ def false_positive_row(pooled: PooledScore, name: str) -> tuple[str, str, str]:
         f"{m['detection.false_positives']:.0f} over {m['detection.normal_period_hours']:.2f} "
         f"h of normal period, {m['detection.replayed_hours']:.2f} h replayed, "
         f"{m['detection.excluded_hours']:.2f} h excluded",
+    )
+
+
+def no_incident_heading(runs: Sequence[ScenarioRun]) -> str:
+    """The heading of the false positives of the scenarios without incident, `runs`, apart
+    from the pool (rule 6: a day without incident has almost no traffic, so its rate is not
+    that of a busy day)."""
+    return (
+        "False positives of the scenarios without incident: "
+        f"{', '.join(run.scenario.name for run in runs)}"
     )
 
 

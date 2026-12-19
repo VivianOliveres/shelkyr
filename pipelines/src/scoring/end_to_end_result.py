@@ -71,6 +71,7 @@ from scoring.experiment_result import (
     breakdown_record,
     false_positive_row,
     metric_lines,
+    no_incident_heading,
     table_lines,
     versions_text,
 )
@@ -88,6 +89,8 @@ from scoring.explainer_result import (
     explainer_or_constant,
     load_rules_explainer,
     parse_request,
+    time_line,
+    time_tags,
 )
 from scoring.replay_run import MISSING_LABEL_DAYS_TAG
 from scoring.root_cause import RootCauseScore, breakdown, result_record
@@ -251,6 +254,7 @@ def _tags(result: EndToEndResult) -> dict[str, str]:
         "detector_experiment_name": detector.name,
         "detector_experiment_id": detector.experiment_id,
         "time_given_by_trigger": "false",
+        **time_tags(result.explainer),
     }
 
 
@@ -370,7 +374,7 @@ def render_table(result: EndToEndResult) -> str:
             f"{roles_line(result.listed)}. Stage: {STAGE} of {detector.experiment.name}, wait "
             f"{result.wait.total_seconds():.0f} s",
             result.explainer.describe(),
-            f"TIME FROM THE DETECTION: {TIME_NOTE}",
+            time_line(result.explainer, f"TIME FROM THE DETECTION: {TIME_NOTE}"),
             *caveat_lines(result.explainer, result.scored_days),
             f"Detector {detector.experiment.name} ({detector.experiment.experiment_id}), "
             f"{len(detector.runs)} scenario(s): "
@@ -403,19 +407,18 @@ def detection_lines(result: EndToEndResult) -> list[str]:
         *metric_lines(result.after_dismissal),
     ]
     quiet = [
-        (run.scenario.name, run.score, after)
+        (run, after)
         for run, after in zip(result.detector.runs, result.after_runs, strict=True)
         if not run.score.outcomes
     ]
     if quiet:
-        names = ", ".join(name for name, _, _ in quiet)
         rows = [
-            false_positive_row(pool_scores([score for _, score, _ in quiet]), "every detection"),
-            false_positive_row(pool_scores([after for _, _, after in quiet]), "dismissed removed"),
+            false_positive_row(pool_scores([run.score for run, _ in quiet]), "every detection"),
+            false_positive_row(pool_scores([after for _, after in quiet]), "dismissed removed"),
         ]
         lines += [
             "",
-            f"False positives of the scenarios without incident: {names}",
+            no_incident_heading([run for run, _ in quiet]),
             *table_lines("detection row", rows),
         ]
     return lines

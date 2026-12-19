@@ -761,6 +761,10 @@ class LogCountDrop:
         if problems:
             raise ValueError(f"log_count_drop: {'; '.join(problems)}")
 
+    @property
+    def series(self) -> str:
+        return f"log_count:{self.log_name}"
+
     @classmethod
     def of_table(cls, table: object) -> "LogCountDrop":
         """From `[detector.log_count_drop]`; `ValueError` naming a key or a value refused."""
@@ -873,7 +877,7 @@ def log_count_decisions(
             pl.lit(LOG_COUNT_DROP).alias("rule"),
             pl.lit(drop.family).alias("family"),
             "component",
-            pl.lit(f"log_count:{drop.log_name}").alias("series"),
+            pl.lit(drop.series).alias("series"),
             (pl.col("minute") + MINUTE).alias("at"),
         )
         .sort("at", "component")
@@ -943,24 +947,30 @@ def rises_of(section: object) -> tuple[Rise, ...]:
     return tuple(rules)
 
 
+def rise_points(points: pl.DataFrame, rise: Rise) -> pl.DataFrame:
+    """The points `rise` reads in container rows (`cmdb_id`, `kpi_name`, `value`,
+    `available_time`): `component`, `series`, `at`, `value`, finite, the first of equal times,
+    sorted by component, series and time."""
+    return (
+        points.filter(pl.col("value").is_finite() & pl.col("kpi_name").str.ends_with(rise.suffix))
+        .select(
+            pl.col("cmdb_id").alias("component"),
+            pl.col("kpi_name").alias("series"),
+            pl.col("available_time").cast(TIME).alias("at"),
+            pl.col("value").cast(pl.Float64),
+        )
+        .sort("component", "series", "at", maintain_order=True)
+        .unique(["component", "series", "at"], keep="first", maintain_order=True)
+    )
+
+
 def rise_decisions(points: pl.DataFrame, rises: Sequence[Rise]) -> pl.DataFrame:
     """The decisions of the rise rules on container rows (`cmdb_id`, `kpi_name`, `value`,
     `available_time`): `rule` (`Rise.name`), `family`, `component`, `series`, `at` and `rise`,
     one row per point that decides, sorted by time, rule, component and series."""
-    finite = points.filter(pl.col("value").is_finite())
     frames = []
     for rise in rises:
-        series = (
-            finite.filter(pl.col("kpi_name").str.ends_with(rise.suffix))
-            .select(
-                pl.col("cmdb_id").alias("component"),
-                pl.col("kpi_name").alias("series"),
-                pl.col("available_time").cast(TIME).alias("at"),
-                pl.col("value").cast(pl.Float64),
-            )
-            .sort("component", "series", "at", maintain_order=True)
-            .unique(["component", "series", "at"], keep="first", maintain_order=True)
-        )
+        series = rise_points(points, rise)
         lowest = (
             pl.col("value")
             .rolling_min_by("at", timedelta(minutes=rise.within_minutes), closed="left")

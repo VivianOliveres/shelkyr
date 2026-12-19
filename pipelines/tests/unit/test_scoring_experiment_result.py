@@ -815,3 +815,58 @@ def test_render_table_of_a_window_without_normal_period_says_the_rate_is_undefin
         "1 excluded"
     ) in table
     assert runs_record(result)[0]["counts"]["excluded"] == 1
+
+
+# The day without incident (rule 6).
+
+D05 = date(2021, 3, 5)
+NO_INCIDENT = Scenario("2021-03-05-day", ScenarioKind.DAY, D05, at(5, 0), at(5, 1), 0, False)
+
+
+def test_render_table_gives_the_false_positives_of_the_scenarios_without_incident_apart(
+    experiment, s3
+):
+    write_labels(s3, D05, [])
+    db = unbalanced_db(experiment)
+    db.runs.append(run_row("no-incident", NO_INCIDENT))
+    db.detections["no-incident"] = [detection_row(0, at(5, 0, 20)), detection_row(1, at(5, 0, 40))]
+    result = compute_result(db, s3, ResultRequest(experiment, (QUIET, BUSY, NO_INCIDENT)))
+
+    lines = render_table(result).split("\n")
+
+    heading = "False positives of the scenarios without incident: 2021-03-05-day"
+    assert heading in lines
+    start = lines.index(heading)
+    assert lines[start - 1] == ""
+    assert lines[start + 1 : start + 3] == [
+        "metric                       value  counts",
+        "false positives / hour       2.000  2 over 1.00 h of normal period, 1.00 h replayed, "
+        "0.00 h excluded",
+    ]
+    assert lines[start + 3 : start + 5] == [
+        "",
+        "reason                   incidents  detected    missed",
+    ]
+    # The pooled row keeps them: 2 in the busy run, 2 on the day without incident.
+    pooled = next(line for line in lines[:start] if line.startswith("false positives / hour"))
+    assert " 4 over " in pooled
+
+
+def test_render_table_names_every_scenario_without_incident_in_its_heading(experiment, s3):
+    write_labels(s3, D05, [])
+    later = Scenario("2021-03-05-02", ScenarioKind.DAY, D05, at(5, 2), at(5, 3), 0, False)
+    db = unbalanced_db(experiment)
+    db.runs += [run_row("no-incident", NO_INCIDENT), run_row("later", later)]
+    request = ResultRequest(experiment, (QUIET, BUSY, NO_INCIDENT, later))
+
+    lines = render_table(compute_result(db, s3, request)).split("\n")
+
+    assert (
+        "False positives of the scenarios without incident: 2021-03-05-day, 2021-03-05-02"
+    ) in lines
+
+
+def test_render_table_without_a_scenario_without_incident_has_no_such_block(experiment, s3):
+    result = compute_result(unbalanced_db(experiment), s3, ResultRequest(experiment, (QUIET,)))
+
+    assert not any("without incident" in line for line in render_table(result).split("\n"))

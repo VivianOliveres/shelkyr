@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from mlflow_fake import FakeMlflow
 from normal_state_db import Forbidden
+from onset_explainer import onset_explainer
 from replayer_bronze import at
 from scoring_labels import label, write_labels
 
@@ -196,6 +197,23 @@ def test_render_table_gives_each_element_at_top_one_and_top_three_with_counts(s3
     assert rows["component"].split()[1:5] == ["1/2", "0.500", f"[{low:.3f},", f"{high:.3f}]"]
     assert rows["time"].split()[1:3] == ["2/2", "1.000"]
     assert "all three" in table
+    # Component and reason together, the last line of the block.
+    assert [line.split()[0] for line in elements[1:6]] == [
+        "component",
+        "reason",
+        "time",
+        "all",
+        "comp+reason",
+    ]
+    low = m["root_cause.component_reason_top1_ci_low"]
+    high = m["root_cause.component_reason_top1_ci_high"]
+    together = m["root_cause.component_reason_top1"]
+    assert rows["comp+reason"].split()[1:5] == [
+        f"{together:.0f}/2",
+        f"{together / 2:.3f}",
+        f"[{low:.3f},",
+        f"{high:.3f}]",
+    ]
     assert "candidates: 2 over 2 incident(s); invalid (off the closed lists): 0; " in table
     assert "incidents without a candidate: 0" in table
 
@@ -205,9 +223,12 @@ def test_render_table_breaks_down_per_reason_and_per_component_as_counts(s3):
 
     reason = next(line for line in lines if line.startswith("network packet loss"))
     component = next(line for line in lines if line.startswith("Tomcat01"))
-    # incidents, then component, reason, time and all three, each at top-1 and top-3.
-    assert reason.split()[3:] == ["1", "0", "0", "0", "0", "1", "1", "0", "0"]
-    assert component.split()[1:] == ["1", "1", "1", "1", "1", "1", "1", "1", "1"]
+    # incidents, then component, reason, time, all three, and component and reason together,
+    # each at top-1 and top-3.
+    assert reason.split()[3:] == ["1", "0", "0", "0", "0", "1", "1", "0", "0", "0", "0"]
+    assert component.split()[1:] == ["1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1"]
+    head = next(line for line in lines if line.startswith("reason ") and "incidents" in line)
+    assert head.split()[-4:] == ["all@1", "all@3", "c+r@1", "c+r@3"]
 
 
 def test_render_table_of_a_train_day_warns_it_is_in_sample(s3):
@@ -276,7 +297,13 @@ def test_log_result_logs_every_incident_with_its_trigger_the_breakdown_and_the_t
     assert [i["trigger_id"] for i in incidents] == ["2021-03-09-day/01", "2021-03-09-day/02"]
     assert incidents[0]["scenario"] == TUNING.name
     assert incidents[0]["read_until"] == "2021-03-08T16:33:00+00:00"
-    assert incidents[1]["ranks"] == {"component": None, "reason": None, "time": 1, "all": None}
+    assert incidents[1]["ranks"] == {
+        "component": None,
+        "reason": None,
+        "time": 1,
+        "all": None,
+        "component_reason": None,
+    }
     assert mlflow.artifacts[BREAKDOWN_ARTIFACT]["reason"]["high CPU usage"]["incidents"] == 1
     assert mlflow.artifacts[TABLE_ARTIFACT] == render_table(result)
 
@@ -503,7 +530,7 @@ def test_parse_request_of_rules_v2_reads_it_with_the_variant_of_rules_v1():
 @pytest.mark.parametrize(
     ("argv", "named"),
     [
-        (["--source", "families"], "--source: options of rules-v1 and rules-v2 only"),
+        (["--source", "families"], "--source: options of rules-v1, rules-v2 and rules-v3 only"),
         (["--design", "D2", "--calibration", "cal-v1"], "--design, --calibration: options of"),
         (["--explainer", "rules-v1"], "--explainer rules-v1 needs --calibration VERSION"),
         (["--explainer", "rules-v2"], "--explainer rules-v2 needs --calibration VERSION"),
@@ -791,3 +818,38 @@ def test_a_constant_result_on_tuning_days_has_no_rules_in_view(s3, mlflow):
 
     assert mlflow.tags["detector_rules_in_view"] == "false"
     assert not any(line.startswith("RULES IN VIEW") for line in render_table(result).split("\n"))
+
+
+# A version that estimates the onset: the time of its candidates is not the trigger's.
+
+
+def test_render_table_of_a_version_estimating_the_onset_says_the_time_is_its_estimate(s3):
+    lines = render_table(compute_result(s3, request(TUNING), onset_explainer())).split("\n")
+
+    assert lines[2] == (
+        "TIME FROM THE ONSET ESTIMATE: a candidate's time is the explainer's estimate of the "
+        "onset, at or before the trigger time (t0 at the supplied stage, the detection time end "
+        "to end): the time element measures that estimate"
+    )
+    assert lines[2] == f"TIME FROM THE ONSET ESTIMATE: {cli.ONSET_NOTE}"
+
+
+def test_render_table_of_rules_v2_keeps_the_time_given_by_the_trigger(s3):
+    lines = render_table(compute_result(s3, request(TUNING), onset_explainer(V2))).split("\n")
+
+    assert lines[2] == f"TIME GIVEN BY THE TRIGGER: {TIME_ELEMENT_NOTE}"
+
+
+def test_log_result_of_a_version_estimating_the_onset_tags_the_candidate_time(s3, mlflow):
+    log_result(compute_result(s3, request(TUNING), onset_explainer()))
+
+    assert mlflow.tags["candidate_time"] == "onset estimate"
+    assert mlflow.tags["time_element_note"] == cli.ONSET_NOTE
+    assert mlflow.tags["time_given_by_trigger"] == "true"  # the trigger is still t0
+
+
+def test_log_result_of_rules_v2_adds_no_candidate_time_tag(s3, mlflow):
+    log_result(compute_result(s3, request(TUNING), onset_explainer(V2)))
+
+    assert "candidate_time" not in mlflow.tags
+    assert mlflow.tags["time_element_note"] == TIME_ELEMENT_NOTE

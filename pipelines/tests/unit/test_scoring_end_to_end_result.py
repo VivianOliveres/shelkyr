@@ -12,13 +12,14 @@ from types import SimpleNamespace
 
 import pytest
 from mlflow_fake import FakeMlflow
+from onset_explainer import onset_explainer
 from replayer_bronze import at
 from scoring_labels import label, write_labels
 
 import scoring.end_to_end_result as cli
 from config import load_config
 from explainer.constant import NAME, ConstantExplainer
-from explainer.rules import DETECTOR_EXPERIMENT
+from explainer.rules import DETECTOR_EXPERIMENT, V2
 from ml.normal_state import UnknownVersionError
 from replayer.isolation import ForeignEndpointError
 from scoring import experiment_result, explainer_result
@@ -530,7 +531,13 @@ def test_log_result_logs_every_incident_the_matching_of_both_rows_and_the_breakd
     assert (incidents[0]["matched_component"], incidents[0]["delay_s"]) == ("Tomcat01", 60.0)
     assert (incidents[1]["matched_component"], incidents[1]["delay_s"]) == (None, None)
     assert incidents[1]["scenario"] == TUNING.name
-    assert incidents[1]["ranks"] == {"component": None, "reason": None, "time": None, "all": None}
+    assert incidents[1]["ranks"] == {
+        "component": None,
+        "reason": None,
+        "time": None,
+        "all": None,
+        "component_reason": None,
+    }
     (matching,) = mlflow.artifacts[MATCHING_ARTIFACT]["runs"]
     assert (matching["scenario"], matching["replay_run_id"]) == (TUNING.name, "tuning-run")
     assert len(matching["every_detection"]["detections"]) == 5
@@ -775,3 +782,18 @@ def test_the_caveat_lines_name_every_day_they_cover():
     (line,) = explainer_result.caveat_lines(explainer, [D04, D05])
 
     assert "(2021-03-04, 2021-03-05)" in line
+
+
+def test_render_table_of_a_version_estimating_the_onset_says_the_time_is_its_estimate(db, s3):
+    v3 = render_table(compute_result(db, s3, request(TUNING), onset_explainer())).split("\n")
+    v2 = render_table(compute_result(db, s3, request(TUNING), onset_explainer(V2))).split("\n")
+
+    assert v3[2] == f"TIME FROM THE ONSET ESTIMATE: {explainer_result.ONSET_NOTE}"
+    assert v2[2] == f"TIME FROM THE DETECTION: {cli.TIME_NOTE}"
+
+
+def test_log_result_of_a_version_estimating_the_onset_tags_the_candidate_time(db, s3, mlflow):
+    log_result(compute_result(db, s3, request(TUNING), onset_explainer()))
+
+    assert mlflow.tags["candidate_time"] == "onset estimate"
+    assert mlflow.tags["time_given_by_trigger"] == "false"

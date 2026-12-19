@@ -149,7 +149,9 @@ of rule 6, which stay: the score does not say which of them moved.
 **9. Root cause.** A candidate is scored on three elements, each against `record.csv`:
 component (exact), reason (exact, from the closed list), time (within one minute of t0, as
 OpenRCA does). Report each element alone and all three together, at top-1 and top-k for
-the k the explainer outputs. An explanation that names a component or a reason outside the
+the k the explainer outputs. Report as a fourth element component and reason together, one
+candidate right on both whatever its time, beside the others (`.claude/decisions/evaluation.md`,
+2026-12-19). An explanation that names a component or a reason outside the
 known lists is invalid: count it, do not map it to the nearest value. It is right on no
 element (`.claude/decisions/evaluation.md`, 2026-12-18).
 
