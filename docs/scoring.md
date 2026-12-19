@@ -720,7 +720,7 @@ Counts with their 95% bootstrap interval resampled by incident, at top-1 / top-3
 experiment `explainer-result`. Train is in-sample (the rules and the estimate were written on
 it). The tuning numbers are chosen ones: `rules-v3` was designed after reading the tuning days'
 end-to-end misses, and the detector's rules were designed with those days in view; the eval
-days, not read, are the clean measure. The `rules-v2` train rows are runs of the current code,
+days, not read, are the clean measure. The `rules-v3` rows cite the runs made on the committed code (`2714f12`); their counts at top-1 and top-3 equal those of the runs first made on the working tree (`6b6c3d00`, `f4049829`, `c63ffdf4`, `e4bff0c5`), on which tuning was read once per stage. The `rules-v2` rows were logged from a working tree (`git_dirty=true`), except the tuning ones. The `rules-v2` train rows are runs of the current code,
 equal incident by incident (times included) to the runs cited above (`09074d45`, `6c9ba494`; 0
 of 43 differ at each stage). The `comp+reason` of the `rules-v2` tuning rows, logged before that
 element existed, is recomputed by `scoring.root_cause` from their logged candidates (scratch
@@ -731,9 +731,9 @@ Supplied trigger at t0, every incident:
 | days | version | component | reason | time | all three | comp+reason | MLflow run |
 |---|---|---|---|---|---|---|---|
 | train (43) | rules-v2 | 41 [0.88, 1.00] / 41 | 37 [0.74, 0.95] / 40 | 43 [1.00, 1.00] / 43 | 37 [0.74, 0.95] / 39 | 37 [0.74, 0.95] / 39 [0.81, 0.98] | `b7eb8854c2c24ee1a5f937abcc7857f9` |
-| train (43) | rules-v3 | 41 [0.88, 1.00] / 41 | 37 [0.74, 0.95] / 40 | 42 [0.93, 1.00] / 42 | 36 [0.72, 0.93] / 38 | 37 [0.74, 0.95] / 39 [0.81, 0.98] | `6b6c3d000c7d4248bd91055c83865955` |
+| train (43) | rules-v3 | 41 [0.88, 1.00] / 41 | 37 [0.74, 0.95] / 40 | 42 [0.93, 1.00] / 42 | 36 [0.72, 0.93] / 38 | 37 [0.74, 0.95] / 39 [0.81, 0.98] | `eca9492d6d024447abe2f9b9e01839f0` |
 | tuning (50) | rules-v2 | 47 [0.86, 1.00] / 49 | 45 [0.82, 0.98] / 49 | 50 [1.00, 1.00] / 50 | 43 [0.76, 0.94] / 48 | 43 [0.76, 0.94] / 48 [0.90, 1.00] | `02fb42e522d1498dbdc5fce315aeac47` |
-| tuning (50) | rules-v3 | 47 [0.86, 1.00] / 49 | 45 [0.82, 0.98] / 49 | 47 [0.86, 1.00] / 47 | 41 [0.72, 0.92] / 45 | 43 [0.76, 0.94] / 48 [0.90, 1.00] | `f4049829fd8a4f28acc42ac68fbf0f71` |
+| tuning (50) | rules-v3 | 47 [0.86, 1.00] / 49 | 45 [0.82, 0.98] / 49 | 47 [0.86, 1.00] / 47 | 41 [0.72, 0.92] / 45 | 43 [0.76, 0.94] / 48 [0.90, 1.00] | `232860c86f6a43d0bfc3e31a290a676e` |
 
 End to end, on the detections of `rule-levels-v4`, every incident (an undetected one has no
 candidate):
@@ -741,9 +741,9 @@ candidate):
 | days | version | component | reason | time | all three | comp+reason | MLflow run |
 |---|---|---|---|---|---|---|---|
 | train (43) | rules-v2 | 41 [0.88, 1.00] / 41 | 36 [0.72, 0.95] / 41 | 8 [0.07, 0.30] / 8 | 7 [0.05, 0.26] / 8 | 36 [0.72, 0.95] / 41 [0.88, 1.00] | `9f07e7ae7a9349c590fb93398442f439` |
-| train (43) | rules-v3 | 41 [0.88, 1.00] / 41 | 39 [0.81, 0.98] / 41 | 29 [0.53, 0.81] / 29 | 28 [0.51, 0.79] / 29 | 39 [0.81, 0.98] / 41 [0.88, 1.00] | `c63ffdf468d1431aa4a1bc5d8df0528a` |
+| train (43) | rules-v3 | 41 [0.88, 1.00] / 41 | 39 [0.81, 0.98] / 41 | 29 [0.53, 0.81] / 29 | 28 [0.51, 0.79] / 29 | 39 [0.81, 0.98] / 41 [0.88, 1.00] | `1ed179733c3b405ab56e1be4db8ceadb` |
 | tuning (50) | rules-v2 | 46 [0.84, 0.98] / 46 | 38 [0.62, 0.88] / 46 | 6 [0.04, 0.22] / 6 | 6 [0.04, 0.22] / 6 | 38 [0.62, 0.88] / 46 [0.84, 0.98] | `76dbb50e2db94c85903b083bd0fdc535` |
-| tuning (50) | rules-v3 | 46 [0.84, 0.98] / 46 | 42 [0.74, 0.94] / 46 | 35 [0.56, 0.82] / 35 | 31 [0.48, 0.76] / 35 | 42 [0.74, 0.94] / 46 [0.84, 0.98] | `e4bff0c56c994974b0a70a006103d5dc` |
+| tuning (50) | rules-v3 | 46 [0.84, 0.98] / 46 | 42 [0.74, 0.94] / 46 | 35 [0.56, 0.82] / 35 | 31 [0.48, 0.76] / 35 | 42 [0.74, 0.94] / 46 [0.84, 0.98] | `8972f8b28e774f34a724a3187260bffe` |
 
 Over the detected incidents only (41 train, 46 tuning), `rules-v3` end to end: comp+reason
 39/41 [0.88, 1.00] and 42/46 [0.83, 0.98] at top-1; time 29/41 [0.56, 0.85] and 35/46 [0.63,
