@@ -1147,3 +1147,18 @@ LLM would gain 4, too few to show a difference.
 - An agent with tools: dearer, harder to check; tried only if one call is not enough.
 - Raw telemetry in the prompt: too long, and the selection is what code does well.
 - The reviewer mode only: it could copy the answer it is given and show nothing of the LLM.
+
+## 2026-12-22: `llm-v2` goes to the tuning days alone; no third prompt, and the reviewer stops on train
+
+**Problem**: on train (in-sample, `docs/scoring.md`), `llm-v2` alone is right on component and
+reason for 33, 35 and 35 of 43 incidents (families only: 28; `rules-v3`: 37). The reviewer
+gains 0 incidents over `rules-v3` in each repeat and loses 2, 0 and 2.
+**Decided** (by Claude, before any tuning number of an LLM explainer exists; the owner can
+reopen it):
+- `llm-v2` is the prompt of the tuning measurement, unchanged: alone, three repeats, once at the
+  supplied stage and once end to end, against `rules-v3 --source families` on the same days.
+- `rules-v3` is not replaced by the reviewer: the rule of the first entry of this date asks it to
+  gain more than it loses on train and on tuning, and it fails on train. Its tuning run is left
+  out: no result of it could change the choice.
+**Rejected**: a third prompt version: five of the misses are shared with `rules-v3`, and more text
+written from the same 43 incidents would mostly fit them more closely.

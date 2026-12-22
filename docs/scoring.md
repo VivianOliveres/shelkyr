@@ -1002,6 +1002,24 @@ by its calibration and by its text.** It keeps the caveat of `llm-v1` on the tun
   are named without their p. `llm-v1` read a p of 1 as its opposite on several incidents ("the
   OOM log is maximally unusual"). The 0.10 is a convention, not fitted.
 
+### `llm-v2` on the train days: IN-SAMPLE
+
+Same 43 incidents, stage and wait as `llm-v1`. Counts, first candidate / among the three:
+
+| explainer | MLflow run | component and reason | component | reason |
+|---|---|---|---|---|
+| `rules-v3 --source families` | `eee3e039` | 28 / 34 | 36 / 39 | 32 / 38 |
+| `rules-v3` | `b3c2498d` | 37 / 39 | | |
+| `llm-v2` alone, 3 repeats | `a52eed1c` | 33, 35, 35 / 38, 38, 38 | 38, 40, 38 / 41, 41, 41 | 33, 35, 36 / 39, 38, 39 |
+| `llm-v2` reviewer, 3 repeats | `bc8fe8b1` | 35, 37, 35 / 39, 39, 39 | 40, 40, 39 / 41, 41, 40 | 35, 37, 35 / 39, 40, 39 |
+
+- **Alone** is above its reference and above `llm-v1`, on the incidents its text was written
+  from: only the tuning days can say what of it is real.
+- **The reviewer gains nothing**: against `rules-v3`, incident by incident, it gains 0, 0 and 0
+  and loses 2, 0 and 2. It mostly repeats the answer it is given.
+- Five incidents are missed by `rules-v3` and by `llm-v2` alone in all three repeats (03-04/03,
+  /08, /10, /12, /15).
+
 ## Sources
 
 1. A. Lavin, S. Ahmad, "Evaluating Real-time Anomaly Detection Algorithms – the Numenta
