@@ -823,6 +823,51 @@ onset where the rule's own evidence starts. Where a series moves for minutes bef
 beyond its level, that is after t0. Where a rise is measured from a low point before t0, it is
 before t0.
 
+### The eval days, scored once on 2026-12-22
+
+`rules-v3` and the constant explainer on the three eval days (2021-03-23, 03-24, 03-25; 43
+incidents), at both stages, wait 300 s, on the owner's grant (`.claude/decisions/evaluation.md`,
+2026-12-22). Nothing of the explainer was designed on these days, and nothing is changed from
+them. The detector had been scored on them three times before, so the end-to-end number is clean
+for the explainer and less so for the platform. The runs were logged from committed code
+(`8ca6e47`, whose pipeline code is that of `2714f12`). Counts with their 95% bootstrap interval
+resampled by incident, first candidate / top 3.
+
+| stage | explainer | component | reason | time | all three | comp+reason | run |
+|---|---|---|---|---|---|---|---|
+| end to end | constant | 5 [0.02, 0.21] / 5 | 8 [0.07, 0.30] / 8 | 4 [0.02, 0.19] / 4 | 0 / 0 | 1 [0.00, 0.07] / 1 | `ca68aa04e560423aae6bb2692a89ef7e` |
+| end to end | rules-v3 | 37 [0.74, 0.95] / 38 | 35 [0.70, 0.93] / 38 | 34 [0.67, 0.91] / 34 | 30 [0.56, 0.84] / 34 | 34 [0.67, 0.91] / 38 | `b6496b150c5147498b317acb51e3cfe8` |
+| t0 supplied | constant | 5 [0.02, 0.21] / 5 | 10 [0.12, 0.37] / 10 | given | 1 [0.00, 0.07] / 1 | 1 [0.00, 0.07] / 1 | `4959d9af8dae49a8944ce9f1dc2f49ca` |
+| t0 supplied | rules-v3 | 40 [0.84, 1.00] / 42 | 36 [0.72, 0.95] / 42 | 43 / 43 | 35 [0.70, 0.93] / 40 | 35 [0.70, 0.93] / 40 | `52d7acafad9f4216bf53ebf515ed9829` |
+
+The detections of `rule-levels-v4` on these days: 38 of 43 found, all 38 on their own component;
+18 false positives (0.305 per hour of normal period), 6 duplicates, 7 excluded; NAB score 67.36
+[55.97, 76.41]; delay median 180 s, p90 258 s.
+
+**Beside the other days** (component and reason, first candidate, end to end): train 39 of 43
+(in-sample), tuning 42 of 50 (chosen), eval 34 of 43. Over the detected incidents only: 39 of 41,
+42 of 46, 34 of 38. The intervals overlap, so no drop is shown; what is lower on the eval days is
+mostly the detector's share (5 of 43 missed).
+
+**The misses end to end** (times in UTC):
+
+- 5 not detected: MG01 packet loss 03-22 22:42, Tomcat03 CPU 03-23 10:43, MG02 disk I/O 03-24
+  04:36, Mysql02 CPU 03-25 07:42, IG02 latency 03-25 10:13. With the trigger supplied at t0 only
+  Mysql02 is right.
+- 3 packet losses read as latency, the right reason second: Tomcat04 03-23 06:24 and 13:07,
+  apache01 03-25 12:50. MG01 03-22 22:42 is a fourth at the supplied stage. Tomcat04 and MG01 have
+  inbound calls, so the split of `rules-v2` also fails where it can apply, not only on the Apaches.
+- 1 wrong component: MG01 disk I/O 03-22 17:01, Tomcat04 ranked first with the same reason, at
+  both stages; MG01 is third.
+
+**The time**: right on 34 of the 38 detected incidents, never early. The 4 others are late: 3 CPU
+incidents by 120 s, one disk I/O by 180 s, the pattern of the tuning days. With the trigger at t0
+the estimate moved no onset.
+
+**What these days do not say**: they hold no incident of an OOM or of high JVM CPU load, so those
+reasons are not tested here. The number to beat is far below: the constant has component and
+reason right on 1 of 43.
+
 ## Sources
 
 1. A. Lavin, S. Ahmad, "Evaluating Real-time Anomaly Detection Algorithms – the Numenta
