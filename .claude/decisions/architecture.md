@@ -1173,3 +1173,28 @@ Claude Opus 5.6 is dropped for its cost: it replaces that part of the entry "The
 Qwen3.8 27B INT4 locally" of `.claude/decisions/llm-policy.md`. The LLM code stays runnable.
 **Rejected**: the LLM as the explainer: not better, needs the GPU for about two minutes an alert,
 and changes its first answer between repeats on 26 of the 80 alerts.
+
+## 2026-12-22: `rules-v4` reads FIN-WAIT connections on the Apaches and looks for an earlier onset
+
+**Problem**: end to end, `rules-v3` has the cause right and the time wrong on 11 of 43 train and 11
+of 50 tuning incidents, most of them 2 to 4 minutes late, and names 5 packet losses latency (1
+train, 4 tuning), 4 of them on the Apaches, whose calls have no caller's span to read.
+**Decided** (by the owner, 2026-12-22, on Claude's proposal; the forms below are Claude's, written
+before any code):
+- **Packet loss on an Apache**: its TCP FIN-WAIT connections above their usual range in at least 3
+  readings of the judged window is a sign of loss, beside the Apache errors. Not applied where the
+  spread of the slow calls decides: on Tomcat a latency also raises FIN-WAIT.
+- **Onset**: from the run of the rule that decided, walk back to where its series left its usual
+  range. The form is chosen on train; one without a fitted constant is preferred, and any constant
+  is checked by leaving one day out. The bounds of `rules-v3` stay (not after the trigger, at most
+  15 minutes before).
+- `rules-v1` to `rules-v3` keep their results. The detector stays `rule-levels-v4`.
+- Each change is judged alone, then both. A change is kept only if it gains more incidents than it
+  loses on train and on tuning: component and reason for the first, all three elements for the
+  second, with no loss on component and reason. Tuning is scored once, after the forms are fixed;
+  every result is also given per day.
+**What it cannot show**: the FIN-WAIT sign was found on train and tuning incidents together (10 on
+the Apaches: 5 of 6 losses, 0 of 4 latencies), and the eval days are spent. A gain is one on known
+days. No eval day is scored.
+**Rejected**: reopening the detector for the 6 undetected incidents now: a Rust change, new
+replays and a risk of false alerts; it can follow.
