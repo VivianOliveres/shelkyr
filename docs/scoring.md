@@ -1020,6 +1020,50 @@ Same 43 incidents, stage and wait as `llm-v1`. Counts, first candidate / among t
 - Five incidents are missed by `rules-v3` and by `llm-v2` alone in all three repeats (03-04/03,
   /08, /10, /12, /15).
 
+### `llm-v2` alone on the tuning days, measured once on 2026-12-22
+
+The prompt was frozen before any tuning number of an LLM explainer existed (`9fdcd18`). 50
+incidents, wait 300 s, three repeats, each scored on its own. **Not a clean measure for
+anyone**: `rules-v3` and its `families` source were chosen with these days in view, and the
+general hints of `llm-v2` (latency against packet loss, the two JVM faults) were written
+knowing what `rules-v3` misses on them. Counts of 50, first candidate / among the three:
+
+| stage | explainer | MLflow run | component and reason | component | reason |
+|---|---|---|---|---|---|
+| trigger supplied | `rules-v3 --source families` | `1199466a` | 27 / 37 | 37 / 45 | 28 / 41 |
+| trigger supplied | `llm-v2` alone | `1791bee7` | 39, 37, 41 / 48, 48, 48 | 46, 47, 46 / 49, 49, 48 | 39, 37, 41 / 48, 49, 48 |
+| trigger supplied | `rules-v3` | `232860c8` | 43 / 48 | | |
+| end to end | `rules-v3 --source families` | `41447154` | 18 / 26 | 27 / 35 | 19 / 33 |
+| end to end | `llm-v2` alone | `2447754d` | 40, 38, 39 / 46, 46, 46 | 43, 43, 44 / 46, 46, 46 | 40, 38, 39 / 46, 46, 46 |
+| end to end | `rules-v3` | `8972f8b2` | 42 / 46 | | |
+
+End to end, 4 of the 50 incidents are not detected and count as wrong. Component, reason and
+time all right, end to end, first candidate: `llm-v2` 35, 33, 33; `rules-v3` 31; families 4.
+
+Incident by incident, component and reason, first candidate, per repeat:
+
+| stage | against | gained | lost |
+|---|---|---|---|
+| trigger supplied | families | 16, 15, 17 | 4, 5, 3 |
+| trigger supplied | `rules-v3` | 3, 3, 4 | 7, 9, 6 |
+| end to end | families | 25, 24, 23 | 3, 4, 2 |
+| end to end | `rules-v3` | 2, 2, 2 | 4, 6, 5 |
+
+- **Above its reference at both stages**, and it does not fall on late triggers where
+  families does.
+- **Not above `rules-v3`**: it loses more incidents than it gains in every repeat. The
+  differences are a few incidents, inside the intervals.
+- **The right pair is among the three candidates for all 46 detected incidents**, in every
+  repeat: what is left is the ranking. End to end the wrong first candidates, over the three
+  repeats, are 8 wrong components, 11 confusions of latency and packet loss, 2 of disk I/O and
+  disk space.
+- **The component alone is not a gain of the platform**: the prompt does not say which component
+  the detector alerted on, and that component is the right one for 45 of the 46 detected
+  incidents, more than the 43 or 44 of the LLM.
+- Every answer was valid (150 and 240). Reasonings cut at 10,000 tokens: 4, 2, 0 of 50 supplied;
+  15, 16, 15 of 80 end to end. Same first component and reason in the three repeats: 40 of 50
+  and 54 of 80 triggers. About 110 s per trigger with several requests at once.
+
 ## Sources
 
 1. A. Lavin, S. Ahmad, "Evaluating Real-time Anomaly Detection Algorithms – the Numenta
