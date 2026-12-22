@@ -559,3 +559,26 @@ print the false positives of the day without incident on their own, which rule 6
 - `just aggregate` prints the false positives of the scenarios without incident as their
   own row, with the helper the end-to-end table already uses.
 **Rejected**: replacing "all three" by the new element: rule 9 and OpenRCA score the time.
+
+## 2026-12-22: The eval days are scored once for the explainer, on `rules-v3` and the constant explainer, at both stages
+
+**Problem**: every number of the explainer so far is in-sample (train) or chosen with the
+tuning days in view (`docs/scoring.md`). The eval days are the only days on which nothing of
+the explainer was designed.
+**Decided** (the owner, 2026-12-22, on Claude's proposal): with
+`--eval-days-granted-by-owner`, four scorings on the three eval days at the wait of 300 s:
+`rules-v3` (source `rules`, design D1, calibration `family-calibration-train-v2`) and the
+constant explainer, each at the supplied-trigger stage and end to end. The code is `2714f12`.
+The end-to-end stage reads the existing `rule-levels-v4` runs of these days; nothing is
+replayed. This grant covers those four scorings and reading their misses, nothing else.
+How the result is read, written before it is known:
+- The number to beat is the constant explainer, and the main number is component and reason
+  together, first candidate, end to end, over every incident.
+- `rules-v3` is reported as it comes out. Nothing of it is changed from these days; a later
+  version scored on them is a tuning number and is tagged as such.
+- The end-to-end number is clean for the explainer, less so for the platform: the detector
+  was scored on these days three times before.
+**Rejected**:
+- Scoring `rules-v1`, `rules-v2` or the other waits beside it: it would invite choosing on
+  the eval days.
+- One more pass on the onset estimate first: each pass on tuning makes its number less clean.
