@@ -26,3 +26,22 @@ source, so nothing sensitive leaves the machine. Decided by the owner.
 - The provider keeps the prompts 30 days: accepted, the dataset is public and masked.
 **Rejected**: a smaller local model first (Qwen3.5 9B): on this many incidents a failure would
 not say whether the size or the evidence is at fault.
+
+## 2026-12-22: The local explainer model samples with its own recommended settings and a capped reasoning
+
+**Problem**: the pilot on 6 train incidents (scratch `llm-design/pilot.py`, draft evidence, not a
+measure of accuracy) showed that Qwen3.8 27B INT4 never ends its reasoning at temperature 0:
+6 answers of 6 were cut at 16,000 tokens with no answer, after 255 s, the text going back and
+forth over a conclusion already reached.
+**Decided** (by Claude, within the approved design; cheap to change on train):
+- Reasoning on, temperature 1.0, top_p 0.95, top_k 20 (the model's `generation_config.json`),
+  sent in every request, a fixed seed per repeat, and `thinking_token_budget` at 3,000: 6 valid
+  answers of 6 in 61 s with 6 requests at once. The cap and the reasoning switch are part of
+  what the three prompt versions may change on train, nowhere else.
+- The repeats measure the spread. Temperature 0 did not remove it: with reasoning off, 3 of 6
+  identical pairs of requests differed in the ranking or the reason of their candidates.
+**Rejected**: reasoning off as the default: 8 to 23 s and always valid, but it settled on the
+first noisy series it met. It stays a variant to try on train.
+**What the pilot asks of the evidence**: a series is chosen by how unusual it is against quiet
+periods, not against its own last hour (single-core CPU swings were picked); each series comes
+with its normal range; the slowed calls are given per minute, not pooled over two hours.
