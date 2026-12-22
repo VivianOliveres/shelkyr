@@ -1162,3 +1162,14 @@ reopen it):
   out: no result of it could change the choice.
 **Rejected**: a third prompt version: five of the misses are shared with `rules-v3`, and more text
 written from the same 43 incidents would mostly fit them more closely.
+
+## 2026-12-22: `rules-v3` stays the explainer; the LLM comparison ends with the local model
+
+**Problem**: measured once on tuning, end to end (`docs/scoring.md`), `llm-v2` alone is right on
+component and reason for 40, 38 and 39 of 50 incidents, `rules-v3` for 42; per repeat the LLM
+gains 2 incidents over it and loses 4 to 6.
+**Decided** (by the owner, 2026-12-22): `rules-v3` stays the explainer. The hosted comparison with
+Claude Opus 5.6 is dropped for its cost: it replaces that part of the entry "The explainer runs on
+Qwen3.8 27B INT4 locally" of `.claude/decisions/llm-policy.md`. The LLM code stays runnable.
+**Rejected**: the LLM as the explainer: not better, needs the GPU for about two minutes an alert,
+and changes its first answer between repeats on 26 of the 80 alerts.

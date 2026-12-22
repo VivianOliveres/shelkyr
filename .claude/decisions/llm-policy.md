@@ -16,6 +16,9 @@ source, so nothing sensitive leaves the machine. Decided by the owner.
 
 ## 2026-12-22: The explainer runs on Qwen3.8 27B INT4 locally; Claude Opus 5.6 is the hosted comparison, up to 30 USD
 
+*The hosted comparison was dropped by the owner the same day, for its cost, before any call:
+`.claude/decisions/architecture.md`, "`rules-v3` stays the explainer".*
+
 **Problem**: the entry of 2026-11-25 left the models and the spending limit open.
 **Decided** (by the owner, 2026-12-22):
 - Local: `RedHatAI/Qwen3.8-27B-INT4` (revision `91bd022d5b49442a868bc35008f6c21e1860edfa`),
