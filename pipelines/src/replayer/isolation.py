@@ -121,6 +121,7 @@ def endpoint_problems(config: Config) -> list[str]:
         "SHELKYR_ANOMALY_DETECTOR_PORT": _port_problem(
             config.anomaly_detector_port, config.anomaly_detector_url
         ),
+        "SHELKYR_LLM_BASE_URL": _url_problem(config.llm_base_url),
     }
     return [f"{name}: {problem}" for name, problem in found.items() if problem]
 

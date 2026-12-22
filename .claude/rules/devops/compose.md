@@ -20,8 +20,9 @@ What the lint cannot hold:
 - **The stack collides with nothing, by construction**: no `container_name`, no standard
   published port (the ports of `.env.example` are Shelkyr's own range), no bind mount
   outside this repository except two read-only ones, the Bank dataset and the host's Hugging
-  Face cache for the `llm` service, the project name a literal, and every interpolated variable named `SHELKYR_*` (a shell variable wins over the env
-  file, so an unprefixed name can take a value that is not Shelkyr's).
+  Face cache for the `llm` service, the project name a literal, and every interpolated
+  variable named `SHELKYR_*` (a shell variable wins over the env file, so an unprefixed name
+  can take a value that is not Shelkyr's).
 
 - Reuse the `x-service`, `x-one-shot`, `x-logging` and `x-healthcheck` anchors of the
   compose file: they state the common settings once.

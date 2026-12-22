@@ -23,6 +23,7 @@ def test_load_config_with_empty_environment_uses_defaults_and_no_credentials():
     assert config.kafka_bootstrap_servers == "127.0.0.1:29092"
     assert config.schema_registry_url == "http://127.0.0.1:28081"
     assert config.database_url is None  # secret-hygiene: allow - empty test environment
+    assert config.llm_base_url == "http://127.0.0.1:28000/v1"
 
 
 def test_load_config_with_environment_values_reads_them(tmp_path):
@@ -45,6 +46,12 @@ def test_load_config_with_broker_values_reads_them():
     config = load_config(env)
 
     assert (config.kafka_bootstrap_servers, config.schema_registry_url) == tuple(env.values())
+
+
+def test_load_config_with_a_model_server_reads_it():
+    assert load_config({"SHELKYR_LLM_BASE_URL": "http://127.0.0.1:28001/v1"}).llm_base_url == (
+        "http://127.0.0.1:28001/v1"
+    )
 
 
 def test_load_config_records_the_names_of_redirecting_variables_never_their_values():

@@ -26,6 +26,15 @@ from Postgres and fitted on train days only, and that experiment's quiet period;
 variant and are refused with the constant. Scored on a day an explainer was fitted
 on, the result is in-sample and says so.
 
+    just score-explainer train --wait 300 --explainer llm-v1 --mode alone \
+        --calibration family-calibration-train-v2 [--repeats 3] [--swap-components]
+
+`llm-v1` is a prompt of the LLM explainer (`explainer.llm`), asked of the local model server
+(`just llm-up`, `SHELKYR_LLM_BASE_URL`), alone or as a reviewer of `REVIEWED`. It is scored
+`--repeats` times, each with its own seed and on its own, in one MLflow run with a run per
+repeat inside it (`scoring.llm_result`). `--swap-components`, on train days only, exchanges the
+component numbers in what the model reads: the check that the answers follow the data.
+
 A list holding a scenario of an eval day is refused before anything is read unless
 `--eval-days-granted-by-owner` is given (`scoring.day_roles`). The first line of the table
 names the day roles pooled, the stage and the wait.
@@ -42,6 +51,7 @@ raises on purpose (`EXPECTED_ERRORS`), logged in one line without a traceback.
 """
 
 import argparse
+import dataclasses
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -52,10 +62,14 @@ import psycopg
 
 from config import Config, get_config
 from explainer.calibration import KIND as CALIBRATION_KIND
-from explainer.calibration import CalibrationMismatchError, calibration_of
+from explainer.calibration import Calibration, CalibrationMismatchError, calibration_of
 from explainer.constant import NAME, ConstantExplainer, fit_constant_explainer
+from explainer.evidence import DateInPromptError, EvidenceTooLargeError
+from explainer.llm import MODEL, TEMPLATE_KWARGS, LlmExplainer, Mode
+from explainer.llm_prompt import PROMPTS
 from explainer.rules import (
     DETECTOR_EXPERIMENT,
+    V3,
     VERSIONS,
     Design,
     DetectorEvidence,
@@ -63,6 +77,7 @@ from explainer.rules import (
     Source,
     rule_levels,
 )
+from llm.client import ChatClient, LlmServerError
 from ml.normal_state import UnknownVersionError, check_version_id, read_version
 from ml.reproducibility import log_run_provenance
 from ml.rule_features import LEVEL_KIND, DetectorRules
@@ -91,6 +106,19 @@ from scoring.day_roles import (
 )
 from scoring.detection import incidents_inside, require_disjoint_windows
 from scoring.labels import read_dataset_incidents, read_incidents, require_labelled_dataset_days
+from scoring.llm_result import (
+    Known,
+    Pair,
+    Repeat,
+    is_repeat,
+    llm_artifacts,
+    llm_lines,
+    llm_metrics,
+    llm_tags,
+    log_repeats,
+    repeat_name,
+    repeat_params,
+)
 from scoring.replay_run import (
     MISSING_LABEL_DAYS_TAG,
     ExpectedIncidentsError,
@@ -98,6 +126,7 @@ from scoring.replay_run import (
 )
 from scoring.root_cause import (
     TOP_K,
+    Candidate,
     Element,
     IncidentResult,
     RootCauseScore,
@@ -136,8 +165,15 @@ EXPECTED_ERRORS: tuple[type[Exception], ...] = (
     UnknownLabelError,  # a label off the closed lists
     UnknownVersionError,  # a normal state of the rules explainer is not written
     CalibrationMismatchError,  # its calibration was scored with other hand values
+    LlmServerError,  # the model server: not ready, another model, a prompt too long, lost
+    EvidenceTooLargeError,  # a pack over its number of lines
+    DateInPromptError,  # a date in a prompt
 )
-EXPLAINERS = (NAME, *VERSIONS)
+EXPLAINERS = (NAME, *VERSIONS, *PROMPTS)
+# The rules explainer an LLM reviewer reads and must beat.
+REVIEWED = V3.name
+MAX_REPEATS = 5
+DEFAULT_REPEATS = 3  # `.claude/decisions/architecture.md`, 2026-12-22
 _RULES_NAMES = f"{', '.join([*VERSIONS][:-1])} and {[*VERSIONS][-1]}"
 # Said beside a result of a version that estimates the onset (`RulesExplainer.estimates_onset`),
 # at both stages, in place of the note on the trigger's time.
@@ -160,7 +196,18 @@ class ExplainerRequest:
     explainer: str = NAME  # one of `EXPLAINERS`
     source: Source = Source.RULES  # of the rules explainer
     design: Design = Design.D1  # of the rules explainer
-    calibration: str | None = None  # the calibration version of the rules explainer
+    calibration: str | None = None  # the calibration version of a rules or LLM explainer
+    mode: Mode = Mode.ALONE  # of the LLM explainer, like the two below
+    repeats: int = DEFAULT_REPEATS
+    swap_components: bool = False  # train days only
+
+    def __post_init__(self) -> None:
+        off = [s.name for s in self.scenarios if s.role is not DayRole.TRAIN]
+        if self.swap_components and off:
+            raise ValueError(
+                f"{', '.join(off)}: --swap-components on a day that is not a train day. Expected "
+                "train scenarios only: it checks the explainer, it is not a result"
+            )
 
 
 @dataclass(frozen=True)
@@ -171,7 +218,7 @@ class ScenarioExplained:
 
 @dataclass(frozen=True)
 class ExplainerResult:
-    explainer: ConstantExplainer | RulesExplainer
+    explainer: "Scored"
     wait: timedelta
     scenarios: tuple[ScenarioExplained, ...]  # in the order of the request
     score: RootCauseScore
@@ -183,7 +230,7 @@ class ExplainerResult:
 
     @property
     def scored_days(self) -> tuple[date, ...]:
-        return tuple(sorted({day for s in self.listed for day in s.window.days()}))
+        return days_of(self.listed)
 
     @property
     def in_sample_days(self) -> tuple[date, ...]:
@@ -202,7 +249,20 @@ class ExplainerResult:
         return chosen_tuning_days(self.explainer, self.scored_days)
 
 
-Scored = ConstantExplainer | RulesExplainer
+Scored = ConstantExplainer | RulesExplainer | LlmExplainer
+
+
+def days_of(listed: Sequence[Scenario]) -> tuple[date, ...]:
+    """The days the windows of `listed` hold, sorted."""
+    return tuple(sorted({day for scenario in listed for day in scenario.window.days()}))
+
+
+def rules_read(explainer: Scored) -> RulesExplainer | None:
+    """The rules explainer whose answer or evidence `explainer` rests on: itself, or the one an
+    LLM reviewer reads. Its caveats are the reviewer's too."""
+    if isinstance(explainer, LlmExplainer):
+        return explainer.rules
+    return explainer if isinstance(explainer, RulesExplainer) else None
 
 
 def in_sample_days(explainer: Scored, days: Sequence[date]) -> tuple[date, ...]:
@@ -214,14 +274,16 @@ def rules_in_view_days(explainer: Scored, days: Sequence[date]) -> tuple[date, .
     """The tuning days of `days` when the explainer reads the detector's rules: those rules
     were designed with these days in view (`.claude/decisions/architecture.md`, 2026-12-18), so
     the score on them flatters the variant."""
-    if not isinstance(explainer, RulesExplainer) or explainer.source is not Source.RULES:
+    rules = rules_read(explainer)
+    if rules is None or rules.source is not Source.RULES:
         return ()
     return tuple(day for day in days if day_role(day) is DayRole.TUNING)
 
 
 def version_tuning_in_view(explainer: Scored) -> bool:
-    """The explainer is a rules version chosen with the tuning days in view."""
-    return isinstance(explainer, RulesExplainer) and explainer.version.tuning_in_view
+    """The explainer is, or reviews, a rules version chosen with the tuning days in view."""
+    rules = rules_read(explainer)
+    return rules is not None and rules.version.tuning_in_view
 
 
 def chosen_tuning_days(explainer: Scored, days: Sequence[date]) -> tuple[date, ...]:
@@ -234,7 +296,7 @@ def chosen_tuning_days(explainer: Scored, days: Sequence[date]) -> tuple[date, .
 
 def estimates_onset(explainer: Scored) -> bool:
     """The explainer states its estimate of the onset as its candidates' time."""
-    return isinstance(explainer, RulesExplainer) and explainer.estimates_onset
+    return not isinstance(explainer, ConstantExplainer) and explainer.estimates_onset
 
 
 def time_line(explainer: Scored, trigger_line: str) -> str:
@@ -251,10 +313,18 @@ def time_tags(explainer: Scored) -> dict[str, str]:
     return {"candidate_time": "onset estimate"} if estimates_onset(explainer) else {}
 
 
+def hints_in_view(explainer: Scored) -> bool:
+    """The prompt's hints were written with misses of the tuning days in view: apart from a
+    version CHOSEN on them (`version_tuning_in_view`), and true of both modes."""
+    return isinstance(explainer, LlmExplainer) and explainer.prompt.tuning_misses_in_view
+
+
 def caveat_tags(explainer: Scored, days: Sequence[date]) -> dict[str, str]:
     """What the explainer's number on `days` is not, as MLflow tags: in-sample, flattered by
     the detector's rules, chosen on the tuning days (the last two only for a version chosen
-    there: the tags of the others are unchanged)."""
+    there), given by hints written with them in view (only for a prompt that has some): the
+    tags of the others are unchanged."""
+    hints = {"prompt_hints_tuning_misses_in_view": "true"} if hints_in_view(explainer) else {}
     chosen = (
         {
             "version_chosen_with_tuning_in_view": "true",
@@ -265,6 +335,7 @@ def caveat_tags(explainer: Scored, days: Sequence[date]) -> dict[str, str]:
     )
     return {
         **chosen,
+        **hints,
         "in_sample": str(bool(in_sample_days(explainer, days))).lower(),
         "detector_rules_in_view": str(bool(rules_in_view_days(explainer, days))).lower(),
     }
@@ -273,6 +344,12 @@ def caveat_tags(explainer: Scored, days: Sequence[date]) -> dict[str, str]:
 def caveat_lines(explainer: Scored, days: Sequence[date]) -> list[str]:
     """The same, as lines of a result table; none when the number is none of them."""
     lines = []
+    if hints_in_view(explainer):
+        lines.append(
+            f"HINTS WRITTEN WITH TUNING MISSES IN VIEW: {explainer.name}'s general hints (a "
+            "latency against a packet loss, the two JVM faults) were written knowing misses of the "
+            "rules explainer on the tuning days: its number on those days is not a clean measure"
+        )
     if found := in_sample_days(explainer, days):
         lines.append(
             f"IN-SAMPLE: scored on days the explainer was fitted on ({_days_text(found)}): not "
@@ -285,11 +362,22 @@ def caveat_lines(explainer: Scored, days: Sequence[date]) -> list[str]:
             "clean measure"
         )
     if found := chosen_tuning_days(explainer, days):
+        rules = rules_read(explainer)
+        chosen = explainer.name if rules is None or rules is explainer else _reviewed_name(rules)
         lines.append(
-            f"CHOSEN ON THE TUNING DAYS: {explainer.name} was chosen with these days in view "
+            f"CHOSEN ON THE TUNING DAYS: {chosen} was chosen with these days in view "
             f"({_days_text(found)}): its number on them is a chosen one, not a clean measure"
         )
     return lines
+
+
+def _reviewed_name(rules: RulesExplainer) -> str:
+    return f"{rules.name}, which this explainer reviews,"
+
+
+def workers_of(explainer: Scored) -> int:
+    """How many of its calls may overlap (`scoring.supplied_trigger.explain_triggers`)."""
+    return explainer.workers if isinstance(explainer, LlmExplainer) else 1
 
 
 def _days_text(days: Sequence[date]) -> str:
@@ -349,7 +437,27 @@ def build_parser(
     parser.add_argument(
         "--calibration",
         type=check_version_id,
-        help="rules explainers only, required: the version of its calibration",  # pragma: no mutate
+        help="rules and LLM explainers, required: the calibration version",  # pragma: no mutate
+    )
+    parser.add_argument(
+        "--mode",
+        choices=[mode.value for mode in Mode],
+        help="LLM explainers only, required: the evidence alone, or with "  # pragma: no mutate
+        f"the answer of {REVIEWED} to review",  # pragma: no mutate
+    )
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        choices=range(1, MAX_REPEATS + 1),
+        help="LLM explainers only: times it is scored, each with its seed; "  # pragma: no mutate
+        f"default {DEFAULT_REPEATS}",  # pragma: no mutate
+    )
+    parser.add_argument(
+        "--swap-components",
+        action="store_true",
+        default=None,
+        help="LLM explainers only, train days only: exchange the component "  # pragma: no mutate
+        "numbers in what the model reads",  # pragma: no mutate
     )
     return parser
 
@@ -358,6 +466,11 @@ def _variant(parser: argparse.ArgumentParser, args: argparse.Namespace) -> dict[
     """The explainer's fields of the request; a variant option of another explainer, or the
     rules explainer without its calibration, is refused (exit 2)."""
     variant = {"source": args.source, "design": args.design, "calibration": args.calibration}
+    asked = {"mode": args.mode, "repeats": args.repeats, "swap-components": args.swap_components}
+    if args.explainer in PROMPTS:
+        return _llm_variant(parser, args)
+    if given := [f"--{key}" for key, value in asked.items() if value is not None]:
+        parser.error(f"{', '.join(given)}: options of {', '.join(PROMPTS)} only")
     if args.explainer not in VERSIONS:
         given = [f"--{key}" for key, value in variant.items() if value is not None]
         if given:
@@ -373,6 +486,22 @@ def _variant(parser: argparse.ArgumentParser, args: argparse.Namespace) -> dict[
     }
 
 
+def _llm_variant(parser: argparse.ArgumentParser, args: argparse.Namespace) -> dict[str, Any]:
+    """The same for an LLM explainer: it needs its mode and its calibration."""
+    refused = [f"--{key}" for key in ("source", "design") if getattr(args, key) is not None]
+    if refused:
+        parser.error(f"{', '.join(refused)}: options of {_RULES_NAMES} only")
+    if args.mode is None or args.calibration is None:
+        parser.error(f"--explainer {args.explainer} needs --mode MODE and --calibration VERSION")
+    return {
+        "explainer": args.explainer,
+        "calibration": args.calibration,
+        "mode": Mode(args.mode),
+        "repeats": args.repeats or DEFAULT_REPEATS,
+        "swap_components": bool(args.swap_components),
+    }
+
+
 def parse_request(
     argv: list[str] | None = None, parser: argparse.ArgumentParser | None = None
 ) -> ExplainerRequest:
@@ -382,14 +511,14 @@ def parse_request(
     try:
         scenarios = select_scenarios(args.scenarios, read_catalogue(catalogue_path()))
         require_disjoint_windows([(scenario.name, scenario.window) for scenario in scenarios])
-    except ValueError as error:  # CatalogueError, OverlappingWindowsError
+        return ExplainerRequest(
+            tuple(scenarios),
+            timedelta(seconds=args.wait),
+            args.eval_days_granted_by_owner,
+            **_variant(parser, args),
+        )
+    except ValueError as error:  # CatalogueError, OverlappingWindowsError, the request's own
         parser.error(str(error))
-    return ExplainerRequest(
-        tuple(scenarios),
-        timedelta(seconds=args.wait),
-        args.eval_days_granted_by_owner,
-        **_variant(parser, args),
-    )
 
 
 def detector_experiment() -> Experiment:
@@ -406,9 +535,6 @@ def load_rules_explainer(db: Any, s3: S3Client, request: ExplainerRequest) -> Ru
     section = experiment.config["detector"]
     rules = DetectorRules.of_section(section)
     levels_days, level_rows = read_version(db, rules.normal_state, LEVEL_KIND)
-    calibration_days, calibration_rows = read_version(
-        db, request.calibration or "", CALIBRATION_KIND
-    )
     detector = DetectorEvidence(
         experiment.name,
         experiment.experiment_id,
@@ -417,15 +543,43 @@ def load_rules_explainer(db: Any, s3: S3Client, request: ExplainerRequest) -> Ru
         tuple(require_train_days(levels_days)),
         timedelta(minutes=section["quiet_minutes"]),
     )
-    calibration = calibration_of(
-        request.calibration or "", require_train_days(calibration_days), calibration_rows
-    )
+    calibration = load_calibration(db, request)
     return RulesExplainer(
         s3, calibration, detector, request.source, request.design, VERSIONS[request.explainer]
     )
 
 
-def explainer_or_constant(s3: S3Client, explainer: RulesExplainer | None) -> Scored:
+def load_calibration(db: Any, request: ExplainerRequest) -> Calibration:
+    """The calibration `request` names, read from `db` and fitted on train days only
+    (`TrainDaysOnlyError`)."""
+    version = request.calibration or ""
+    days, rows = read_version(db, version, CALIBRATION_KIND)
+    return calibration_of(version, require_train_days(days), rows)
+
+
+def load_llm_explainer(
+    db: Any, s3: S3Client, request: ExplainerRequest, base_url: str
+) -> LlmExplainer:
+    """The LLM explainer of `request`, its first repeat: the model server at `base_url`,
+    checked first (`LlmServerError`), its calibration, and for a reviewer the rules explainer
+    `REVIEWED` on the same calibration. Alone, no rule of the detector is even loaded."""
+    client = ChatClient(base_url, MODEL)
+    server = client.identity(TEMPLATE_KWARGS)
+    reviewed = None
+    if request.mode is Mode.REVIEWER:
+        reviewed = load_rules_explainer(db, s3, dataclasses.replace(request, explainer=REVIEWED))
+    return LlmExplainer(
+        s3,
+        load_calibration(db, request),
+        client,
+        server,
+        PROMPTS[request.explainer],
+        rules=reviewed,
+        swap=request.swap_components,
+    )
+
+
+def explainer_or_constant(s3: S3Client, explainer: Scored | None) -> Scored:
     """`explainer`, or when None the constant fitted on the labels of the train days and
     nothing else, the number to beat (`rca-evaluation` rule 11)."""
     if explainer is not None:
@@ -435,7 +589,7 @@ def explainer_or_constant(s3: S3Client, explainer: RulesExplainer | None) -> Sco
 
 
 def compute_result(
-    s3: S3Client, request: ExplainerRequest, explainer: RulesExplainer | None = None
+    s3: S3Client, request: ExplainerRequest, explainer: Scored | None = None
 ) -> ExplainerResult:
     """Read only: each scenario's incidents explained from a trigger at their t0 and scored,
     by `explainer`, or by the constant fitted on the train days' labels when None. An eval
@@ -453,7 +607,7 @@ def compute_result(
             scenario_of[trigger.trigger_id] = scenario.name
         missing_days |= set(missing)
     # One call over every scenario: the triggers are explained in time order across them.
-    explained = explain_supplied(scored, triggered, request.wait)
+    explained = explain_supplied(scored, triggered, request.wait, workers_of(scored))
     scenarios = tuple(
         ScenarioExplained(
             scenario, tuple(e for e in explained if scenario_of[e[0].trigger_id] == scenario.name)
@@ -466,14 +620,17 @@ def compute_result(
 
 
 def log_result(result: ExplainerResult) -> str:
-    """One MLflow run for the result; returns its id."""
+    """One MLflow run for the result, inside the run of its repeats for a repeat of a model;
+    returns its id."""
     mlflow.set_experiment(RESULT_MLFLOW_EXPERIMENT)
-    roles = ", ".join(roles_in_order(result.listed))
-    run_name = f"{result.explainer.title} on {roles}, wait {result.wait.total_seconds():.0f} s"
-    with mlflow.start_run(run_name=run_name, tags=_tags(result)) as run:
-        mlflow.log_params(_params(result))
+    explainer = result.explainer
+    name = run_name(result) + repeat_name(explainer)
+    with mlflow.start_run(run_name=name, tags=_tags(result), nested=is_repeat(explainer)) as run:
+        mlflow.log_params({**_params(result), **repeat_params(explainer)})
         log_run_provenance(DATASET_VERSION)
-        mlflow.log_metrics(result.score.metrics)
+        mlflow.log_metrics(_metrics(result))
+        for path, record in llm_artifacts(explainer).items():
+            mlflow.log_dict(record, path)
         if result.score.undefined:
             mlflow.set_tags({f"undefined.{k}": why for k, why in result.score.undefined.items()})
         if result.missing_label_days:
@@ -485,13 +642,72 @@ def log_result(result: ExplainerResult) -> str:
     return run.info.run_id
 
 
+def run_name(result: ExplainerResult) -> str:
+    roles = ", ".join(roles_in_order(result.listed))
+    return f"{result.explainer.title} on {roles}, wait {result.wait.total_seconds():.0f} s"
+
+
+def _metrics(result: ExplainerResult) -> dict[str, float]:
+    return {**result.score.metrics, **llm_metrics(result.explainer)}
+
+
+def _repeat(result: ExplainerResult) -> Repeat:
+    """What the summary of the repeats reads of one."""
+    firsts: dict[str, Pair | None] = {
+        trigger.trigger_id: first_pair(incident.candidates)
+        for explained in result.scenarios
+        for trigger, incident in explained.explained
+    }
+    table = render_table(result)
+    return Repeat(run_name(result), _tags(result), _params(result), _metrics(result), firsts, table)
+
+
+def first_pair(candidates: Sequence[Candidate]) -> Pair | None:
+    """The component and the reason of the first candidate; None without one."""
+    return next(((c.component, c.reason) for c in candidates), None)
+
+
+def known_tags(explainer: Scored, listed: Sequence[Scenario], stage: str) -> dict[str, str]:
+    """The tags of a result that are known before it is computed, at both stages."""
+    roles = roles_in_order(listed)
+    return {
+        **llm_tags(explainer),
+        **caveat_tags(explainer, days_of(listed)),
+        "day_roles": ",".join(roles),
+        "eval_days_scored": str(DayRole.EVAL in roles).lower(),
+        "stage": stage,
+        "explainer_name": explainer.name,
+    }
+
+
+def known_params(
+    explainer: Scored, listed: Sequence[Scenario], wait: timedelta, stage: str
+) -> dict[str, Any]:
+    """The same for its params."""
+    return {
+        **explainer.params(),
+        "stage": stage,
+        "wait_s": int(wait.total_seconds()),
+        "scenarios": ",".join(scenario.name for scenario in listed),
+        "scenario_count": len(listed),
+        "scored_days": ",".join(str(day) for day in days_of(listed)),
+    }
+
+
+def known_before(request: ExplainerRequest, explainer: LlmExplainer, stage: str) -> Known:
+    """What the run of the repeats of `explainer` says when it opens."""
+    listed = request.scenarios
+    return Known(
+        RESULT_MLFLOW_EXPERIMENT,
+        DATASET_VERSION,
+        known_tags(explainer, listed, stage),
+        known_params(explainer, listed, request.wait, stage),
+    )
+
+
 def _tags(result: ExplainerResult) -> dict[str, str]:
     return {
-        **caveat_tags(result.explainer, result.scored_days),
-        "day_roles": ",".join(roles_in_order(result.listed)),
-        "eval_days_scored": str(DayRole.EVAL in roles_in_order(result.listed)).lower(),
-        "stage": STAGE,
-        "explainer_name": result.explainer.name,
+        **known_tags(result.explainer, result.listed, STAGE),
         "time_given_by_trigger": "true",
         "time_element_note": ONSET_NOTE if estimates_onset(result.explainer) else TIME_ELEMENT_NOTE,
         **time_tags(result.explainer),
@@ -501,12 +717,7 @@ def _tags(result: ExplainerResult) -> dict[str, str]:
 def _params(result: ExplainerResult) -> dict[str, Any]:
     return {
         **scoring_params(),
-        **result.explainer.params(),
-        "stage": STAGE,
-        "wait_s": int(result.wait.total_seconds()),
-        "scenarios": ",".join(scenario.name for scenario in result.listed),
-        "scenario_count": len(result.listed),
-        "scored_days": ",".join(str(day) for day in result.scored_days),
+        **known_params(result.explainer, result.listed, result.wait, STAGE),
     }
 
 
@@ -538,6 +749,7 @@ def render_table(result: ExplainerResult) -> str:
         f"{incidents} incident(s)",
         "",
         *element_lines(result.score),
+        *llm_lines(result.explainer),
         *breakdown_lines(result.score.results),
     ]
     return "\n".join(lines)
@@ -608,14 +820,33 @@ def run(request: ExplainerRequest, config: Config) -> str:
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     s3 = S3Client.from_config(config)
     explainer = None
-    if request.explainer in VERSIONS:
+    if request.explainer != NAME:
         # autocommit: set, checked by require_shelkyr_endpoints; read only, it loads.
         with psycopg.connect(config.database_url or "", autocommit=True) as db:
             db.read_only = True
-            explainer = load_rules_explainer(db, s3, request)
+            if request.explainer in PROMPTS:
+                explainer = load_llm_explainer(db, s3, request, config.llm_base_url)
+            else:
+                explainer = load_rules_explainer(db, s3, request)
+    if isinstance(explainer, LlmExplainer):
+        return _run_repeats(s3, request, explainer)
     result = compute_result(s3, request, explainer)
     run_id = log_result(result)
     logger.info("Result logged to MLflow run %s:\n%s", run_id, render_table(result))
+    return run_id
+
+
+def _run_repeats(s3: S3Client, request: ExplainerRequest, explainer: LlmExplainer) -> str:
+    """The same for a model, scored `request.repeats` times."""
+
+    def score(one: LlmExplainer) -> Repeat:
+        result = compute_result(s3, request, one)
+        log_result(result)
+        return _repeat(result)
+
+    known = known_before(request, explainer, STAGE)
+    run_id, table = log_repeats(explainer, request.repeats, score, known)
+    logger.info("Result logged to MLflow run %s:\n%s", run_id, table)
     return run_id
 
 

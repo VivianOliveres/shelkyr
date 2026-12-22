@@ -366,3 +366,14 @@ def test_scoring_params_name_the_candidates_the_tolerance_and_the_bootstrap():
         "root_cause.bootstrap_resamples": BOOTSTRAP_RESAMPLES,
         "root_cause.bootstrap_confidence": BOOTSTRAP_CONFIDENCE,
     }
+
+
+def test_no_usable_answer_scores_as_no_candidate_and_says_so():
+    incident = Incident(at(9, 10), COMPONENTS[0], REASONS[0])
+
+    unusable, empty = score_incident(incident, None), score_incident(incident, ())
+
+    assert (unusable.candidates, unusable.ranks) == (empty.candidates, empty.ranks)
+    assert pool_results([unusable]).metrics == pool_results([empty]).metrics
+    assert result_record(unusable)["answered"] is False
+    assert "answered" not in result_record(empty)

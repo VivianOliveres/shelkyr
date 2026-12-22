@@ -4,10 +4,13 @@ the table and what is logged."""
 
 import dataclasses
 import logging
-from datetime import date, timedelta
+import threading
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from fixed_llm import RIGHT, fixed_llm
+from llm_server_fake import MODEL, fake_server
 from mlflow_fake import FakeMlflow
 from normal_state_db import Forbidden
 from onset_explainer import onset_explainer
@@ -18,9 +21,15 @@ import scoring.explainer_result as cli
 from config import load_config
 from explainer.calibration import CalibrationMismatchError, scoring_values
 from explainer.constant import NAME, ConstantExplainer
-from explainer.rules import V1, V2, Design, Source
+from explainer.evidence import DateInPromptError, EvidenceTooLargeError
+from explainer.llm import WORKERS, LlmExplainer, Mode
+from explainer.llm_prompt import LLM_V1
+from explainer.rules import V1, V2, V3, Design, Source
+from llm.client import ChatClient, LlmServerError, PromptTooLongError
 from ml.normal_state import UnknownVersionError
 from replayer.isolation import ForeignEndpointError
+from replayer.replay import DATASET_VERSION
+from scoring import llm_result
 from scoring.catalogue import render
 from scoring.day_roles import TRAIN_DAYS, EvalDaysNotGrantedError, TrainDaysOnlyError
 from scoring.explainer_result import (
@@ -853,3 +862,282 @@ def test_log_result_of_rules_v2_adds_no_candidate_time_tag(s3, mlflow):
 
     assert "candidate_time" not in mlflow.tags
     assert mlflow.tags["time_element_note"] == TIME_ELEMENT_NOTE
+
+
+# The LLM explainer.
+
+LLM_ARGS = ["--wait", "300", "--explainer", "llm-v1", "--calibration", "cal-v1"]
+
+
+def llm_request(*scenarios: Scenario, **fields) -> ExplainerRequest:
+    return ExplainerRequest(
+        scenarios or (TRAIN,),
+        timedelta(seconds=300),
+        explainer="llm-v1",
+        calibration="cal-v1",
+        **fields,
+    )
+
+
+def test_parse_request_of_the_llm_explainer_reads_its_mode_and_its_repeats():
+    plain = parse_request(["train", *LLM_ARGS, "--mode", "alone"])
+    full = parse_request(
+        ["train", *LLM_ARGS, "--mode", "reviewer", "--repeats", "2", "--swap-components"]
+    )
+
+    assert plain == llm_request(mode=Mode.ALONE, repeats=3, swap_components=False)
+    assert full == llm_request(mode=Mode.REVIEWER, repeats=2, swap_components=True)
+    most = parse_request(["train", *LLM_ARGS, "--mode", "alone", "--repeats", "5"])
+    assert most.repeats == 5
+
+
+@pytest.mark.parametrize(
+    ("argv", "named"),
+    [
+        (LLM_ARGS, "--explainer llm-v1 needs --mode MODE and --calibration VERSION"),
+        ([*LLM_ARGS[:-2], "--mode", "alone"], "needs --mode MODE and --calibration VERSION"),
+        ([*LLM_ARGS, "--mode", "other"], "invalid choice"),
+        ([*LLM_ARGS, "--mode", "alone", "--repeats", "0"], "invalid choice"),
+        ([*LLM_ARGS, "--mode", "alone", "--repeats", "6"], "invalid choice"),
+        (
+            [*LLM_ARGS, "--mode", "alone", "--source", "rules", "--design", "D1"],
+            "--source, --design: options of rules-v1, rules-v2 and rules-v3 only",
+        ),
+        (
+            ["--wait", "300", "--mode", "alone", "--repeats", "1", "--swap-components"],
+            "--mode, --repeats, --swap-components: options of llm-v1 only",
+        ),
+        (
+            ["--wait", "300", "--explainer", "rules-v3", "--calibration", "c", "--repeats", "2"],
+            "--repeats: options of llm-v1 only",
+        ),
+    ],
+)
+def test_parse_request_refuses_options_of_another_explainer_or_an_llm_without_its_own(
+    argv, named, capsys
+):
+    with pytest.raises(SystemExit) as refused:
+        parse_request(["train", *argv])
+
+    assert refused.value.code == 2
+    assert named in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("scenario", ["tuning", "2021-03-23-day"])
+def test_parse_request_refuses_swapped_names_on_a_day_that_is_not_a_train_day(scenario, capsys):
+    argv = [scenario, *LLM_ARGS, "--mode", "alone", "--swap-components"]
+
+    with pytest.raises(SystemExit) as refused:
+        parse_request([*argv, "--eval-days-granted-by-owner"])
+
+    assert refused.value.code == 2
+    assert "--swap-components on a day that is not a train day" in capsys.readouterr().err
+
+
+def versions() -> Versions:
+    return Versions(
+        {
+            "rule-levels-train-v4": ("rule_level", [D04, D05], [LEVEL_ROW]),
+            "cal-v1": ("family_calibration", [D04, D06], [controls_row()]),
+        }
+    )
+
+
+def test_load_llm_explainer_alone_loads_no_rule_of_the_detector(s3, monkeypatch):
+    monkeypatch.setattr(cli, "load_rules_explainer", Forbidden("the rules explainer"))
+    with fake_server() as server:
+        loaded = cli.load_llm_explainer(versions(), s3, llm_request(), server.url)
+
+    assert (loaded.title, loaded.rules, loaded.swap) == ("llm-v1 alone", None, False)
+    assert loaded.server.model == MODEL
+    assert loaded.client == ChatClient(server.url, MODEL)
+    assert loaded.fitted_on == (D04, D06)
+    assert (loaded.repeat, loaded.s3) == (1, s3)
+
+
+def test_load_llm_explainer_reviewer_reads_rules_v3_on_the_same_calibration(s3):
+    asked = llm_request(mode=Mode.REVIEWER, swap_components=True)
+    with fake_server() as server:
+        loaded = cli.load_llm_explainer(versions(), s3, asked, server.url)
+
+    assert loaded.rules is not None and loaded.rules.version is V3
+    assert loaded.rules.s3 is s3
+    assert (loaded.rules.source, loaded.rules.design) == (Source.RULES, Design.D1)
+    assert loaded.rules.calibration.version_id == loaded.calibration.version_id == "cal-v1"
+    assert loaded.swap
+
+
+def test_load_llm_explainer_checks_the_server_before_the_database(s3):
+    with fake_server() as server:
+        server.models = ["another-model"]
+        with pytest.raises(LlmServerError, match="another-model"):
+            cli.load_llm_explainer(Forbidden("a table"), s3, llm_request(), server.url)
+
+
+def test_load_llm_explainer_of_a_calibration_fitted_on_a_tuning_day_refuses(s3):
+    db = Versions({"cal-v1": ("family_calibration", [D04, D09], [controls_row()])})
+    with fake_server() as server, pytest.raises(TrainDaysOnlyError, match="2021-03-09"):
+        cli.load_llm_explainer(db, s3, llm_request(), server.url)
+
+
+def llm_result_of(s3, scenario: Scenario, **fields) -> cli.ExplainerResult:
+    return compute_result(s3, llm_request(scenario), fixed_llm(**fields))
+
+
+@pytest.mark.parametrize(
+    ("reviewer", "tags"),
+    [
+        (False, {}),
+        (True, {CHOSEN_TAGS[0]: "true", CHOSEN_TAGS[1]: "true"}),
+    ],
+)
+def test_a_tuning_number_is_chosen_for_the_reviewer_of_rules_v3_only(s3, mlflow, reviewer, tags):
+    result = llm_result_of(s3, TUNING, reviewer=reviewer)
+
+    log_result(result)
+
+    lines = render_table(result).split("\n")
+    chosen = CHOSEN_LINE.replace("rules-v2 was", "rules-v3, which this explainer reviews, was")
+    assert (chosen in lines) is reviewer
+    assert (RULES_IN_VIEW_LINE in lines) is reviewer
+    assert mlflow.tags["detector_rules_in_view"] == str(reviewer).lower()
+    assert {key: value for key, value in mlflow.tags.items() if key in CHOSEN_TAGS} == tags
+    assert mlflow.tags["prompt_chosen_on"] == "train"
+
+
+def test_a_repeat_is_logged_inside_the_run_of_the_whole_with_its_exchanges(s3, mlflow):
+    log_result(llm_result_of(s3, TUNING))
+
+    assert (mlflow.run_name, mlflow.nested) == (
+        "llm-v1 alone on tuning, wait 300 s, repeat 1",
+        True,
+    )
+    assert mlflow.params["explainer.llm.repeat"] == 1
+    assert mlflow.metrics["llm.valid_answers"] == 2
+    assert mlflow.metrics["root_cause.component_top1"] == 1
+    assert len(mlflow.artifacts["llm/exchanges.json"]["exchanges"]) == 2
+    assert "answers: 2 valid over 2 trigger(s)" in mlflow.artifacts[TABLE_ARTIFACT]
+    assert "TIME FROM THE ONSET ESTIMATE" in mlflow.artifacts[TABLE_ARTIFACT]
+
+
+def test_a_result_of_another_explainer_gains_nothing_of_the_models(s3, mlflow):
+    log_result(compute_result(s3, request(TUNING)))
+
+    logged = (mlflow.tags, mlflow.params, mlflow.metrics, mlflow.artifacts)
+    names = [key for of in logged for key in of]
+    assert not [key for key in names if "llm" in key or key in ("explainer_mode", "repeats")]
+    assert not mlflow.nested
+    assert "answers:" not in mlflow.artifacts[TABLE_ARTIFACT]
+
+
+def test_the_calls_of_a_model_overlap_and_those_of_another_explainer_do_not():
+    assert cli.workers_of(fixed_llm()) == WORKERS > 1
+    assert cli.workers_of(onset_explainer()) == cli.workers_of(ConstantExplainer("a", "b", (), 1))
+    assert cli.workers_of(onset_explainer()) == 1
+
+
+def test_run_of_the_llm_explainer_scores_it_once_per_repeat(s3, mlflow, monkeypatch, connections):
+    # Wrong at the second repeat: each is scored on its own.
+    model = fixed_llm(lambda repeat, trigger: RIGHT if repeat == 1 else tuple(reversed(RIGHT)))
+    loaded = []
+
+    def load(db, store, asked, base_url) -> LlmExplainer:
+        loaded.append((db.read_only, store, asked, base_url))
+        return model
+
+    outer = FakeMlflow()
+    monkeypatch.setattr(mlflow, "set_tracking_uri", lambda uri: None, raising=False)
+    monkeypatch.setattr(llm_result, "mlflow", outer)
+    monkeypatch.setattr(llm_result, "log_run_provenance", outer.log_provenance)
+    monkeypatch.setattr(cli.S3Client, "from_config", lambda config: s3)
+    monkeypatch.setattr(cli, "load_llm_explainer", load)
+    asked = llm_request(TUNING, repeats=2)
+
+    cli.run(asked, load_config(OWN))
+
+    assert loaded == [(True, s3, asked, "http://127.0.0.1:28000/v1")]
+    assert mlflow.run_name == "llm-v1 alone on tuning, wait 300 s, repeat 2"
+    assert outer.tags["mlflow.runName"] == "llm-v1 alone on tuning, wait 300 s, 2 repeat(s)"
+    name = "root_cause.component_top1"
+    assert (outer.metrics[f"range.{name}.min"], outer.metrics[f"range.{name}.max"]) == (0, 1)
+    assert outer.metrics["repeats.same_first_component"] == 0
+    assert "explainer.llm.repeat" not in outer.params  # of a repeat, not of the whole
+
+
+def test_a_reviewed_or_unanswered_first_candidate_is_none_without_candidates(s3):
+    result = compute_result(s3, llm_request(TUNING), fixed_llm(lambda repeat, trigger: None))
+
+    assert set(cli._repeat(result).firsts.values()) == {None}
+    assert result.score.metrics["root_cause.candidates"] == 0
+
+
+def test_the_refusals_of_the_llm_explainer_are_expected_errors():
+    assert {LlmServerError, EvidenceTooLargeError, DateInPromptError} <= set(EXPECTED_ERRORS)
+    assert issubclass(PromptTooLongError, LlmServerError)
+
+
+def test_the_calls_of_a_model_overlap_in_a_result(s3):
+    together = threading.Barrier(2, timeout=10)  # broken unless every call is open at once
+
+    def answer(repeat: int, trigger: datetime) -> tuple[tuple[str, str], ...]:
+        together.wait()
+        return RIGHT
+
+    model = fixed_llm(answer)
+
+    compute_result(s3, llm_request(TUNING), model)
+
+    assert len(model.calls) == 2
+
+
+HINTS_LINE = "HINTS WRITTEN WITH TUNING MISSES IN VIEW: llm-v1's general hints"
+HINTS_TAG = "prompt_hints_tuning_misses_in_view"
+
+
+@pytest.mark.parametrize("reviewer", [False, True])
+def test_a_result_of_llm_v1_says_its_hints_were_written_with_tuning_misses_in_view(
+    s3, mlflow, reviewer
+):
+    result = llm_result_of(s3, TUNING, reviewer=reviewer)
+
+    log_result(result)
+
+    assert mlflow.tags[HINTS_TAG] == "true"
+    assert render_table(result).split("\n")[3].startswith(HINTS_LINE)  # among the first lines
+    # A caveat of its own: alone, no version chosen on the tuning days.
+    assert ("tuning_number_chosen" in mlflow.tags) is reviewer
+
+
+def test_a_prompt_without_such_hints_or_another_explainer_does_not_say_so(s3):
+    free = dataclasses.replace(LLM_V1, tuning_misses_in_view=False)
+    for explainer in (dataclasses.replace(fixed_llm(), prompt=free), onset_explainer()):
+        assert HINTS_TAG not in cli.caveat_tags(explainer, [D09])
+        assert not any("HINTS" in line for line in cli.caveat_lines(explainer, [D09]))
+
+
+@pytest.mark.parametrize(("scenario", "marked"), [(TRAIN, "false"), (EVAL, "true")])
+def test_what_is_known_before_scoring_holds_the_roles_the_eval_marking_and_the_caveats(
+    scenario, marked
+):
+    known = cli.known_before(llm_request(scenario), fixed_llm(reviewer=True), "a stage")
+
+    assert (known.experiment, known.dataset_version) == (RESULT_MLFLOW_EXPERIMENT, DATASET_VERSION)
+    assert known.tags["day_roles"] == scenario.role.value
+    assert known.tags["eval_days_scored"] == marked
+    assert known.tags[HINTS_TAG] == "true"
+    assert known.tags["version_chosen_with_tuning_in_view"] == "true"
+    assert (known.tags["stage"], known.params["stage"]) == ("a stage", "a stage")
+    assert known.params["scenarios"] == scenario.name
+    assert known.params["wait_s"] == 300
+    assert known.params["explainer.name"] == "llm-v1"
+
+
+def test_an_incident_without_a_usable_answer_is_marked_and_no_other_is(s3, mlflow):
+    first = at(9, 0, 30)
+    model = fixed_llm(lambda repeat, trigger: None if trigger == first else RIGHT)
+
+    log_result(compute_result(s3, llm_request(TUNING), model))
+
+    incidents = mlflow.artifacts[INCIDENTS_ARTIFACT]["incidents"]
+    assert [record.get("answered") for record in incidents] == [False, None]
+    assert incidents[0]["candidates"] == []

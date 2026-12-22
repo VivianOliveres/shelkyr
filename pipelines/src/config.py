@@ -47,6 +47,8 @@ class Config:
     database_url: str | None = field(repr=False)
     # As written in the environment: the isolation check names a value that is not a port.
     anomaly_detector_port: str
+    # The OpenAI-compatible API of the LLM explainer's model server (`just llm-up`).
+    llm_base_url: str
     # The names of the REDIRECTING_VARIABLES set in the environment; never their values.
     redirecting_variables: tuple[str, ...] = ()
 
@@ -72,6 +74,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         schema_registry_url=env.get("SHELKYR_SCHEMA_REGISTRY_URL", "http://127.0.0.1:28081"),
         database_url=env.get("SHELKYR_DATABASE_URL"),
         anomaly_detector_port=env.get("SHELKYR_ANOMALY_DETECTOR_PORT", "28090"),
+        llm_base_url=env.get("SHELKYR_LLM_BASE_URL", "http://127.0.0.1:28000/v1"),
         redirecting_variables=tuple(name for name in REDIRECTING_VARIABLES if env.get(name)),
     )
 

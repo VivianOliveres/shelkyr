@@ -2,6 +2,7 @@
 the dismissed detections removed before the second detection scoring, and each incident
 scored on the candidates of the detection the matching gave it."""
 
+import threading
 from datetime import datetime, timedelta
 
 import pytest
@@ -97,6 +98,35 @@ def test_a_detection_explained_with_no_candidate_is_dismissed():
 
     assert explained.dismissed
     assert explained.candidates == ()
+
+
+def test_a_detection_without_a_usable_answer_is_not_dismissed_and_has_no_candidate():
+    class Unusable:
+        def explain(self, trigger_time: datetime, read_until: datetime) -> None:
+            return None
+
+    runs = [("a", [detection(0, at(9, 10, 31))])]
+
+    (explained,) = explain_detections(Unusable(), runs, WAITS[1])
+
+    assert not explained.answered
+    assert not explained.dismissed
+    assert explained.candidates == ()
+
+
+def test_explain_detections_with_workers_overlaps_the_calls_and_keeps_the_time_order():
+    both = threading.Barrier(2, timeout=10)  # broken unless two calls are open at once
+
+    class Waiting(Stub):
+        def explain(self, *args: object, **kwargs: object) -> tuple[Candidate, ...]:
+            both.wait()
+            return super().explain(*args, **kwargs)
+
+    runs = [("b", [detection(0, at(12, 10, 32))]), ("a", [detection(1, at(9, 10, 31))])]
+
+    explained = explain_detections(Waiting(), runs, WAITS[1], workers=2)
+
+    assert explained == explain_detections(Stub(), runs, WAITS[1])
 
 
 # The two detection rows.

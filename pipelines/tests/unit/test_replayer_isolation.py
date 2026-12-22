@@ -46,6 +46,8 @@ def test_require_shelkyr_endpoints_with_the_defaults_passes():
         ("SHELKYR_DATABASE_URL", "postgresql://u:invented-pw@127.0.0.1:5432/shelkyr"),
         ("SHELKYR_DATABASE_URL", "postgresql://u:invented-pw@db.example:25432/shelkyr"),
         ("SHELKYR_DATABASE_URL", "postgresql://u:invented-pw@127.0.0.1:30000/shelkyr"),
+        ("SHELKYR_LLM_BASE_URL", "http://127.0.0.1:8000/v1"),
+        ("SHELKYR_LLM_BASE_URL", "https://api.example/v1"),
         ("SHELKYR_ANOMALY_DETECTOR_PORT", "8080"),
         ("SHELKYR_ANOMALY_DETECTOR_PORT", "30000"),
         ("SHELKYR_ANOMALY_DETECTOR_PORT", "28090@detector.example"),

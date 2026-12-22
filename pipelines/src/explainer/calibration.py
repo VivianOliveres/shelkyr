@@ -67,6 +67,9 @@ MAX_NEGATIVE_SHARE = 0.01
 MIN_POSITIVE_SHARE = 0.30
 
 SCORES_SCHEMA = pl.Schema({"component": pl.String, "family": pl.String, "score": pl.Float64})
+SERIES_SCORES_SCHEMA = pl.Schema(
+    {"component": pl.String, "family": pl.String, "series": pl.String, "score": pl.Float64}
+)
 _SERIES = ["component", "family", "series", "direction"]
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -116,8 +119,22 @@ def counter_series(steps: pl.DataFrame) -> pl.DataFrame:
 def window_scores(
     points: pl.DataFrame, trigger_time: datetime, read_until: datetime
 ) -> pl.DataFrame:
-    """`SCORES_SCHEMA`: the score of each family of each component at the trigger, from
-    `points` (`POINTS_SCHEMA`, sorted by time) up to `read_until` (the module docstring)."""
+    """`SCORES_SCHEMA`: the score of each family of each component at the trigger, the largest
+    of its series' (`series_scores`)."""
+    return (
+        series_scores(points, trigger_time, read_until)
+        .group_by("component", "family")
+        .agg(pl.col("score").max())
+        .cast(SCORES_SCHEMA)
+        .sort("component", "family")
+    )
+
+
+def series_scores(
+    points: pl.DataFrame, trigger_time: datetime, read_until: datetime
+) -> pl.DataFrame:
+    """`SERIES_SCORES_SCHEMA`: the score of each series at the trigger, from `points`
+    (`POINTS_SCHEMA`, sorted by time) up to `read_until` (the module docstring)."""
     at = pl.col("at")
     lead = instant(trigger_time - TRIGGER_LEAD)
     times = points["at"].dt.epoch("ms")
@@ -155,10 +172,10 @@ def window_scores(
     return (
         near.filter(at > lead)
         .join(reference, on=_SERIES, how="inner", validate="m:1")
-        .group_by("component", "family")
+        .group_by("component", "family", "series")
         .agg(sided.clip(upper_bound=Z_CAP).max().alias("score"))
-        .cast(SCORES_SCHEMA)
-        .sort("component", "family")
+        .cast(SERIES_SCORES_SCHEMA)
+        .sort("component", "family", "series")
     )
 
 
@@ -191,7 +208,10 @@ class Calibration:
 
     def judge(self, scores: pl.DataFrame, wait_s: int) -> pl.DataFrame:
         """`scores` (`SCORES_SCHEMA`) with `p` and `excess` against the controls of the same
-        component, family and wait; a family without controls is dropped. Raises
+        component, family and wait; a family without controls is dropped. The scores of single
+        series (`SERIES_SCORES_SCHEMA`) are judged the same way, against the controls of their
+        FAMILY: `p` is then the share of the controls where any series of the family scored as
+        high, never lower than the series' own would be; the version holds none per series. Raises
         `ValueError` for a wait the version was not fitted at."""
         if wait_s not in self.waits:
             raise ValueError(
@@ -199,15 +219,15 @@ class Calibration:
                 f"{self.version_id} was fitted at"
             )
         rows = []
-        for component, family, score in scores.iter_rows():
-            controls = self.controls.get((component, family, wait_s))
+        for *of, score in scores.iter_rows():
+            controls = self.controls.get((of[0], of[1], wait_s))
             if controls is None or not controls.size:
                 continue
             at_or_above = controls.size - int(np.searchsorted(controls, score, side="left"))
             p = (1 + at_or_above) / (1 + controls.size)
             quantile = float(np.quantile(controls, EXCESS_QUANTILE))
-            rows.append((component, family, score, p, score / max(quantile, SCALE_EPSILON)))
-        schema = {**SCORES_SCHEMA, "p": pl.Float64, "excess": pl.Float64}
+            rows.append((*of, score, p, score / max(quantile, SCALE_EPSILON)))
+        schema = {**scores.schema, "p": pl.Float64, "excess": pl.Float64}
         return pl.DataFrame(rows, schema=schema, orient="row")
 
 

@@ -124,6 +124,7 @@ class IncidentResult:
     incident: Incident
     candidates: tuple[Candidate, ...]  # ranked, the first is top-1
     ranks: dict[Element, int | None]  # the rank of the first candidate right on it, from 1
+    answered: bool = True  # False: the explainer had no usable answer, hence no candidate
 
     @property
     def invalid(self) -> int:
@@ -156,10 +157,13 @@ def require_known_label(incident: Incident) -> None:
         )
 
 
-def score_incident(incident: Incident, candidates: Sequence[Candidate]) -> IncidentResult:
-    """Score one incident's ranked candidates. Raises `TooManyCandidatesError` for more than
-    `CANDIDATES`, `UnknownLabelError` for a label off the closed lists."""
+def score_incident(incident: Incident, candidates: Sequence[Candidate] | None) -> IncidentResult:
+    """Score one incident's ranked candidates; None, no usable answer, is scored as no candidate
+    and marked. Raises `TooManyCandidatesError` for more than `CANDIDATES`, `UnknownLabelError`
+    for a label off the closed lists."""
     require_known_label(incident)
+    answered = candidates is not None
+    candidates = candidates or ()
     if len(candidates) > CANDIDATES:
         raise TooManyCandidatesError(
             f"{len(candidates)} candidate(s) for the incident at {_iso(incident.t0)}. Expected at "
@@ -170,7 +174,7 @@ def score_incident(incident: Incident, candidates: Sequence[Candidate]) -> Incid
         element: next((rank for rank, on in enumerate(right, start=1) if element in on), None)
         for element in Element
     }
-    return IncidentResult(incident, tuple(candidates), ranks)
+    return IncidentResult(incident, tuple(candidates), ranks, answered)
 
 
 def _right_on(candidate: Candidate, incident: Incident) -> set[Element]:
@@ -261,6 +265,8 @@ def result_record(result: IncidentResult) -> dict[str, Any]:
             for rank, candidate in enumerate(result.candidates, start=1)
         ],
         "ranks": {element.value: rank for element, rank in result.ranks.items()},
+        # Said when it is so, apart from an explainer that found no root cause.
+        **({} if result.answered else {"answered": False}),
     }
 
 

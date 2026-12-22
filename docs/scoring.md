@@ -868,6 +868,97 @@ the estimate moved no onset.
 reasons are not tested here. The number to beat is far below: the constant has component and
 reason right on 1 of 43.
 
+## The LLM explainer `llm-v1`: the method
+
+Built on 2026-12-22 (`.claude/decisions/architecture.md`, "The LLM explainer is one call over
+evidence that code selects"; the model and its settings: `.claude/decisions/llm-policy.md`, same
+date). This section says what it does. It has no accuracy result yet: the runs made while
+building it, on a few train triggers, checked that the chain works and are not a measure. The
+runs of that morning (MLflow `dd3818b1`, `fa00ce8c`, `39835fa1`, `7f6148bf`) also predate the
+corrections of an independent review, to the minutes of the evidence, the text of the prompt and
+the setting of the reasoning: no result is read against them. No score chose a correction, so the
+name stays `llm-v1`; from here on the hashes of the texts and the version of the evidence are
+logged with every run.
+
+**One call per trigger.** Code selects the evidence (`explainer.evidence`), the model reads it
+once and gives three ranked candidates under a schema (`explainer.llm_prompt`,
+`explainer.llm_answer`). It is scored by the two commands above, on the same triggers, waits,
+guards and metrics as the rules explainer.
+
+**What the model reads**, from the telemetry the rules explainer reads, nothing after the read
+limit:
+
+- each family of each component with its p against the quiet periods of the train days
+  (`explainer.calibration`), and its excess over them;
+- the most unusual series, minute by minute from 15 minutes before the trigger to the read
+  limit, with the unit where it is known and the usual range (5th to 95th percentile of the
+  hour before). A series is ranked against the controls of its family: there are none per
+  series;
+- the slowed inbound calls of each callee, per minute: how many, the spread of their gaps, and
+  the minutes without any call;
+- the log templates whose rate changed, digits and ids masked.
+
+A series counted from the logs or the traces has one point per minute of the clock, known at its
+end. It is written in the minute it covers, so that one event stands in the same minute in every
+section. A section that leaves series or templates out says how many.
+
+Every line has an id that the answer cites. Minutes are relative to the trigger: a prompt with a
+date, a time of day or an epoch is refused, and so is a pack over its number of lines or a prompt
+over the model's context. Nothing is cut in silence.
+
+**Two modes.** `alone`: the evidence only; no rule of the detector is computed. `reviewer`: the
+evidence, then the detector's rules that decided and the three candidates of `rules-v3`. The
+reviewer inherits the caveats of `rules-v3`: its number on the tuning days is a chosen one. The
+prompt itself is chosen on train days (tag `prompt_chosen_on`). It is not free of the tuning days
+all the same: its general hints (a latency against a packet loss, the two JVM faults) are textbook
+knowledge, written with the tuning misses behind `rules-v2` in view. Both modes say so in their
+own line and tag (`prompt_hints_tuning_misses_in_view`): a number on the tuning days is not a
+clean measure of either.
+
+**An unusable answer is not a dismissal.** An answer that is cut, unparsable, off the schema or
+that repeats a pair is never repaired. It is asked again once with another seed; after a second
+one the trigger has no candidate and counts as wrong. End to end its detection stays, where an
+explainer that answers "no candidate" dismisses it. The result gives the count. The model can
+also doubt the alert: this is logged and dismisses nothing.
+
+**Repeats.** The model samples, so a result is several repeats (3 by default), each scored on its
+own: the range of each metric and the number of triggers with the same first candidate in every
+repeat, never a vote. The repeats measure the sampling only. The interval over the incidents
+is each repeat's own, and is the wider uncertainty with this few incidents. A seed does not
+reproduce an answer: the server batches the requests that overlap. The logged exchanges are the
+record. The server is checked again before each repeat, and a change refuses the result.
+
+**The reasoning and its cap.** The reasoning is counted apart from the answer, by the server's
+tokenizer: at the cap, the server closed it and the answer comes from an unfinished reasoning
+(`llm.reasonings_cut`).
+How often it happens was measured on 2026-12-22 on 10 train triggers, mode alone, one repeat,
+without scoring an answer (scratch `llm-v1/finish_rate.py`):
+
+| effort | cap | ended by itself | reasoning tokens, median | seconds, median / max | wall time, 8 at once |
+|---|---|---|---|---|---|
+| medium | 3,000 | 0 of 10 | 2,999 | 76 / 77 | 135 s |
+| low | 3,000 | 0 of 10 | 2,999 | 74 / 76 | 133 s |
+| medium | 6,000 | 6 of 10 | 4,760 | 108 / 130 | 160 s |
+| **low** | **6,000** | **8 of 10** | 4,530 | 101 / 133 | 158 s |
+| medium | 12,000 | 9 of 10 | 5,918 | 120 / 229 | 229 s |
+
+The setting to take, fixed before the last two rows were measured, was the cheapest with 8 of
+10: `llm-v1` runs at low and 6,000. Ten triggers do not separate 6 of 10 from 8 of 10; what they
+do show is that 3,000 is too short. Some reasonings are still cut, and each result says how
+many. The effort is a sentence that the model's chat
+template adds before the instructions (`xhigh`, its default, and `low`; `medium` adds none).
+
+**The contamination check** (`--swap-components`, train days only). The dataset is public, so the
+model may have seen its incidents. The component numbers are exchanged within each type in what
+the model reads, and its answer is mapped back. A score that falls would mean the answers lean on
+the names. It does not test a memory of the values themselves.
+
+**What it assumes, and when it fails.** It assumes that the cause shows in the selected lines
+within the wait, and that general engineering knowledge is enough to tell a cause from its
+effects. It fails when the selection leaves the deciding series out, when two faults leave the
+same trace (a delay and a loss on a component without inbound spans), and when the reasoning
+reaches its cap before it concludes (`llm.reasonings_cut`).
+
 ## Sources
 
 1. A. Lavin, S. Ahmad, "Evaluating Real-time Anomaly Detection Algorithms – the Numenta

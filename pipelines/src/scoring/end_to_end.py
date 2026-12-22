@@ -13,7 +13,8 @@ after it, and is scored by incident through the detection matching"; `rca-evalua
   on every detection, the detector alone, and with the dismissed detections removed first
   (`without_dismissed`), the detector and the explainer. A dismissed false positive is one
   false positive fewer; a dismissed match leaves its incident to another detection of its
-  window, or missed.
+  window, or missed. An explainer without a usable answer (None, `scoring.supplied_trigger`)
+  dismisses nothing: its detection stays on both rows, without a candidate.
 - **Root cause by incident** (`explain_incidents`): an incident's candidates are those of the
   detection the matching gave it on the row with the dismissals removed, what an on-call
   person would read. An incident without a matched detection has no candidate:
@@ -61,11 +62,13 @@ class DetectionExplained:
     detection: Detection
     trigger: Trigger
     candidates: tuple[Candidate, ...]  # ranked
+    answered: bool = True  # False: the explainer had no usable answer
 
     @property
     def dismissed(self) -> bool:
-        """The explainer found no root cause: the alert is dismissed."""
-        return not self.candidates
+        """The explainer found no root cause: the alert is dismissed. No usable answer is not
+        one."""
+        return self.answered and not self.candidates
 
 
 @dataclass(frozen=True)
@@ -76,7 +79,10 @@ class IncidentExplained:
 
 
 def explain_detections(
-    explainer: Explainer, runs: Sequence[tuple[str, Sequence[Detection]]], wait: timedelta
+    explainer: Explainer,
+    runs: Sequence[tuple[str, Sequence[Detection]]],
+    wait: timedelta,
+    workers: int = 1,
 ) -> list[DetectionExplained]:
     """Every detection of `runs`, (scenario, its run's detections), explained up to its time
     plus `wait`, in order of time across the runs (then of trigger id). Raises as
@@ -88,8 +94,13 @@ def explain_detections(
     }
     triggers = [detection_trigger(scenario, d) for scenario, d in of_trigger.values()]
     return [
-        DetectionExplained(*of_trigger[trigger.trigger_id], trigger, candidates)
-        for trigger, candidates in explain_triggers(explainer, triggers, wait)
+        DetectionExplained(
+            *of_trigger[trigger.trigger_id],
+            trigger,
+            candidates or (),
+            answered=candidates is not None,
+        )
+        for trigger, candidates in explain_triggers(explainer, triggers, wait, workers)
     ]
 
 
@@ -116,7 +127,9 @@ def explain_incidents(
     """Every incident of `runs`, (scenario, its score with the dismissed detections removed),
     scored on the candidates of its matched detection, none when it has none; earliest
     first."""
-    candidates = {(e.scenario, e.detection.sequence): e.candidates for e in explained}
+    candidates = {
+        (e.scenario, e.detection.sequence): e.candidates if e.answered else None for e in explained
+    }
     incidents = [
         IncidentExplained(
             scenario,

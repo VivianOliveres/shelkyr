@@ -251,6 +251,8 @@ def test_explainer_import_graph_never_reaches_the_labels():
     explainer = {"explainer.rules", "explainer.telemetry", "explainer.families"}
     assert {"explainer.constant", "scoring.root_cause", *explainer} <= closure.keys()
     assert {"explainer.calibration", "ml.rule_features", "storage.s3_client"} <= closure.keys()
+    model = {"explainer.evidence", "explainer.llm", "explainer.llm_prompt", "explainer.llm_answer"}
+    assert {"llm.client", *model} <= closure.keys()
     assert not READERS & closure.keys()
     # Neither stage that joins a trigger back to its incident: the t0 one nor the detections'.
     assert {"scoring.supplied_trigger", "scoring.end_to_end"}.isdisjoint(closure)

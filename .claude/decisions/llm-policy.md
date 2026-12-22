@@ -45,3 +45,14 @@ first noisy series it met. It stays a variant to try on train.
 **What the pilot asks of the evidence**: a series is chosen by how unusual it is against quiet
 periods, not against its own last hour (single-core CPU swings were picked); each series comes
 with its normal range; the slowed calls are given per minute, not pooled over two hours.
+
+## 2026-12-22: The local explainer reasons at low effort, up to 6,000 tokens
+
+**Problem**: with the cap of 3,000 of the entry above, no reasoning of 10 ended by itself, at
+medium or at low effort: a wrong answer could come from the cut and not from the evidence.
+**Decided** (by Claude, within the approved design): `reasoning_effort` low and
+`thinking_token_budget` 6,000 (replaces 3,000). Chosen by finish rate and cost on 10 train
+triggers, no answer scored: the cheapest setting where at least 8 of 10 reasonings end by
+themselves (8 of 10; the table is in `docs/scoring.md`). It is `llm-v1`'s setting and uses none
+of the three prompt versions; a later version may change it, on train.
+**Rejected**: medium at 6,000 (6 of 10); medium at 12,000 (9 of 10, 45% more wall time).

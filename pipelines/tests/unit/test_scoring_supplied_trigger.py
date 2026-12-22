@@ -1,6 +1,7 @@
 """The supplied-trigger stage (`scoring.supplied_trigger`): one trigger per incident at its t0,
 an id the scoring joins back on, and nothing but two instants reaching the explainer."""
 
+import threading
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 
@@ -140,3 +141,84 @@ def test_explain_triggers_with_a_wait_that_is_not_one_of_the_three_raises_before
         explain_triggers(spy, [Trigger("s/7", EARLY.t0)], timedelta(seconds=240))
 
     assert spy.calls == []
+
+
+class Unusable(Spy):
+    """An explainer without a usable answer at `EARLY`'s time."""
+
+    def explain(self, *args: object, **kwargs: object) -> Sequence[Candidate] | None:  # type: ignore[override]
+        found = super().explain(*args, **kwargs)
+        return None if args[0] == EARLY.t0 else found
+
+
+def test_explain_triggers_keeps_no_usable_answer_apart_from_no_candidate():
+    explained = explain_triggers(Unusable(), [Trigger("s/1", EARLY.t0)], WAITS[0])
+
+    assert explained == [(Trigger("s/1", EARLY.t0), None)]
+
+
+def test_explain_supplied_scores_no_usable_answer_as_no_candidate():
+    early, late = explain_supplied(Unusable(), supplied_triggers("s", [EARLY, LATE]), WAITS[0])
+
+    assert early[1].candidates == () and early[1].ranks[Element.TIME] is None
+    assert len(late[1].candidates) == 1
+
+
+class Waiting:
+    """An explainer whose calls return only once `together` of them are open at the same time."""
+
+    def __init__(self, together: int) -> None:
+        self.open = threading.Barrier(together, timeout=10)
+
+    def explain(self, trigger_time: datetime, read_until: datetime) -> Sequence[Candidate]:
+        self.open.wait()
+        return [Candidate("Tomcat01", "high CPU usage", trigger_time)]
+
+
+def test_explain_supplied_with_workers_overlaps_the_calls_and_keeps_the_time_order():
+    triggered = supplied_triggers("s", [LATE, EARLY])
+
+    explained = explain_supplied(Waiting(2), triggered, WAITS[0], workers=2)
+
+    assert [trigger.time for trigger, _ in explained] == [EARLY.t0, LATE.t0]
+    assert [result.candidates[0].time for _, result in explained] == [EARLY.t0, LATE.t0]
+
+
+def test_explain_triggers_without_workers_calls_in_the_thread_of_the_caller():
+    threads = []
+
+    class Where:
+        def explain(self, trigger_time: datetime, read_until: datetime) -> Sequence[Candidate]:
+            threads.append(threading.current_thread())
+            return []
+
+    explain_triggers(Where(), [Trigger("s/1", EARLY.t0)], WAITS[0])
+
+    assert threads == [threading.current_thread()]
+
+
+def test_explain_triggers_with_workers_raises_the_error_of_a_call():
+    with pytest.raises(TooManyCandidatesError, match="the trigger s/7"):
+        explain_triggers(Spy(copies=4), [Trigger("s/7", EARLY.t0)], WAITS[0], workers=2)
+
+
+def test_explain_triggers_never_overlaps_more_calls_than_its_workers():
+    lock, now, most = threading.Lock(), 0, 0
+    two = threading.Barrier(2, timeout=10)  # the calls run two by two, so two are open at once
+
+    class Counting:
+        def explain(self, trigger_time: datetime, read_until: datetime) -> Sequence[Candidate]:
+            nonlocal now, most
+            with lock:
+                now += 1
+                most = max(most, now)
+            two.wait()
+            with lock:
+                now -= 1
+            return []
+
+    triggers = [Trigger(f"s/{n:02}", EARLY.t0 + timedelta(minutes=n)) for n in range(40)]
+
+    explain_triggers(Counting(), triggers, WAITS[0], workers=2)
+
+    assert most == 2

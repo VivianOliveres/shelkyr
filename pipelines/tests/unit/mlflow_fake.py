@@ -28,12 +28,13 @@ class FakeMlflow:
     metrics: dict = field(default_factory=dict)
     artifacts: dict = field(default_factory=dict)
     ended: str | None = None
+    nested: bool = False
 
     def set_experiment(self, name: str) -> None:
         self.experiment = name
 
-    def start_run(self, run_name: str, tags: dict) -> FakeRun:
-        self.run_name, self.tags = run_name, dict(tags)
+    def start_run(self, run_name: str, tags: dict | None = None, nested: bool = False) -> FakeRun:
+        self.run_name, self.tags, self.nested = run_name, dict(tags or {}), nested
         return FakeRun(self)
 
     def log_params(self, params: dict) -> None:

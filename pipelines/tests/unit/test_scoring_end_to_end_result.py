@@ -6,11 +6,13 @@ Parquet under `tmp_path`, MLflow from a fake."""
 
 import dataclasses
 import logging
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from fixed_llm import RIGHT, fixed_llm
 from mlflow_fake import FakeMlflow
 from onset_explainer import onset_explainer
 from replayer_bronze import at
@@ -22,7 +24,7 @@ from explainer.constant import NAME, ConstantExplainer
 from explainer.rules import DETECTOR_EXPERIMENT, V2
 from ml.normal_state import UnknownVersionError
 from replayer.isolation import ForeignEndpointError
-from scoring import experiment_result, explainer_result
+from scoring import experiment_result, explainer_result, llm_result
 from scoring.catalogue import render
 from scoring.day_roles import TRAIN_DAYS, EvalDaysNotGrantedError
 from scoring.detection import Exclusion, ExclusionCategory, exclusions_version
@@ -797,3 +799,107 @@ def test_log_result_of_a_version_estimating_the_onset_tags_the_candidate_time(db
 
     assert mlflow.tags["candidate_time"] == "onset estimate"
     assert mlflow.tags["time_given_by_trigger"] == "false"
+
+
+# The LLM explainer.
+
+
+def llm_request(**fields) -> ExplainerRequest:
+    return ExplainerRequest(
+        (TUNING,),
+        timedelta(seconds=300),
+        explainer="llm-v1",
+        calibration="cal-v1",
+        **fields,
+    )
+
+
+def test_a_model_without_a_usable_answer_dismisses_nothing(db, s3, mlflow):
+    # No usable answer on Mysql02's own detection and on the false positive.
+    unusable = (at(9, 0, 21), at(9, 0, 59))
+    model = fixed_llm(lambda repeat, trigger: None if trigger in unusable else RIGHT)
+
+    result = compute_result(db, s3, llm_request(), model)
+    log_result(result)
+
+    m = mlflow.metrics
+    assert m["end_to_end.detections_dismissed"] == 0
+    assert result.after_dismissal.metrics == result.detector.pooled.metrics
+    assert (m["llm.unanswered"], m["llm.triggers"]) == (2, 5)
+    records = mlflow.artifacts[DETECTIONS_ARTIFACT]["detections"]
+    assert [r["answered"] for r in records if "answered" in r] == [False, False]
+    assert [r["dismissed"] for r in records] == [False] * 5
+    incidents = mlflow.artifacts[INCIDENTS_ARTIFACT]["incidents"]
+    assert [record.get("answered") for record in incidents] == [None, False]
+    # The incident keeps its detection, without a candidate: wrong, never dropped.
+    assert m[f"{DETECTED}root_cause.incidents"] == 2
+    assert m[f"{DETECTED}root_cause.component_top3"] == 1
+
+
+def test_the_repeat_of_a_model_is_logged_inside_the_run_of_the_whole(db, s3, mlflow):
+    log_result(compute_result(db, s3, llm_request(), fixed_llm(reviewer=True)))
+
+    assert mlflow.run_name == "llm-v1 reviewer end to end on tuning, wait 300 s, repeat 1"
+    assert mlflow.nested
+    assert mlflow.params["explainer.llm.repeat"] == 1
+    assert mlflow.tags["explainer_mode"] == "reviewer"
+    assert mlflow.tags["tuning_number_chosen"] == "true"  # of rules-v3, reviewed
+    assert len(mlflow.artifacts["llm/exchanges.json"]["exchanges"]) == 5
+    assert "answers: 5 valid over 5 trigger(s)" in mlflow.artifacts[TABLE_ARTIFACT]
+
+
+def test_a_result_of_another_explainer_says_nothing_of_answers(db, s3, mlflow):
+    log_result(compute_result(db, s3, request(TUNING), stub()))
+
+    assert not mlflow.nested
+    assert not any("llm" in key for of in (mlflow.metrics, mlflow.params) for key in of)
+    records = mlflow.artifacts[DETECTIONS_ARTIFACT]["detections"]
+    assert not any("answered" in record for record in records)
+    assert "answers:" not in mlflow.artifacts[TABLE_ARTIFACT]
+
+
+def test_run_of_the_llm_explainer_scores_it_once_per_repeat(monkeypatch, opened, db, s3):
+    inner, outer, loaded = FakeMlflow(), FakeMlflow(), []
+    monkeypatch.setattr(inner, "set_tracking_uri", lambda uri: None, raising=False)
+    monkeypatch.setattr(cli, "mlflow", inner)
+    monkeypatch.setattr(cli, "log_run_provenance", inner.log_provenance)
+    monkeypatch.setattr(llm_result, "mlflow", outer)
+    monkeypatch.setattr(llm_result, "log_run_provenance", outer.log_provenance)
+    compute = cli.compute_result
+
+    def score(connection, store, asked, explainer):
+        assert (connection.read_only, store) == (True, "s3")
+        return compute(db, s3, asked, explainer)
+
+    monkeypatch.setattr(cli, "compute_result", score)
+
+    def load(connection, store, asked, base_url):
+        loaded.append((connection.read_only, store, asked, base_url))
+        return fixed_llm()
+
+    monkeypatch.setattr(cli, "load_llm_explainer", load)
+    asked = llm_request(repeats=2)
+
+    assert cli.run(asked, load_config(OWN)) == "result-run"
+
+    assert loaded == [(True, "s3", asked, "http://127.0.0.1:28000/v1")]
+    assert inner.run_name == "llm-v1 alone end to end on tuning, wait 300 s, repeat 2"
+    assert outer.tags["stage"] == "end to end, on the detector's detections"
+    assert outer.tags["day_roles"] == "tuning"
+    assert outer.metrics["repeats.count"] == 2
+    assert outer.metrics["repeats.triggers"] == 5  # every detection, not only the incidents'
+    assert outer.metrics["repeats.same_first_component_reason"] == 5
+
+
+def test_the_calls_of_a_model_overlap_in_a_result(db, s3):
+    together = threading.Barrier(5, timeout=10)  # broken unless every call is open at once
+
+    def answer(repeat: int, trigger: datetime) -> tuple[tuple[str, str], ...]:
+        together.wait()
+        return RIGHT
+
+    model = fixed_llm(answer)
+
+    compute_result(db, s3, llm_request(), model)
+
+    assert len(model.calls) == 5

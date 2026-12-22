@@ -15,6 +15,7 @@ from explainer.calibration import (
     COUNTER_PAYLOAD,
     MIN_REFERENCE_POINTS,
     REFERENCE_SPAN,
+    SERIES_SCORES_SCHEMA,
     TRIGGER_LEAD,
     Z_CAP,
     Calibration,
@@ -24,6 +25,7 @@ from explainer.calibration import (
     counter_series,
     hand_values,
     scoring_values,
+    series_scores,
     wait_seconds,
     window_scores,
 )
@@ -317,3 +319,42 @@ def test_window_score_keeps_every_point_exactly_at_either_bound_of_the_read():
 
     # Median 10, MAD and mean deviation 0: the floor 0.01 * 10 = 0.1; the last point 2 of it.
     assert score_of(found) == pytest.approx(2.0)
+
+
+# The score of each series, for the evidence pack of the LLM explainer.
+
+
+def test_series_scores_give_each_series_and_the_family_score_is_the_largest():
+    rows = (
+        reference(SEVEN)
+        + [("Tomcat01", "cpu", "a", "both", 30, 20.0)]
+        + reference([100 + value for value in SEVEN], key=("Tomcat01", "cpu", "b"))
+        + [("Tomcat01", "cpu", "b", "both", 30, 126.0)]  # against its own hour, not a's
+    )
+
+    found = series_scores(points(rows), T, R)
+
+    of = {series: score for _, _, series, score in found.iter_rows()}
+    assert of == {
+        "a": pytest.approx(6 / (1.4826 * 2)),
+        "b": pytest.approx(12 / (1.4826 * 2)),
+    }
+    assert score_of(window_scores(points(rows), T, R)) == of["b"]
+
+
+def test_judge_gives_each_series_its_p_against_the_controls_of_its_family():
+    scores = pl.DataFrame(
+        [("Tomcat01", "cpu", "a", 2.5), ("Tomcat01", "cpu", "b", 9.0), ("IG01", "cpu", "a", 9.0)],
+        schema=SERIES_SCORES_SCHEMA,
+        orient="row",
+    )
+    controls = {("Tomcat01", "cpu", 300): np.array([1.0, 2.0, 3.0])}
+    calibrated = Calibration("v", (T.date(),), controls, pl.DataFrame(schema=COUNTERS_SCHEMA))
+
+    found = calibrated.judge(scores, 300)
+
+    # One control of three at or over 2.5; IG01 has none and is dropped.
+    assert found.select("component", "series", "p").rows() == [
+        ("Tomcat01", "a", pytest.approx(2 / 4)),
+        ("Tomcat01", "b", pytest.approx(1 / 4)),
+    ]

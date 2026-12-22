@@ -6,7 +6,9 @@
     just score-end-to-end train --wait 300
 
 The arguments are those of `just score-explainer` (`scoring.explainer_result`), and so are the
-explainers: the constant of the train days by default, or a version of the rules explainer.
+explainers: the constant of the train days by default, a version of the rules explainer, or a
+prompt of the LLM explainer, scored `--repeats` times in one MLflow run with a run per repeat
+inside it (`scoring.llm_result`).
 The detector is the frozen one the rules explainer reads, `DETECTOR_EXPERIMENT`: its result
 on the scenarios is `just aggregate`'s, the same function (`scoring.experiment_result`), so
 the latest `done` run of each scenario counts and a scenario without one refuses the result;
@@ -42,11 +44,13 @@ import mlflow
 import psycopg
 
 from config import Config, get_config
+from explainer.llm import LlmExplainer
+from explainer.llm_prompt import PROMPTS
 from ml.reproducibility import log_run_provenance
 from replayer.isolation import require_shelkyr_endpoints
 from replayer.replay import DATASET_VERSION
 from scoring import aggregate, explainer_result
-from scoring.day_roles import DayRole, require_eval_days_granted, roles_in_order, roles_line
+from scoring.day_roles import require_eval_days_granted, roles_in_order, roles_line
 from scoring.detection import (
     DetectionScore,
     MixedExclusionsError,
@@ -83,14 +87,30 @@ from scoring.explainer_result import (
     breakdown_lines,
     build_parser,
     caveat_lines,
-    caveat_tags,
+    days_of,
     detector_experiment,
     element_lines,
     explainer_or_constant,
+    first_pair,
+    known_before,
+    known_params,
+    known_tags,
+    load_llm_explainer,
     load_rules_explainer,
     parse_request,
     time_line,
     time_tags,
+    workers_of,
+)
+from scoring.llm_result import (
+    Repeat,
+    is_repeat,
+    llm_artifacts,
+    llm_lines,
+    llm_metrics,
+    log_repeats,
+    repeat_name,
+    repeat_params,
 )
 from scoring.replay_run import MISSING_LABEL_DAYS_TAG
 from scoring.root_cause import RootCauseScore, breakdown, result_record
@@ -144,7 +164,7 @@ class EndToEndResult:
 
     @property
     def scored_days(self) -> tuple[date, ...]:
-        return tuple(sorted({day for s in self.listed for day in s.window.days()}))
+        return days_of(self.listed)
 
     @property
     def dismissed(self) -> int:
@@ -171,6 +191,7 @@ def compute_result(
         scored,
         [(name, [verdict.detection for verdict in score.verdicts]) for name, score in runs],
         request.wait,
+        workers_of(scored),
     )
     dismissed: dict[str, set[int]] = defaultdict(set)
     for explained in detections:
@@ -194,14 +215,15 @@ def compute_result(
 
 
 def log_result(result: EndToEndResult) -> str:
-    """One MLflow run for the result; returns its id."""
+    """One MLflow run for the result, inside the run of its repeats for a repeat of a model;
+    returns its id."""
     mlflow.set_experiment(RESULT_MLFLOW_EXPERIMENT)
-    roles = ", ".join(roles_in_order(result.listed))
-    run_name = (
-        f"{result.explainer.title} end to end on {roles}, wait {result.wait.total_seconds():.0f} s"
-    )
-    with mlflow.start_run(run_name=run_name, tags=_tags(result)) as run:
-        mlflow.log_params(_params(result))
+    explainer = result.explainer
+    name = run_name(result) + repeat_name(explainer)
+    with mlflow.start_run(run_name=name, tags=_tags(result), nested=is_repeat(explainer)) as run:
+        mlflow.log_params({**_params(result), **repeat_params(explainer)})
+        for path, record in llm_artifacts(explainer).items():
+            mlflow.log_dict(record, path)
         log_run_provenance(DATASET_VERSION)
         mlflow.log_metrics(metrics_of(result))
         undefined = undefined_of(result)
@@ -219,6 +241,21 @@ def log_result(result: EndToEndResult) -> str:
     return run.info.run_id
 
 
+def run_name(result: EndToEndResult) -> str:
+    roles = ", ".join(roles_in_order(result.listed))
+    wait = f"wait {result.wait.total_seconds():.0f} s"
+    return f"{result.explainer.title} end to end on {roles}, {wait}"
+
+
+def _repeat(result: EndToEndResult) -> Repeat:
+    """What the summary of the repeats reads of one."""
+    firsts = {e.trigger.trigger_id: first_pair(e.candidates) for e in result.detections}
+    table = render_table(result)
+    return Repeat(
+        run_name(result), _tags(result), _params(result), metrics_of(result), firsts, table
+    )
+
+
 def metrics_of(result: EndToEndResult) -> dict[str, float]:
     """Every detection's metrics under the scoring module's names, the second row's under
     `AFTER_DISMISSAL`, the root cause over every incident under its module's names and over
@@ -230,6 +267,7 @@ def metrics_of(result: EndToEndResult) -> dict[str, float]:
         **{DETECTED + k: v for k, v in result.detected_score.metrics.items()},
         "end_to_end.detections_explained": len(result.detections),
         "end_to_end.detections_dismissed": result.dismissed,
+        **llm_metrics(result.explainer),
     }
 
 
@@ -246,11 +284,7 @@ def undefined_of(result: EndToEndResult) -> dict[str, str]:
 def _tags(result: EndToEndResult) -> dict[str, str]:
     detector = result.detector.experiment
     return {
-        **caveat_tags(result.explainer, result.scored_days),
-        "day_roles": ",".join(roles_in_order(result.listed)),
-        "eval_days_scored": str(DayRole.EVAL in roles_in_order(result.listed)).lower(),
-        "stage": STAGE,
-        "explainer_name": result.explainer.name,
+        **known_tags(result.explainer, result.listed, STAGE),
         "detector_experiment_name": detector.name,
         "detector_experiment_id": detector.experiment_id,
         "time_given_by_trigger": "false",
@@ -263,12 +297,7 @@ def _params(result: EndToEndResult) -> dict[str, Any]:
     return {
         **scoring_params(result.detector.pooled.exclusions_version),
         **root_cause_params(),
-        **result.explainer.params(),
-        "stage": STAGE,
-        "wait_s": int(result.wait.total_seconds()),
-        "scenarios": ",".join(scenario.name for scenario in result.listed),
-        "scenario_count": len(result.listed),
-        "scored_days": ",".join(str(day) for day in result.scored_days),
+        **known_params(result.explainer, result.listed, result.wait, STAGE),
         "detector.experiment_name": result.detector.experiment.name,
         "detector.experiment_id": result.detector.experiment.experiment_id,
         "detector.replay_run_ids": ",".join(run.replay_run_id for run in runs),
@@ -306,6 +335,8 @@ def detections_record(result: EndToEndResult) -> list[dict[str, Any]]:
                 "verdict": before_of[key],
                 "verdict_after_dismissal": after_of.get(key),
                 "dismissed": explained.dismissed,
+                # Said when it is so: without a usable answer the detection is not dismissed.
+                **({} if explained.answered else {"answered": False}),
                 "trigger_id": explained.trigger.trigger_id,
                 "read_until": _iso(explained.trigger.read_until(result.wait)),
                 "candidates": [
@@ -388,6 +419,7 @@ def render_table(result: EndToEndResult) -> str:
             "",
             f"Root cause over the detected incidents ({detected})",
             *element_lines(result.detected_score),
+            *llm_lines(result.explainer),
             "",
             "Root cause over every incident, per reason and per component",
             *breakdown_lines(result.score.results),
@@ -435,11 +467,28 @@ def run(request: ExplainerRequest, config: Config) -> str:
     with psycopg.connect(config.database_url or "", autocommit=True) as db:
         db.read_only = True
         explainer = None
+        if request.explainer in PROMPTS:
+            model = load_llm_explainer(db, s3, request, config.llm_base_url)
+            return _run_repeats(db, s3, request, model)
         if request.explainer != explainer_result.NAME:
             explainer = load_rules_explainer(db, s3, request)
         result = compute_result(db, s3, request, explainer)
     run_id = log_result(result)
     logger.info("Result logged to MLflow run %s:\n%s", run_id, render_table(result))
+    return run_id
+
+
+def _run_repeats(db: Any, s3: S3Client, request: ExplainerRequest, explainer: LlmExplainer) -> str:
+    """The same for a model, scored `request.repeats` times."""
+
+    def score(one: LlmExplainer) -> Repeat:
+        result = compute_result(db, s3, request, one)
+        log_result(result)
+        return _repeat(result)
+
+    known = known_before(request, explainer, STAGE)
+    run_id, table = log_repeats(explainer, request.repeats, score, known)
+    logger.info("Result logged to MLflow run %s:\n%s", run_id, table)
     return run_id
 
 
