@@ -1114,3 +1114,36 @@ the later window holds the recovery (`docs/scoring.md`, the end-to-end stage).
 - Choosing the estimate with the tuning days in view: one read of them per version.
 **Open**: the tuning number of `rules-v3` is again a number of a version designed after
 reading tuning misses (the end-to-end ones); the eval days stay the clean measure.
+
+## 2026-12-22: The LLM explainer is one call over evidence that code selects, tried alone and as a reviewer of `rules-v3`
+
+**Problem**: the explainer's baseline is measured (`docs/scoring.md`) and an LLM was to be
+compared with it (2026-12-18, "The explainer starts as rules"). End to end on tuning
+`rules-v3` is right on component and reason for 42 of the 46 detected incidents: a perfect
+LLM would gain 4, too few to show a difference.
+**Decided** (by the owner, 2026-12-22, on Claude's proposal; models and spending:
+`.claude/decisions/llm-policy.md`, same date):
+- One call per trigger, behind the same `Explainer` contract, read limit and wait (300 s).
+  Code builds the evidence: how unusual each metric family is per component, the most
+  unusual ones minute by minute, the slowed calls, the log templates that changed.
+- Two modes. **Alone**, first: no rule of the detector, no candidate of `rules-v3`, no
+  reason table; read against the `families` source of `rules-v3`, to be scored for it.
+  **Reviewer**, second: the same evidence plus the fired rules and the candidates of
+  `rules-v3`; read against `rules-v3`, as incidents gained and lost.
+- The answer is constrained to a schema: three ranked candidates from the closed lists, a
+  start minute, a confidence, the ids of the evidence lines. Code checks the citations and
+  counts the ones that fail.
+- The model also says whether it doubts the alert. It is logged and not applied: every
+  answer has candidates, so nothing is dismissed (2026-12-19). This departs from rule 10 of
+  the `llm-inference` skill, where "no root cause found" is a valid output.
+- The dataset is public and may be in a model's training data: times are relative to the
+  trigger, no date is given, and a run on train with the component numbers swapped checks
+  that the answers follow the data.
+- At most three prompt versions, chosen on train; then each mode once on tuning, with three
+  repeats. No eval day. The prompt is not written from the misses of the eval days.
+- The reviewer replaces `rules-v3` only if it gains more incidents than it loses on train and
+  on tuning. Otherwise `rules-v3` stays.
+**Rejected**:
+- An agent with tools: dearer, harder to check; tried only if one call is not enough.
+- Raw telemetry in the prompt: too long, and the selection is what code does well.
+- The reviewer mode only: it could copy the answer it is given and show nothing of the LLM.
