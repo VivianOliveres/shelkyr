@@ -12,9 +12,9 @@ from replayer_bronze import D04
 
 from explainer.calibration import Calibration
 from explainer.families import COUNTERS_SCHEMA
-from explainer.llm import Exchange, LlmExplainer
+from explainer.llm import Exchange, LlmExplainer, sampling_of
 from explainer.llm_answer import Citations, parse_answer
-from explainer.llm_prompt import LLM_V1
+from explainer.llm_prompt import LLM_V1, Prompt
 from llm.client import ChatClient, ServerIdentity
 from scoring.root_cause import Candidate
 
@@ -44,12 +44,11 @@ class FixedLlm(LlmExplainer):
         response = completion(content, tokens=CUT + 200 if valid else 700)
         answer = parse_answer(content, "stop") if valid else None
         fault, citations = (None, Citations(3, 1, 2)) if valid else ("off_schema", None)
+        sent, judged = sampling_of(self.prompt), (answer, citations, fault)
         asked, reasoned = (trigger_time, read_until), CUT if valid else 500
         self.calls.append(
             tuple(
-                Exchange(
-                    *asked, n, 9000, 2.0, {"seed": n}, response, answer, citations, fault, reasoned
-                )
+                Exchange(*asked, n, 9000, 2.0, {**sent, "seed": n}, response, *judged, reasoned)
                 for n in ((1,) if valid else (1, 2))
             )
         )
@@ -59,7 +58,10 @@ class FixedLlm(LlmExplainer):
 
 
 def fixed_llm(
-    answers: Answers = lambda repeat, trigger: RIGHT, reviewer: bool = False, swap: bool = False
+    answers: Answers = lambda repeat, trigger: RIGHT,
+    reviewer: bool = False,
+    swap: bool = False,
+    prompt: Prompt = LLM_V1,
 ) -> LlmExplainer:
     kind = type("FixedLlmOfTest", (FixedLlm,), {"answers": staticmethod(answers), "checks": []})
     calibration = Calibration(
@@ -73,7 +75,7 @@ def fixed_llm(
         calibration,
         ChatClient("http://127.0.0.1:1/v1", MODEL),
         ServerIdentity(MODEL, ROOT, 32768, "0.20.1", "f" * 64),
-        LLM_V1,
+        prompt,
         rules=onset_explainer() if reviewer else None,
         swap=swap,
     )

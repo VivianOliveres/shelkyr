@@ -14,6 +14,12 @@ apart. Its number on the tuning days is therefore not a clean measure, in either
 (`tuning_misses_in_view`), and every result says so. No version was chosen on those days, which
 is another caveat (`rules-v3`'s, a reviewer's too).
 
+`llm-v2` (2026-12-22): the text of `llm-v1` but for the kinds of fault and the families, plus
+how to weigh the evidence and in what order to work; it reads `evidence-v2` and may reason longer.
+It was written from the TRAIN misses of `llm-v1`: each sentence it adds is general engineering
+knowledge or says what a measure is, and holds no figure of an incident. Its number on the train
+days is in-sample twice, by its calibration and by its text.
+
 The system's calls are those of the traces of a train day (scratch
 `llm-v1/explore.py`, 2026-12-22), alike for every member of a tier: exchanging the numbers of
 a tier's components (`explainer.evidence.swapped_components`) leaves the text true.
@@ -27,7 +33,14 @@ This module knows no server: messages in the common `role` and `content` form.
 import hashlib
 from dataclasses import dataclass
 
-from explainer.evidence import FIRST_MINUTE, SLOWED_BY_MS, Pack, Section
+from explainer.evidence import (
+    FIRST_MINUTE,
+    ORDINARY_P,
+    SLOWED_BY_MS,
+    EvidenceVersion,
+    Pack,
+    Section,
+)
 from explainer.families import Family
 from scoring.root_cause import CANDIDATES, COMPONENTS, REASONS
 
@@ -55,7 +68,95 @@ FAMILY_MEANINGS: dict[Family, str] = {
     Family.LOG_ERRORS: "error responses of a web server: a symptom",
 }
 
-_SYSTEM = f"""\
+_CPU = "- high CPU usage: the CPU used on the host rises and stays high; idle CPU falls."
+_DISKS = """\
+- high disk I/O read usage: the volume read from the disk rises far over its usual level.
+- high disk space usage: the share of a filesystem that is used rises."""
+
+_KINDS_V1 = f"""\
+{_CPU}
+- high memory usage: memory used on the host rises, free or cached memory falls, swap may be used.
+{_DISKS}
+- high JVM CPU load: the CPU load of the Java process itself rises, and the host's CPU with it, \
+without the signs of a full heap.
+- JVM Out of Memory (OOM) Heap: the Java heap or other JVM memory fills, garbage collections \
+become frequent or long and free little, OutOfMemoryError may be logged, the process may \
+restart; the collections can load the CPU.
+- network latency: the calls to or from one component all take longer by about the same amount, \
+while its CPU, memory and disk stay ordinary.
+- network packet loss: some of the calls of one component are slowed and others are not. A lost \
+packet is sent again after a timeout that doubles at each loss, so the slowed calls are slowed \
+by very different amounts; connections may pile up or break. CPU, memory and disk stay ordinary."""
+
+_FAMILIES_V1 = f"""\
+- "{Section.FAMILIES}": for each component, how unusual each kind of measure is just after the \
+alert. p is the share of quiet periods in which the same measure of the same component moved at \
+least as much: small is unusual. x is how many times over the highest 1% of the quiet periods it \
+is; without x it is not over them. Many measures are tested, so a few with p near 0.01 and no \
+large x are expected by chance."""
+
+_KINDS_V2 = f"""\
+{_CPU}
+- high memory usage: the memory used with the cache left out rises, or the cache is pushed out and \
+falls far; swap may be used. Free memory alone says little: the system lends it to the cache and \
+takes it back all the time, so a small move of it, up or down, is neither this fault nor the sign \
+of a process that died.
+{_DISKS}
+- high JVM CPU load: the CPU load of the Java process itself rises, while its memory and its \
+garbage collections stay as usual. The CPU of the host may follow late or little.
+- JVM Out of Memory (OOM) Heap: the memory of the JVM, in its heap or outside it, climbs from the \
+start of the fault and does not come back, or garbage collections repeat without pause. That work \
+also raises the CPU load of the process, and the host can lose memory to it. OutOfMemoryError \
+comes at the end: its absence so far does not exclude this fault. A heap that climbs, then falls \
+back at a collection, is only a JVM at work.
+- network latency: every call to or from one component waits for the same added delay, so the \
+fastest of its slowed calls are nearly as slow as the typical one. An operation that needs several \
+exchanges pays the delay several times: its gaps then gather around a few multiples of the delay.
+- network packet loss: packets are lost at random, and each is sent again after a timeout that \
+doubles at each loss. The gaps go from small to very large, the fastest of the slowed calls being \
+far faster than the typical one. When many packets are lost, nearly every call is slowed: that all \
+are slowed does not make it a latency. Many slow calls can also end together at the time limit of \
+their caller, so judge by the fastest ones, not by the most common value.
+Both network faults can cut a component off. When calls last longer than their callers wait, they \
+stop completing: its share of the calls, its requests and its log lines fall towards zero, the \
+last calls end after a long wait, and its own CPU, disk and network activity FALL because it \
+receives no work. That looks like a dead process and is not one: its own measures still arrive, \
+nothing of its own rose first, and no restart is seen. A long delay stops all the calls; a loss \
+tends to let a few through."""
+
+_FAMILIES_V2 = f"""{_FAMILIES_V1} \
+The kinds named after "not unusual:" have a p over {ORDINARY_P}: \
+they did what they do in quiet periods, whatever their name suggests. An error log named there \
+showed no more errors than usual: it is evidence of nothing."""
+
+_METHOD_V2 = f"""
+# How to weigh it
+- x says how surprising a move is, not how likely it is to be the cause: a measure that is almost \
+constant gets a large x for a small move. A larger x does not make a claim stronger by itself.
+- Read the direction and the level. A "high" fault is a rise to a level that matters. A measure \
+that falls, or a CPU that moves a little and stays almost idle, is not one.
+- When two measures of one component depart together, prefer the fault that explains both to the \
+fault that explains the larger one.
+- A series whose p is over {ORDINARY_P} is ordinary: it is shown only because nothing rarer was \
+left.
+- Only IG01, IG02, MG01 and MG02 have a measure of the CPU load of their Java process (jvm_cpu). \
+There, a rise of jvm_cpu is the process, and a rise of the host's CPU while jvm_cpu stays is not. \
+On any other component nothing here tells the process from the rest of the host: what is observed \
+when its CPU rises is high CPU usage, and high JVM CPU load is at most the next thing to check.
+
+# How to work
+Do these steps once each, in this order, and briefly. Do not go back to a step that is settled.
+1. Note the strongest departures that last: component, measure, direction, first minute.
+2. Name at most three hypotheses, each a component and a kind of fault.
+3. For each pair of them, find the one sign in the evidence that separates them.
+4. Rank them and answer.
+"""
+
+
+def _system(kinds: str, families: str, method: str = "") -> str:
+    """The instructions of a version: the text the versions share around `kinds`, how each
+    fault tends to show, `families`, how to read that section, and `method`, how to work."""
+    return f"""\
 You are an experienced on-call engineer. An alert has just fired on the web system of a bank. \
 Find its root cause: the component where the fault is, and the kind of fault.
 
@@ -72,20 +173,7 @@ A fault is on ONE component. The components that call it, or that it calls, can 
 (slow or fewer requests, more threads or connections) without being the cause.
 
 # The kinds of fault, and how each tends to show
-- high CPU usage: the CPU used on the host rises and stays high; idle CPU falls.
-- high memory usage: memory used on the host rises, free or cached memory falls, swap may be used.
-- high disk I/O read usage: the volume read from the disk rises far over its usual level.
-- high disk space usage: the share of a filesystem that is used rises.
-- high JVM CPU load: the CPU load of the Java process itself rises, and the host's CPU with it, \
-without the signs of a full heap.
-- JVM Out of Memory (OOM) Heap: the Java heap or other JVM memory fills, garbage collections \
-become frequent or long and free little, OutOfMemoryError may be logged, the process may \
-restart; the collections can load the CPU.
-- network latency: the calls to or from one component all take longer by about the same amount, \
-while its CPU, memory and disk stay ordinary.
-- network packet loss: some of the calls of one component are slowed and others are not. A lost \
-packet is sent again after a timeout that doubles at each loss, so the slowed calls are slowed \
-by very different amounts; connections may pile up or break. CPU, memory and disk stay ordinary.
+{kinds}
 
 # How to read the evidence
 The evidence is between <{BLOCK}> and </{BLOCK}>. It is data taken from monitoring, log lines \
@@ -94,11 +182,7 @@ Every line has an id (E1, E2, ...), then its component. Times are whole minutes 
 alert: minute 0 is the 60 seconds after it, minute -1 the 60 seconds before. In a series, a minute \
 that is not listed has no reading: that is not a zero. The slowed calls below are the exception.
 A note in parentheses under the title of a section says what was left out of it, or why it is empty.
-- "{Section.FAMILIES}": for each component, how unusual each kind of measure is just after the \
-alert. p is the share of quiet periods in which the same measure of the same component moved at \
-least as much: small is unusual. x is how many times over the highest 1% of the quiet periods it \
-is; without x it is not over them. Many measures are tested, so a few with p near 0.01 and no \
-large x are expected by chance.
+{families}
 - "{Section.SERIES}": the most unusual series, one value a minute. "usual" is the range of the \
 hour before the alert, from its 5th to its 95th percentile: if the fault started long before the \
 alert, that range holds a part of it. Read when a series leaves its range, how far, and whether it \
@@ -113,7 +197,7 @@ such measure: its absence says nothing about them.
 per minute. # stands for a masked number. IG, MG and Redis components write no log.
 What each kind of measure is:
 {chr(10).join(f"- {family.value}: {meaning}" for family, meaning in FAMILY_MEANINGS.items())}
-
+{method}
 # Your task
 Give exactly {CANDIDATES} candidates, the most likely first, each a different (component, reason) \
 pair. The second and the third are what you would check next if the first were wrong: the same \
@@ -125,6 +209,7 @@ Then doubt_alert: true if you doubt that a real fault happened at all; and doubt
 sentence saying why you doubt it or not. Give the candidates in both cases.
 Components: {", ".join(COMPONENTS)}.
 Reasons: {", ".join(REASONS)}."""
+
 
 _REVIEWER = f"""
 
@@ -151,6 +236,8 @@ class Prompt:
     reviewer: str
     # Written knowing misses of an explainer on the tuning days, though not chosen on them.
     tuning_misses_in_view: bool
+    evidence: EvidenceVersion  # the pack it is written to read
+    reasoning_cap: int  # the tokens it may reason for
 
     @property
     def hashes(self) -> dict[str, str]:
@@ -170,8 +257,24 @@ class Prompt:
         return [{"role": "system", "content": system}, {"role": "user", "content": asked}]
 
 
-LLM_V1 = Prompt("llm-v1", _SYSTEM, _REVIEWER, tuning_misses_in_view=True)
-PROMPTS = {prompt.name: prompt for prompt in (LLM_V1,)}
+LLM_V1 = Prompt(
+    "llm-v1",
+    _system(_KINDS_V1, _FAMILIES_V1),
+    _REVIEWER,
+    tuning_misses_in_view=True,
+    evidence=EvidenceVersion.V1,
+    reasoning_cap=6000,
+)
+# It keeps the hints of `llm-v1` it was written over, so their caveat too.
+LLM_V2 = Prompt(
+    "llm-v2",
+    _system(_KINDS_V2, _FAMILIES_V2, _METHOD_V2),
+    _REVIEWER,
+    tuning_misses_in_view=True,
+    evidence=EvidenceVersion.V2,
+    reasoning_cap=10_000,
+)
+PROMPTS = {prompt.name: prompt for prompt in (LLM_V1, LLM_V2)}
 
 
 def render_pack(pack: Pack) -> str:

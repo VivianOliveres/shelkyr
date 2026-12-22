@@ -872,9 +872,9 @@ reason right on 1 of 43.
 
 Built on 2026-12-22 (`.claude/decisions/architecture.md`, "The LLM explainer is one call over
 evidence that code selects"; the model and its settings: `.claude/decisions/llm-policy.md`, same
-date). This section says what it does. It has no accuracy result yet: the runs made while
-building it, on a few train triggers, checked that the chain works and are not a measure. The
-runs of that morning (MLflow `dd3818b1`, `fa00ce8c`, `39835fa1`, `7f6148bf`) also predate the
+date). This section says what it does; its first result, on the train days, is at its end. The
+runs made while building it, on a few train triggers, checked that the chain works and are not a
+measure. The runs of that morning (MLflow `dd3818b1`, `fa00ce8c`, `39835fa1`, `7f6148bf`) also predate the
 corrections of an independent review, to the minutes of the evidence, the text of the prompt and
 the setting of the reasoning: no result is read against them. No score chose a correction, so the
 name stays `llm-v1`; from here on the hashes of the texts and the version of the evidence are
@@ -958,6 +958,49 @@ within the wait, and that general engineering knowledge is enough to tell a caus
 effects. It fails when the selection leaves the deciding series out, when two faults leave the
 same trace (a delay and a loss on a component without inbound spans), and when the reasoning
 reaches its cap before it concludes (`llm.reasonings_cut`).
+
+### `llm-v1` on the train days: IN-SAMPLE
+
+43 incidents, trigger supplied at t0, wait 300 s, 2026-12-22. The calibration is fitted on these
+days, for the reference too: the table compares the two, it does not say what either does on
+other days. Counts of incidents, first candidate / among the three:
+
+| explainer | MLflow run | component and reason | component | reason |
+|---|---|---|---|---|
+| `rules-v3 --source families`, the reference | `eee3e039` | 28 / 34 | 36 / 39 | 32 / 38 |
+| `llm-v1` alone, repeat 1 | `7811d5f7` | 23 / 35 | 38 / 40 | 23 / 36 |
+| `llm-v1` alone, repeat 2 | `7fd8a8f0` | 25 / 30 | 36 / 40 | 26 / 33 |
+| `llm-v1` alone, repeat 3 | `9afa4590` | 26 / 35 | 37 / 40 | 27 / 35 |
+| `llm-v1` alone, numbers exchanged | `a752eadd` | 26 / 33 | 38 / 41 | 26 / 36 |
+
+The three repeats are inside the run `3598aa43`.
+
+- **Alone, `llm-v1` does not beat the reference on train**: each repeat is 2 to 5 incidents under
+  it at the first candidate. With 43 incidents that is not proof that it is worse either.
+- **The loss is in the reason, not in the component**: it names the right component as often as
+  the reference does, and the right reason 5 to 9 times less.
+- A reasoning cut at its cap was right on 16 of 52, one that ended by itself on 58 of 77 (the
+  three repeats together). The hard cases are also the long ones: this does not say that a
+  higher cap would mend them.
+- With the numbers exchanged the counts are those of the repeats: no sign that the model
+  remembers the incidents.
+
+### `llm-v2`: what changes
+
+The second of the three prompt versions, written on 2026-12-22 from the TRAIN misses of `llm-v1`;
+the first stays runnable, its requests unchanged. **On the train days `llm-v2` is in-sample twice,
+by its calibration and by its text.** It keeps the caveat of `llm-v1` on the tuning days.
+
+- **The kinds of fault** say what separates the ones that were confused: the two JVM faults, a
+  latency and a loss (the fastest of the slowed calls), a component cut off by its network and a
+  dead process, a memory fault and a small move of the free memory.
+- **How to weigh**: a large x is a surprise, not a cause; the direction and the level count; only
+  the IG and MG components measure the CPU of their Java process.
+- **How to work**: four steps, at most three hypotheses, no step reopened. The cap of the
+  reasoning is 10,000 tokens.
+- **The evidence** (`evidence-v2`): the families with a p over 0.10, nine in ten of those written,
+  are named without their p. `llm-v1` read a p of 1 as its opposite on several incidents ("the
+  OOM log is maximally unusual"). The 0.10 is a convention, not fitted.
 
 ## Sources
 

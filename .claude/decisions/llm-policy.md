@@ -56,3 +56,15 @@ triggers, no answer scored: the cheapest setting where at least 8 of 10 reasonin
 themselves (8 of 10; the table is in `docs/scoring.md`). It is `llm-v1`'s setting and uses none
 of the three prompt versions; a later version may change it, on train.
 **Rejected**: medium at 6,000 (6 of 10); medium at 12,000 (9 of 10, 45% more wall time).
+
+## 2026-12-22: `llm-v2` may reason up to 10,000 tokens and asks for a bounded procedure
+
+**Problem**: on train, `llm-v1` was right on component and reason in 58 of the 77 answers whose
+reasoning ended by itself, and in 16 of the 52 that were cut at 6,000 tokens (hard incidents
+also reason longer, so the cut is not proven to be the cause).
+**Decided** (by Claude, within the approved design): `llm-v2`, the second of the three prompt
+versions, is written from the train misses of `llm-v1`: how to tell the confused reasons apart, four
+steps and at most three hypotheses, the ordinary families named without their value. Its cap is
+10,000, effort low. `llm-v1` keeps its own settings and stays runnable. The changes are
+measured together: three versions are too few to separate them.
+**Rejected**: a longer cap with the prompt of `llm-v1`: it would leave the confusions between reasons.

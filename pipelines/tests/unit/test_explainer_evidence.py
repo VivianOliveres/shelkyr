@@ -11,21 +11,22 @@ import polars as pl
 import pytest
 from replayer_bronze import at, container, log, span
 
+from explainer import evidence
 from explainer.calibration import Calibration
 from explainer.evidence import (
-    EVIDENCE_VERSION,
     GAPS_LISTED,
     MAX_LINES,
     MAX_SERIES,
     MAX_SERIES_PER_FAMILY,
     MAX_TEMPLATES,
+    ORDINARY_P,
     SLOWED_BY_MS,
     TEMPLATE_CHARS,
     DateInPromptError,
     EvidenceTooLargeError,
+    EvidenceVersion,
     Pack,
     Section,
-    build_pack,
     minutes_after,
     number,
     require_no_date,
@@ -44,6 +45,17 @@ CPU = "OSLinux-CPU_CPU_CPUCpuUtil"
 CORE = "OSLinux-CPU_CPU-0_SingleCpuUtil"
 DISK = "OSLinux-OSLinux_FILESYSTEM_-tomcat_FSCapacity"
 BUSY = 'Tomcat-Threads_7441-"http-nio-8003"_CurrentThreadsBusyThreadInfo'
+
+
+def build_pack(
+    telemetry: Telemetry,
+    trigger_time: datetime,
+    calibration: Calibration,
+    version: EvidenceVersion = EvidenceVersion.V1,
+) -> Pack:
+    """`explainer.evidence.build_pack`, of the first version when a test does not say: the
+    versions differ in the families only."""
+    return evidence.build_pack(telemetry, trigger_time, calibration, version)
 
 
 def kpi(component: str, name: str, values: dict[float, float]) -> list[dict]:
@@ -780,16 +792,77 @@ def test_a_note_says_when_too_little_was_read_before_the_alert_to_compare(minute
 # The version of the evidence.
 
 
-def test_the_text_of_an_invented_pack_is_that_of_its_version():
-    """A change of what is selected or of how it is written changes this hash: give
-    `EVIDENCE_VERSION` a new value with it, once a score of the old one was read."""
-    pack = build_pack(at_trigger(WHOLE), WHOLE, calibration(JUDGED))
+@pytest.mark.parametrize("version", list(EvidenceVersion))
+def test_the_text_of_an_invented_pack_is_that_of_its_version(version):
+    """A change of what is selected or of how it is written changes this hash: it is a new
+    `EvidenceVersion`, once a score of the old one was read. The pack has no ordinary family, so
+    the versions write it alike; how they differ has its own tests below."""
+    pack = build_pack(at_trigger(WHOLE), WHOLE, calibration(JUDGED), version)
     text = "\n".join([*(found.render() for found in pack.lines), str(dict(pack.notes))])
 
-    assert (EVIDENCE_VERSION, hashlib.sha256(text.encode()).hexdigest()[:16]) == (
-        "evidence-v1",
-        "4d7373563f39fdde",
-    )
+    assert hashlib.sha256(text.encode()).hexdigest()[:16] == "4d7373563f39fdde"
+
+
+@pytest.fixture
+def three_families() -> tuple[Telemetry, Calibration]:
+    """CPU far over its quiet periods and disk space as in most of them, on Tomcat01; on
+    Mysql01, CPU as in most of them."""
+    rows = [
+        *kpi("Tomcat01", CPU, {**hour(), 1: 90.0}),
+        *kpi("Tomcat01", DISK, {**hour(), 1: 12.0}),
+        *kpi("Mysql01", CPU, {**hour(), 1: 12.0}),
+    ]
+    often = [9.0] * 99
+    controls = {("Tomcat01", "cpu"): QUIET, ("Tomcat01", "disk_space"): often}
+    return telemetry(rows), calibration({**controls, ("Mysql01", "cpu"): often})
+
+
+def families_of(pack: Pack) -> dict[str, str]:
+    return dict(texts(pack, Section.FAMILIES))
+
+
+def test_the_second_version_names_an_ordinary_family_without_its_p(three_families):
+    first = families_of(build_pack(three_families[0], T, three_families[1]))
+    second = families_of(build_pack(three_families[0], T, three_families[1], EvidenceVersion.V2))
+
+    unusual, ordinary = first["Tomcat01"].split(", ")
+    assert ordinary == "disk_space p=1.000" and first["Mysql01"] == "cpu p=1.000"
+    assert second == {
+        "Tomcat01": f"{unusual}; not unusual: disk_space",
+        "Mysql01": "not unusual: cpu",
+    }
+
+
+def test_the_versions_differ_in_the_families_only(three_families):
+    first = build_pack(three_families[0], T, three_families[1])
+    second = build_pack(three_families[0], T, three_families[1], EvidenceVersion.V2)
+
+    others = [
+        [line for line in pack.lines if line.section is not Section.FAMILIES]
+        for pack in (first, second)
+    ]
+    assert others[0] == others[1] != []
+    assert (first.notes, first.last_minute) == (second.notes, second.last_minute)
+    assert [of.component for of in first.lines] == [of.component for of in second.lines]
+
+
+@pytest.mark.parametrize(
+    ("p", "shown"),
+    [(ORDINARY_P, "cpu p=0.100"), (0.101, "not unusual: cpu"), (1.0, "not unusual: cpu")],
+)
+def test_a_family_is_ordinary_over_the_stated_p(p, shown):
+    judged = pl.DataFrame({"component": ["IG01"], "family": ["cpu"], "p": [p], "excess": [0.5]})
+
+    assert evidence._family_lines(judged, EvidenceVersion.V2) == [(Section.FAMILIES, "IG01", shown)]
+
+
+def test_ordinary_families_are_named_in_an_order_that_does_not_tell_their_p():
+    names, ps = ["memory", "cpu", "heap", "disk_io"], [0.2, 0.9, 0.5, 0.01]
+    judged = pl.DataFrame({"component": "IG01", "family": names, "p": ps, "excess": 0.0})
+
+    ((_, _, text),) = evidence._family_lines(judged, EvidenceVersion.V2)
+
+    assert text == "disk_io p=0.010; not unusual: cpu, heap, memory"
 
 
 def test_a_template_that_comes_in_bursts_is_not_shown_for_one_more_burst():

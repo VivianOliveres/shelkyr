@@ -23,7 +23,7 @@ from explainer.calibration import CalibrationMismatchError, scoring_values
 from explainer.constant import NAME, ConstantExplainer
 from explainer.evidence import DateInPromptError, EvidenceTooLargeError
 from explainer.llm import WORKERS, LlmExplainer, Mode
-from explainer.llm_prompt import LLM_V1
+from explainer.llm_prompt import LLM_V1, LLM_V2
 from explainer.rules import V1, V2, V3, Design, Source
 from llm.client import ChatClient, LlmServerError, PromptTooLongError
 from ml.normal_state import UnknownVersionError
@@ -905,11 +905,11 @@ def test_parse_request_of_the_llm_explainer_reads_its_mode_and_its_repeats():
         ),
         (
             ["--wait", "300", "--mode", "alone", "--repeats", "1", "--swap-components"],
-            "--mode, --repeats, --swap-components: options of llm-v1 only",
+            "--mode, --repeats, --swap-components: options of llm-v1, llm-v2 only",
         ),
         (
             ["--wait", "300", "--explainer", "rules-v3", "--calibration", "c", "--repeats", "2"],
-            "--repeats: options of llm-v1 only",
+            "--repeats: options of llm-v1, llm-v2 only",
         ),
     ],
 )
@@ -1141,3 +1141,19 @@ def test_an_incident_without_a_usable_answer_is_marked_and_no_other_is(s3, mlflo
     incidents = mlflow.artifacts[INCIDENTS_ARTIFACT]["incidents"]
     assert [record.get("answered") for record in incidents] == [False, None]
     assert incidents[0]["candidates"] == []
+
+
+def test_llm_v2_is_loaded_by_its_name_with_the_caveats_of_a_prompt_chosen_on_train(s3):
+    argv = ["train", "--wait", "300", "--explainer", "llm-v2", "--mode", "alone"]
+    request = parse_request([*argv, "--calibration", "cal-v1"])
+    with fake_server() as server:
+        loaded = cli.load_llm_explainer(versions(), s3, request, server.url)
+
+    known = cli.known_before(request, loaded, "a stage")
+    assert loaded.prompt is LLM_V2
+    assert known.tags["explainer_name"] == "llm-v2"
+    assert known.tags["prompt_chosen_on"] == "train"
+    assert known.tags[HINTS_TAG] == "true"
+    assert known.tags["in_sample"] == "true"
+    assert known.params["explainer.evidence.version"] == "evidence-v2"
+    assert cli.caveat_lines(loaded, [D09])[0].startswith(HINTS_LINE.replace("llm-v1", "llm-v2"))

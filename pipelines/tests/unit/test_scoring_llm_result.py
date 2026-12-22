@@ -10,7 +10,8 @@ from mlflow_fake import FakeMlflow
 from replayer_bronze import at
 
 from explainer.constant import ConstantExplainer
-from explainer.llm import SAMPLING, LlmExplainer
+from explainer.llm import LlmExplainer
+from explainer.llm_prompt import LLM_V1, LLM_V2, Prompt
 from llm.client import ServerChangedError
 from scoring import llm_result
 from scoring.day_roles import TRAIN_DAYS
@@ -44,9 +45,11 @@ KNOWN = Known(
 CONSTANT = ConstantExplainer("Tomcat01", "high CPU usage", TRAIN_DAYS, 1)
 
 
-def asked(*unanswered) -> LlmExplainer:
+def asked(*unanswered, prompt: Prompt = LLM_V1) -> LlmExplainer:
     """An explainer asked at three times, without a usable answer at those of `unanswered`."""
-    explainer = fixed_llm(lambda repeat, trigger: None if trigger in unanswered else RIGHT)
+    explainer = fixed_llm(
+        lambda repeat, trigger: None if trigger in unanswered else RIGHT, prompt=prompt
+    )
     for moment in (T2, T1, T3):  # the order their calls ended
         explainer.explain(moment, moment)
     return explainer
@@ -91,17 +94,18 @@ def test_metrics_count_the_answers_the_faults_the_citations_and_the_cost_per_tri
     assert m["llm.latency_s_p90"] == pytest.approx(3.6)
 
 
-def test_metrics_count_the_reasonings_cut_and_the_tokens_of_each_part(monkeypatch):
+def test_metrics_count_the_reasonings_cut_and_the_tokens_of_each_part():
     # The reasoning of a valid answer has 3,000 tokens here; that of each of two invalid, 500.
-    monkeypatch.setitem(SAMPLING, "thinking_token_budget", CUT)
+    explainer = asked(T1, T2, prompt=dataclasses.replace(LLM_V1, reasoning_cap=CUT))
 
-    m = llm_metrics(asked(T1, T2))
+    m = llm_metrics(explainer)
 
     assert (m["llm.reasonings_cut"], m["llm.reasonings"]) == (1, 5)
     assert (m["llm.reasoning_tokens_median"], m["llm.reasoning_tokens_max"]) == (1000, 3000)
     assert (m["llm.answer_tokens_median"], m["llm.answer_tokens_max"]) == (400, 400)
-    monkeypatch.setitem(SAMPLING, "thinking_token_budget", 2 * CUT)
-    assert llm_metrics(asked())["llm.reasonings_cut"] == 0
+    assert llm_lines(explainer)[-1] == "reasonings cut at the cap of 3000 tokens: 1 of 5"
+    assert llm_metrics(asked())["llm.reasonings_cut"] == 0  # under the 6,000 of llm-v1
+    assert llm_lines(asked(prompt=LLM_V2))[-1].startswith("reasonings cut at the cap of 10000 ")
 
 
 def test_metrics_count_the_alerts_the_model_doubts():

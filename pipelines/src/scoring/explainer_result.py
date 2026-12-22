@@ -29,9 +29,9 @@ on, the result is in-sample and says so.
     just score-explainer train --wait 300 --explainer llm-v1 --mode alone \
         --calibration family-calibration-train-v2 [--repeats 3] [--swap-components]
 
-`llm-v1` is a prompt of the LLM explainer (`explainer.llm`), asked of the local model server
-(`just llm-up`, `SHELKYR_LLM_BASE_URL`), alone or as a reviewer of `REVIEWED`. It is scored
-`--repeats` times, each with its own seed and on its own, in one MLflow run with a run per
+`llm-v1` and `llm-v2` are prompts of the LLM explainer (`explainer.llm`), asked of the local
+model server (`just llm-up`, `SHELKYR_LLM_BASE_URL`), alone or as a reviewer of `REVIEWED`. It is
+scored `--repeats` times, each with its own seed and on its own, in one MLflow run with a run per
 repeat inside it (`scoring.llm_result`). `--swap-components`, on train days only, exchanges the
 component numbers in what the model reads: the check that the answers follow the data.
 

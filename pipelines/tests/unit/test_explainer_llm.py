@@ -21,7 +21,6 @@ from explainer import llm
 from explainer.calibration import Calibration
 from explainer.evidence import (
     CHANGED_BY,
-    EVIDENCE_VERSION,
     FIRST_MINUTE,
     MAX_LINES,
     MAX_SERIES,
@@ -34,6 +33,7 @@ from explainer.evidence import (
 )
 from explainer.families import COUNTERS_SCHEMA
 from explainer.llm import (
+    ANSWER_TOKENS,
     RETRY_SEED_STEP,
     SAMPLING,
     TEMPLATE_KWARGS,
@@ -43,7 +43,7 @@ from explainer.llm import (
     Mode,
 )
 from explainer.llm_answer import ANSWER_SCHEMA
-from explainer.llm_prompt import LLM_V1
+from explainer.llm_prompt import LLM_V1, LLM_V2, Prompt
 from explainer.rules import LOOKBACK, RulesExplainer
 from explainer.telemetry import read_telemetry
 from llm.client import ChatClient, LlmServerError, PromptTooLongError, ServerChangedError
@@ -92,10 +92,10 @@ def calibration() -> Calibration:
     return Calibration("cal-v1", (D04,), controls, pl.DataFrame(schema=COUNTERS_SCHEMA))
 
 
-def explainer(server: FakeServer, s3: S3Client, **fields) -> LlmExplainer:
+def explainer(server: FakeServer, s3: S3Client, prompt: Prompt = LLM_V1, **fields) -> LlmExplainer:
     client = ChatClient(server.url, MODEL, timeout_s=5.0, pause_s=0.0)
     return LlmExplainer(
-        s3, calibration(), client, client.identity(TEMPLATE_KWARGS), LLM_V1, **fields
+        s3, calibration(), client, client.identity(TEMPLATE_KWARGS), prompt, **fields
     )
 
 
@@ -131,11 +131,41 @@ def test_explain_gives_the_answer_as_candidates_at_their_start_minute(server, s3
     )
 
 
+@pytest.mark.parametrize(
+    ("prompt", "caps"),
+    [(LLM_V1, (6000, 8000)), (LLM_V2, (10_000, 12_000))],
+    ids=["llm-v1", "llm-v2"],
+)
+def test_a_version_sends_its_own_text_pack_and_cap(server, s3, prompt, caps):
+    cap, most = caps
+    asked = explainer(server, s3, prompt)
+    # A calibration in which nothing is unusual: the versions write its families differently.
+    ordinary = {key: np.full(99, 1e9) for key in asked.calibration.controls}
+    asked = dataclasses.replace(
+        asked, calibration=dataclasses.replace(asked.calibration, controls=ordinary)
+    )
+
+    asked.explain(T, T + WAIT)
+
+    (body,) = server.completions
+    system, user = body["messages"]
+    assert system["content"] == prompt.system
+    assert ("not unusual:" in user["content"]) is (prompt is LLM_V2)
+    assert (body["thinking_token_budget"], body["max_tokens"]) == (cap, most)
+    params = asked.params()
+    assert (params["explainer.name"], asked.title) == (prompt.name, f"{prompt.name} alone")
+    assert params["explainer.evidence.version"] == prompt.evidence.value
+    assert params.get("explainer.evidence.ordinary_p") == (0.1 if prompt is LLM_V2 else None)
+    assert params["explainer.llm.thinking_token_budget"] == cap
+    assert params["explainer.llm.max_tokens"] == most
+
+
 def test_explain_sends_the_sampling_the_seed_of_its_repeat_and_the_schema(server, s3):
     explainer(server, s3, repeat=2).explain(T, T + WAIT)
 
     (body,) = server.completions
     assert {key: body[key] for key in SAMPLING} == SAMPLING
+    assert SAMPLING == {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
     assert (body["model"], body["seed"]) == (MODEL, 2)
     assert body["chat_template_kwargs"] == TEMPLATE_KWARGS
     assert body["response_format"] == {
@@ -319,7 +349,7 @@ def test_a_doubted_alert_keeps_its_candidates(server, s3):
 
 def test_a_prompt_too_long_is_refused_before_it_is_sent(server, s3):
     asked = explainer(server, s3)
-    server.prompt_tokens = server.context - int(SAMPLING["max_tokens"]) + 1
+    server.prompt_tokens = server.context - (LLM_V1.reasoning_cap + ANSWER_TOKENS) + 1
 
     with pytest.raises(PromptTooLongError):
         asked.explain(T, T + WAIT)
@@ -436,11 +466,13 @@ def test_the_reads_of_the_telemetry_never_overlap(server, s3, monkeypatch):
     assert most == 1
 
 
-@pytest.mark.parametrize(("below", "cut"), [(0, True), (1, True), (50, False)])
-def test_a_reasoning_is_cut_when_it_reaches_its_cap(server, s3, below, cut):
+@pytest.mark.parametrize("prompt", [LLM_V1, LLM_V2], ids=["llm-v1", "llm-v2"])
+@pytest.mark.parametrize("case", [(0, True), (1, True), (50, False)])
+def test_a_reasoning_is_cut_when_it_reaches_the_cap_of_its_version(server, s3, prompt, case):
+    below, cut = case
     # The text of a reasoning the server closed was seen to count one token under the cap.
-    server.text_tokens = int(SAMPLING["thinking_token_budget"]) - below
-    asked = explainer(server, s3)
+    server.text_tokens = prompt.reasoning_cap - below
+    asked = explainer(server, s3, prompt)
 
     asked.explain(T, T + WAIT)
 
@@ -498,7 +530,7 @@ def test_params_name_the_prompt_the_mode_the_server_and_every_setting(server, s3
     assert params["explainer.reads_telemetry"] is True
     evidence = {k.split(".")[-1]: v for k, v in params.items() if ".evidence." in k}
     assert evidence == {
-        "version": EVIDENCE_VERSION,
+        "version": "evidence-v1",
         "first_minute": FIRST_MINUTE,
         "max_lines": MAX_LINES,
         "max_series": MAX_SERIES,
@@ -511,7 +543,7 @@ def test_params_name_the_prompt_the_mode_the_server_and_every_setting(server, s3
     assert params["explainer.llm.model"] == MODEL
     assert params["explainer.llm.model_root"].endswith("91bd022d5b49442a868bc35008f6c21e1860edfa")
     assert params["explainer.llm.vllm_version"] == "0.20.1"
-    assert params["explainer.llm.thinking_token_budget"] == SAMPLING["thinking_token_budget"]
+    assert params["explainer.llm.thinking_token_budget"] == LLM_V1.reasoning_cap
     assert params["explainer.llm.reasoning_effort"] == TEMPLATE_KWARGS["reasoning_effort"]
     assert params["explainer.llm.reasoning_parser"] == "qwen3"
     assert params["explainer.llm.constrained_reasoning"] is False

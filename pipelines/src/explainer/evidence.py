@@ -6,7 +6,8 @@ from the `Telemetry` of one trigger, deterministic, a bounded number of lines, e
 of `[T - LOOKBACK, R]`, and nothing else. It knows no server and no prompt.
 
 - `FAMILIES`: per component, its families with a calibrated `p` (`explainer.calibration`), the
-  most unusual first, with how far over the highest 1% of the quiet periods the score is.
+  most unusual first, with how far over the highest 1% of the quiet periods the score is. From
+  `evidence-v2` on, the families over `ORDINARY_P` are only named, after "not unusual:".
 - `SERIES`: the `MAX_SERIES` most unusual series, at most `MAX_SERIES_PER_FAMILY` of one family
   of one component, minute by minute. Unusual is against the QUIET PERIODS of the train days,
   not the last hour. The calibration holds its controls per family, not per series: a series
@@ -58,9 +59,19 @@ from explainer.telemetry import TIME, Telemetry, instant
 from ml.rule_features import MINUTE, RULE_BY_NAME, inbound_call_gaps
 from scoring.root_cause import COMPONENTS
 
-# Of what `build_pack` selects and how it writes it: a change of either is a new version (a test
-# pins the text of an invented pack).
-EVIDENCE_VERSION = "evidence-v1"
+
+class EvidenceVersion(StrEnum):
+    """Of what `build_pack` selects and how it writes it: a change of either is a new version (a
+    test pins the text of an invented pack in each), and a prompt names the one it reads."""
+
+    V1 = "evidence-v1"
+    # Names the ordinary families without their p: nine in ten of those written, and a p of 1
+    # was read as its opposite, "an unusual OutOfMemoryError log", on several train triggers.
+    V2 = "evidence-v2"
+
+
+# Over this p a family is ordinary: one quiet period in ten moves as much. A convention, not fitted.
+ORDINARY_P = 0.10
 FIRST_MINUTE = -15  # the first minute shown; a candidate starts no earlier
 MAX_SERIES = 30
 MAX_SERIES_PER_FAMILY = 3
@@ -141,7 +152,12 @@ class Pack:
         return replace(self, lines=tuple(lines))
 
 
-def build_pack(telemetry: Telemetry, trigger_time: datetime, calibration: Calibration) -> Pack:
+def build_pack(
+    telemetry: Telemetry,
+    trigger_time: datetime,
+    calibration: Calibration,
+    version: EvidenceVersion,
+) -> Pack:
     """The pack of a trigger from `telemetry`, read up to its end, the read limit (the module
     docstring). Raises `ValueError` for a wait `calibration` was not fitted at."""
     wait_s = wait_seconds(trigger_time, telemetry.end)
@@ -163,7 +179,7 @@ def build_pack(telemetry: Telemetry, trigger_time: datetime, calibration: Calibr
         notes.append((Section.LOGS, f"the {len(log_lines)} that changed most, of {changed}"))
     return Pack((), minutes_after(trigger_time, telemetry.end), tuple(notes)).with_lines(
         [
-            *_family_lines(families),
+            *_family_lines(families, version),
             *_series_lines(chosen, timed, trigger_time, calibration.counters),
             *_call_lines(telemetry, trigger_time),
             *log_lines,
@@ -210,17 +226,30 @@ def _in_reference(trigger_time: datetime) -> pl.Expr:
 # --- How unusual each family is -----------------------------------------------------------
 
 
-def _family_lines(judged: pl.DataFrame) -> list[tuple[Section, str, str]]:
+def _family_lines(judged: pl.DataFrame, version: EvidenceVersion) -> list[tuple[Section, str, str]]:
     """One line per component with a family, the component of the rarest family first."""
+    write = _every_family if version is EvidenceVersion.V1 else _unusual_families
     order = judged.sort(
         "p", "excess", "component", "family", descending=[False, True, False, False]
     )
     lines = []
     for (component,), own in order.group_by(["component"], maintain_order=True):
-        families = own.select("family", "p", "excess").iter_rows()
-        text = ", ".join(f"{family} {_unusual(p, excess)}" for family, p, excess in families)
-        lines.append((Section.FAMILIES, str(component), text))
+        families = list(own.select("family", "p", "excess").iter_rows())
+        lines.append((Section.FAMILIES, str(component), write(families)))
     return lines
+
+
+def _every_family(families: Sequence[tuple[str, float, float]]) -> str:
+    """The (family, p, excess) of a component, each with its p."""
+    return ", ".join(f"{family} {_unusual(p, excess)}" for family, p, excess in families)
+
+
+def _unusual_families(families: Sequence[tuple[str, float, float]]) -> str:
+    """The same, the ordinary ones only named, by name: their order would give their p away."""
+    unusual = [of for of in families if of[1] <= ORDINARY_P]
+    ordinary = sorted(family for family, p, _ in families if p > ORDINARY_P)
+    named = [f"not unusual: {', '.join(ordinary)}"] if ordinary else []
+    return "; ".join([_every_family(unusual), *named] if unusual else named)
 
 
 def _unusual(p: float, excess: float) -> str:

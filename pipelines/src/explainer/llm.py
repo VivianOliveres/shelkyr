@@ -37,13 +37,14 @@ import polars as pl
 from explainer.calibration import Calibration
 from explainer.evidence import (
     CHANGED_BY,
-    EVIDENCE_VERSION,
     FIRST_MINUTE,
     MAX_LINES,
     MAX_SERIES,
     MAX_SERIES_PER_FAMILY,
     MAX_TEMPLATES,
+    ORDINARY_P,
     SLOWED_BY_MS,
+    EvidenceVersion,
     Pack,
     Section,
     build_pack,
@@ -70,15 +71,15 @@ from storage.s3_client import S3Client
 # service `llm`; a test holds them equal).
 MODEL = "qwen3.8-27b-int4"
 WORKERS = 8
-# The model's own recommended sampling, sent in every request, and the cap of its reasoning
-# (`.claude/decisions/llm-policy.md`, 2026-12-22): it never ends at temperature 0.
+# The model's own recommended sampling, sent in every request (`.claude/decisions/llm-policy.md`,
+# 2026-12-22): its reasoning never ends at temperature 0. The cap of the reasoning is the
+# prompt version's (`sampling_of`).
 SAMPLING: dict[str, float | int] = {
     "temperature": 1.0,
     "top_p": 0.95,
     "top_k": 20,
-    "thinking_token_budget": 6000,
-    "max_tokens": 8000,  # the reasoning and the answer
 }
+ANSWER_TOKENS = 2000  # left for the answer after a reasoning at its cap
 # The effort is a sentence the model's chat template adds before the instructions (`medium` adds
 # none). Chosen by how often a reasoning ended before its cap, never by a score
 # (`docs/scoring.md`, "The reasoning and its cap").
@@ -86,6 +87,15 @@ TEMPLATE_KWARGS: dict[str, Any] = {"enable_thinking": True, "reasoning_effort": 
 TRIES = 2  # an invalid answer is asked again once
 _CUT_SLACK = 5
 RETRY_SEED_STEP = 1000  # far over the seeds of the repeats, 1, 2, ...
+
+
+def sampling_of(prompt: Prompt) -> dict[str, float | int]:
+    """The sampling parameters sent with `prompt`."""
+    return {
+        **SAMPLING,
+        "thinking_token_budget": prompt.reasoning_cap,
+        "max_tokens": prompt.reasoning_cap + ANSWER_TOKENS,
+    }
 
 
 class Mode(StrEnum):
@@ -122,7 +132,7 @@ class Exchange:
     def reasoning_cut(self) -> bool:
         """The reasoning reached its cap: the server closed it, the model did not. `_CUT_SLACK`:
         the text counted again may give a token less than were generated."""
-        return self.reasoning_tokens >= SAMPLING["thinking_token_budget"] - _CUT_SLACK
+        return self.reasoning_tokens >= self.request["thinking_token_budget"] - _CUT_SLACK
 
     def record(self) -> dict[str, Any]:
         """As logged: its times are those of the scoring's records, never in the request."""
@@ -168,7 +178,8 @@ class LlmExplainer:
 
     @property
     def fitted_on(self) -> tuple[date, ...]:
-        """The days its normal states were fitted on, sorted: the prompt was fitted on none."""
+        """The days its normal states were fitted on, sorted. A prompt written from the misses
+        of the train days (`llm-v2`) adds none: the calibration is fitted on all of them."""
         rules = () if self.rules is None else self.rules.fitted_on
         return tuple(sorted({*self.calibration.fitted_on, *rules}))
 
@@ -200,7 +211,7 @@ class LlmExplainer:
 
     def pack(self, telemetry: Telemetry, trigger_time: datetime) -> Pack:
         """What the model reads of `telemetry`, read up to its end, the read limit."""
-        pack = build_pack(telemetry, trigger_time, self.calibration)
+        pack = build_pack(telemetry, trigger_time, self.calibration, self.prompt.evidence)
         if self.rules is not None:
             pack = pack.with_lines(_first_opinion(self.rules, telemetry, trigger_time))
         return pack.renamed(swapped_components()) if self.swap else pack
@@ -217,7 +228,8 @@ class LlmExplainer:
         messages = self.prompt.messages(pack, reviewer=self.rules is not None)
         for message in messages:
             require_no_date(message["content"])
-        tokens = self.client.require_fits(messages, TEMPLATE_KWARGS, int(SAMPLING["max_tokens"]))
+        answer_room = int(sampling_of(self.prompt)["max_tokens"])
+        tokens = self.client.require_fits(messages, TEMPLATE_KWARGS, answer_room)
         for attempt in range(1, TRIES + 1):
             request = self._request(messages, attempt)
             started = time.perf_counter()
@@ -238,7 +250,7 @@ class LlmExplainer:
         return {
             "model": self.client.model,
             "messages": messages,
-            **SAMPLING,
+            **sampling_of(self.prompt),
             "seed": self.repeat + (attempt - 1) * RETRY_SEED_STEP,
             "chat_template_kwargs": TEMPLATE_KWARGS,
             "response_format": {
@@ -250,6 +262,8 @@ class LlmExplainer:
     def params(self) -> dict[str, Any]:
         """What it is, as MLflow params: the same for every repeat (`repeat_params` apart)."""
         rules = {} if self.rules is None else self.rules.params()
+        named = self.prompt.evidence is not EvidenceVersion.V1
+        ordinary = {"explainer.evidence.ordinary_p": ORDINARY_P} if named else {}
         return {
             "explainer.name": self.name,
             "explainer.mode": self.mode.value,
@@ -261,7 +275,8 @@ class LlmExplainer:
             "explainer.reads_telemetry": True,
             **{f"explainer.prompt.{k}_sha256": v for k, v in self.prompt.hashes.items()},
             "explainer.answer_schema_sha256": SCHEMA_SHA256,
-            "explainer.evidence.version": EVIDENCE_VERSION,
+            "explainer.evidence.version": self.prompt.evidence.value,
+            **ordinary,
             "explainer.evidence.first_minute": FIRST_MINUTE,
             "explainer.evidence.max_lines": MAX_LINES,
             "explainer.evidence.max_series": MAX_SERIES,
@@ -270,7 +285,7 @@ class LlmExplainer:
             "explainer.evidence.slowed_by_ms": SLOWED_BY_MS,
             "explainer.evidence.changed_by": CHANGED_BY,
             **{f"explainer.llm.{key}": value for key, value in asdict(self.server).items()},
-            **{f"explainer.llm.{key}": value for key, value in SAMPLING.items()},
+            **{f"explainer.llm.{key}": value for key, value in sampling_of(self.prompt).items()},
             **{f"explainer.llm.{key}": value for key, value in TEMPLATE_KWARGS.items()},
             "explainer.llm.tries": TRIES,
             "explainer.llm.workers": self.workers,

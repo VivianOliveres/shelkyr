@@ -25,7 +25,7 @@ from typing import Any
 import mlflow
 import numpy as np
 
-from explainer.llm import SAMPLING, Exchange, LlmExplainer
+from explainer.llm import Exchange, LlmExplainer
 from explainer.llm_answer import Fault
 from ml.reproducibility import log_run_provenance
 from scoring.day_roles import DayRole
@@ -163,7 +163,7 @@ def llm_lines(explainer: Any) -> list[str]:
         f"{m['llm.candidates_without_own_line']:.0f}; alerts doubted (not applied): "
         f"{m['llm.alerts_doubted']:.0f}",
         f"per trigger: {spreads}",
-        f"reasonings cut at the cap of {SAMPLING['thinking_token_budget']} tokens: "
+        f"reasonings cut at the cap of {explainer.prompt.reasoning_cap} tokens: "
         f"{m['llm.reasonings_cut']:.0f} of {m['llm.reasonings']:.0f}",
     ]
 
