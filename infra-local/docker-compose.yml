@@ -4,6 +4,7 @@
 #   docker compose up -d                          # Postgres, MinIO, bucket init, MLflow, broker
 #   docker compose --profile connect up -d        # + Kafka Connect (S3 sink)
 #   docker compose --profile monitoring up -d     # + Prometheus, Grafana
+#   just llm-up                                   # the LLM explainer's model, alone (whole GPU)
 #   docker compose --profile '*' config --format json | python ../pipelines/src/devtools/compose_lint.py
 #
 # Every rule below (pinned tag, healthcheck, loopback ports, log rotation, memory limit) is
@@ -11,7 +12,8 @@
 #
 # ISOLATION BY DESIGN: this stack must be unable to meet any other stack on the machine.
 # Nothing here publishes a standard port, sets `container_name`, or mounts a path outside
-# this project: the project name below prefixes every container, volume and network.
+# this project (one exception, read-only: the model cache of `llm`): the project name below
+# prefixes every container, volume and network.
 
 # A literal, not a variable: without it the project is named after this directory
 # (`infra-local`), a name any other repository with the same layout would share, volumes
@@ -265,26 +267,58 @@ services:
       <<: *healthcheck
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
 
-  # GPU example (the template ships no GPU service). A GPU is reserved explicitly, by count
-  # or by `device_ids` (never both); `capabilities` is the only required field. The host
-  # needs the NVIDIA Container Toolkit.
-  #
-  # inference:
-  #   <<: *service
-  #   image: registry.example/inference:1.2.3
-  #   ports:
-  #     - "127.0.0.1:8000:8000"
-  #   mem_limit: 16g
-  #   healthcheck:
-  #     <<: *healthcheck
-  #     test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
-  #   deploy:
-  #     resources:
-  #       reservations:
-  #         devices:
-  #           - driver: nvidia
-  #             count: 1
-  #             capabilities: [gpu]
+  # The local model of the LLM explainer (.claude/decisions/llm-policy.md, 2026-12-22), an
+  # OpenAI-compatible API. It holds the whole GPU while it runs: started and stopped by hand,
+  # `just llm-up` (which checks that the card is free) and `just llm-down`.
+  llm:
+    <<: *service
+    profiles: ["llm"]
+    # Never restarted by Docker: a crash, or a reboot, must not take the GPU back.
+    restart: "no"
+    # The digest is the one published for this tag, and the one already on this machine (32 GB).
+    image: vllm/vllm-openai:v0.20.1@sha256:9eff9734a30b6713a8566217d36f8277630fd2d31cec7f0a0292835901a23aa4
+    user: "65534:65534"
+    ipc: host
+    environment:
+      HOME: /tmp
+      HF_HUB_OFFLINE: 1
+      VLLM_NO_USAGE_STATS: 1
+    # The image's entrypoint is `vllm serve`. The snapshot directory is the model's revision.
+    # Sampling and the reasoning cap are sent in each request, hence `--generation-config vllm`.
+    command:
+      - /hub/models--RedHatAI--Qwen3.8-27B-INT4/snapshots/91bd022d5b49442a868bc35008f6c21e1860edfa
+      - --served-model-name=qwen3.8-27b-int4
+      - --max-model-len=32768
+      - --gpu-memory-utilization=0.90
+      - --max-num-seqs=8
+      - --reasoning-parser=qwen3
+      - --generation-config=vllm
+      - --limit-mm-per-prompt={"image":0,"video":0}
+      - --seed=0
+    ports:
+      - "127.0.0.1:${SHELKYR_LLM_PORT:-28000}:8000"
+    volumes:
+      # The host's Hugging Face cache, read-only. A missing directory is an error, not an
+      # empty one created by Docker.
+      - type: bind
+        source: ~/.cache/huggingface/hub
+        target: /hub
+        read_only: true
+        bind:
+          create_host_path: false
+    mem_limit: 16g
+    healthcheck:
+      <<: *healthcheck
+      # A start was measured at 129 s: weights, compilation, warm-up.
+      start_period: 300s
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
 
 networks:
   default:

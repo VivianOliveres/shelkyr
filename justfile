@@ -6,6 +6,8 @@ set dotenv-path := "infra-local/.env"
 set dotenv-override := true
 
 compose := "docker compose -f infra-local/docker-compose.yml"
+# GPU memory in use, in MiB, above which `llm-up` takes the card as held (an idle desktop: about 600)
+llm_gpu_idle_mib := "2000"
 # Every crate of the tree, an untracked one included: a crate not yet added is still tested.
 rust_manifests := "git ls-files --cached --others --exclude-standard -- '*Cargo.toml'"
 
@@ -132,6 +134,20 @@ up profile="":
 # Stop the stack; containers and volumes are kept
 stop:
     {{compose}} --profile '*' stop
+
+# Start the LLM explainer's local model, on the whole GPU, and wait until it is healthy (about 2 minutes; `just logs llm` follows it). Refused when the card is already in use
+llm-up:
+    @running="$({{compose}} --profile llm ps -q --status running llm)"; \
+    used="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits)"; \
+    if [[ -z "$running" ]]; then \
+        if (( used > {{llm_gpu_idle_mib}} )); then echo "llm-up: the GPU is in use ($used MiB, idle is under {{llm_gpu_idle_mib}}): free it first, see nvidia-smi" >&2; exit 1; fi; \
+        echo "llm-up: loading the model, about 2 minutes; progress: just logs llm"; \
+    fi
+    {{compose}} --profile llm up -d --wait --wait-timeout 600 llm
+
+# Stop the local model and free the GPU; the rest of the stack is untouched
+llm-down:
+    {{compose}} --profile llm stop llm
 
 # Service status and health
 ps:
